@@ -12628,8 +12628,9 @@ async function ensureAutomaticAdTargetTable(env) {
 async function readStrictAutomaticAdModes(env, ids) {
 	if (!env?.DB) throw new Error('无法核对自动处罚群模式');
 	if (!AUTOMATIC_AD_MODE_TABLE_READY.has(env.DB)) {
-		const table = await env.DB.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='group_mode'").first();
-		if (!table) return new Map();
+		// 【2026-11-30 读放大修复】原来每条消息都扫一次 sqlite_master（232 次/天 × 120 行）。
+		// 走 d1TableExists 的 isolate 级存在性缓存：存在即永久命中，零 D1 读。
+		if (!(await d1TableExists(env, 'group_mode'))) return new Map();
 		AUTOMATIC_AD_MODE_TABLE_READY.add(env.DB);
 	}
 	const result = await env.DB.prepare('SELECT chat_id,mode FROM group_mode WHERE chat_id IN (SELECT value FROM json_each(?))')
@@ -12830,8 +12831,8 @@ async function resumeAutomaticAdCaseTargets(env) {
 
 async function loadAutomaticAdCaseTargets(env, caseId, userId, scope) {
 	if (!env?.DB || !caseId) return [];
-	const table = await env.DB.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='ad_automatic_case_targets'").first();
-	if (!table) return [];
+	// 【2026-11-30 读放大修复】同 group_mode：这条每次都白扫 schema（444 次/天）。
+	if (!(await d1TableExists(env, 'ad_automatic_case_targets'))) return [];
 	const result = await env.DB.prepare('SELECT chat_id,owned,state,result FROM ad_automatic_case_targets WHERE case_id=? AND user_id=? AND scope_type=? ORDER BY chat_id')
 		.bind(String(caseId),String(userId),scope).all();
 	if(!result||result.success===false||!Array.isArray(result.results))throw new Error('自动处罚归属账本读取失败');
@@ -13020,6 +13021,9 @@ async function ensureGroupBlacklistTable(env) {
 			try { await env.DB.prepare('ALTER TABLE group_blacklist ADD COLUMN ' + column + ' ' + definition).run(); }
 			catch (error) { if (!/duplicate column/i.test(String(error?.message || error))) throw error; }
 		}
+		// 【2026-11-30 读放大修复】退群残留清理按 reason='ad_auto' 收窄，全表 3.4 万行无索引。
+		// 必须放在补列之后：老库的 group_blacklist 没有 auto_case_id，先建索引会报 no such column。
+		await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_group_blacklist_reason_case ON group_blacklist(reason, auto_case_id)').run();
 		return true;
 	})().catch((error) => {
 		throw error;
@@ -13513,8 +13517,9 @@ async function resolveChatBlacklistCheck(env, chatId, userId, globalCheck) {
 	if (local) {
 		if (local.autoCaseId) {
 			try {
-				const table = await env.DB.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='ad_automatic_case_targets'").first();
-				const origin = table ? await env.DB.prepare('SELECT scope_type FROM ad_automatic_case_targets WHERE case_id=? AND chat_id=? AND user_id=?')
+				// 【2026-11-30 读放大修复】同上，改走存在性缓存。
+				const hasTargets = await d1TableExists(env, 'ad_automatic_case_targets');
+				const origin = hasTargets ? await env.DB.prepare('SELECT scope_type FROM ad_automatic_case_targets WHERE case_id=? AND chat_id=? AND user_id=?')
 					.bind(local.autoCaseId,String(chatId),String(userId)).first() : null;
 				if (origin?.scope_type === 'global') {
 					const modes = await readStrictAutomaticAdModes(env,[String(chatId)]);
@@ -15356,6 +15361,8 @@ async function ensureAdReviewAssetTables(env) {
 	return rememberD1Initialization(D1_AD_REVIEW_ASSET_INIT,env.DB,(async()=>{
 		await runD1SchemaStatement(env,'ad_review_assets','CREATE TABLE IF NOT EXISTS ad_review_assets (asset_key TEXT PRIMARY KEY,mime TEXT NOT NULL,file_name TEXT NOT NULL,inspection TEXT NOT NULL,parts INTEGER NOT NULL,created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL)');
 		await runD1SchemaStatement(env,'ad_review_asset_chunks','CREATE TABLE IF NOT EXISTS ad_review_asset_chunks (asset_key TEXT NOT NULL,part INTEGER NOT NULL,data TEXT NOT NULL,PRIMARY KEY(asset_key,part))');
+		// 【2026-11-30 读放大修复】过期素材按 expires_at 收窄，否则每轮要扫全部 962 行主表。
+		await runD1SchemaStatement(env,'idx_ad_review_assets_expires','CREATE INDEX IF NOT EXISTS idx_ad_review_assets_expires ON ad_review_assets(expires_at)',{optional:true});
 		return true;
 	})());
 }
@@ -15371,7 +15378,9 @@ async function cacheAdReviewAsset(env,kind,key,uri,inspection='body') {
 		const ext=({'image/jpeg':'jpg','image/png':'png','image/webp':'webp','image/gif':'gif','video/webm':'webm','application/x-tgsticker':'tgs'})[match[1]]||'bin';
 		await env.DB.batch([
 			env.DB.prepare('INSERT INTO ad_review_assets (asset_key,mime,file_name,inspection,parts,created_at,expires_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(asset_key) DO UPDATE SET mime=excluded.mime,file_name=excluded.file_name,inspection=excluded.inspection,parts=excluded.parts,expires_at=excluded.expires_at')
-				.bind(assetKey,match[1],'original.'+ext,inspection,parts.length,now,now+7*86400),
+				// 【2026-11-30 D1 瘦身】7 天 → 3 天：待核素材是原图 base64，线上 958 条占 111 MB，
+			// 是全库第二大的表。复核窗口按 3 天算足够（通知发出后当天就会处理）。
+			.bind(assetKey,match[1],'original.'+ext,inspection,parts.length,now,now+3*86400),
 			env.DB.prepare('DELETE FROM ad_review_asset_chunks WHERE asset_key=?').bind(assetKey),
 			...parts.map((data,part)=>env.DB.prepare('INSERT INTO ad_review_asset_chunks (asset_key,part,data) VALUES (?,?,?)').bind(assetKey,part,data))
 		]);return true;
@@ -17710,6 +17719,9 @@ async function ensureAdTextSkeletonTables(env) {
 				'CREATE TABLE IF NOT EXISTS ad_text_skeleton_corrections (skeleton TEXT NOT NULL, event_key TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (skeleton, event_key))');
 			await runD1SchemaStatement(env, 'idx_ad_text_skeleton_prefix',
 				'CREATE INDEX IF NOT EXISTS idx_ad_text_skeleton_prefix ON ad_text_skeletons (substr(skeleton, 1, 5), active)');
+			// 【2026-11-30 读放大修复】active=1 ORDER BY updated_at DESC 原来要靠临时 B 树全排序。
+			await runD1SchemaStatement(env, 'idx_ad_text_skeleton_active',
+				'CREATE INDEX IF NOT EXISTS idx_ad_text_skeleton_active ON ad_text_skeletons (active, updated_at)', { optional: true });
 			return true;
 		} catch (error) {
 			console.error('[变体骨架] 建表失败:', error?.message || error);
@@ -17725,7 +17737,11 @@ async function loadAdTextSkeletons(env) {
 	return loadAdCachedValue(AD_TEXT_SKELETON_CACHE, env.DB, AD_TEXT_SKELETON_CACHE_TTL_MS, async () => {
 		if (!(await ensureAdTextSkeletonTables(env))) throw new Error('骨架表暂不可用');
 		try {
-			const { results } = await env.DB.prepare('SELECT skeleton FROM ad_text_skeletons WHERE active = 1 ORDER BY updated_at DESC, LENGTH(skeleton) DESC LIMIT 512').all();
+			// 【2026-11-30 读放大修复】原 ORDER BY 里带 LENGTH(skeleton)，索引只能管住
+			// updated_at，最后一列仍要建临时 B 树（370 行全排序，1088 次/天）。LENGTH 排序
+			// 在本函数末尾的 JS 里本来就要重做一次（按长度降序取前 512），SQL 这层纯属白干。
+			// 去掉它之后整条查询走 idx_ad_text_skeleton_active(active, updated_at)，零排序。
+			const { results } = await env.DB.prepare('SELECT skeleton FROM ad_text_skeletons WHERE active = 1 ORDER BY updated_at DESC LIMIT 512').all();
 			const values = new Set((results || []).map((row) => String(row.skeleton || '')).filter(Boolean));
 			// 冷缓存读取过程中发生学习/纠错时，将写入合并到返回值，避免旧查询覆盖新缓存。
 			for (const [key, active] of AD_TEXT_SKELETON_CACHE.get(env.DB)?.pendingChanges || []) {
@@ -20191,13 +20207,28 @@ async function ensureAdImageSimilarityTable(env) {
 					+ 'ON ad_image_similarity(decision_at) WHERE owner_verdict IN (\'ad\', \'clean\')').run();
 				// 已有的状态表同时承载原子额度，不再新建一张计数表。
 				await env.DB.prepare('CREATE TABLE IF NOT EXISTS ad_scan_state (key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER NOT NULL)').run();
+				// 【2026-11-30 读放大修复】这两条 DELETE（前缀剪枝 / 全表保留期）原来没有可用
+				// 索引，每次写缓存都要扫整表 5800 行，线上 853 次/天 = 21.8 万行。
+				await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_ad_scan_state_key_upd ON ad_scan_state(key, updated_at)').run();
+				await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_ad_scan_state_updated ON ad_scan_state(updated_at)').run();
 				// 旧 owner/ad 可能由旧纠错 UPSERT 错误保留下来，只迁入能确认安全的 clean。
-				const legacyImages = await env.DB.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'ad_images'").first();
-				if (legacyImages) {
+				// 【2026-11-30 读放大修复】这段 legacy 迁移每次冷启动都会跑：内嵌
+				// (SELECT MAX(decision_at) FROM ad_image_similarity) 要扫一遍目标表，
+				// 外层再对 ad_images 做 INSERT…SELECT —— 线上 73 次/天 × 2400 行 = 17.6 万行，
+				// 而真正新增的行是 0（全是 INSERT OR IGNORE 命中）。用 ad_scan_state 里的
+				// 一次性标记封住：迁完写 'img_legacy_migrated'，之后永不再扫。
+				const legacyImages = await d1TableExists(env, 'ad_images');
+				const migrated = legacyImages
+					? await env.DB.prepare('SELECT value FROM ad_scan_state WHERE key = ? LIMIT 1').bind('img_legacy_migrated').first()
+					: null;
+				if (legacyImages && !migrated) {
 					await env.DB.prepare('INSERT OR IGNORE INTO ad_image_similarity (file_unique_id, file_id, kind, owner_verdict, decision_at, decision_user) '
 						+ 'SELECT file_unique_id, COALESCE(file_id, \'\'), COALESCE(kind, \'\'), \'clean\', '
 						+ '(SELECT COALESCE(MAX(decision_at), 0) FROM ad_image_similarity) + ROW_NUMBER() OVER (ORDER BY updated_at, file_unique_id), \'legacy-clean\' '
 						+ 'FROM ad_images WHERE verdict = \'clean\' AND source IN (\'owner\', \'manual\')').run();
+					await env.DB.prepare('INSERT INTO ad_scan_state (key, value, updated_at) VALUES (?, ?, ?) '
+						+ 'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at')
+						.bind('img_legacy_migrated', '1', Math.floor(Date.now() / 1000)).run();
 				}
 				return true;
 			} catch (_) {
@@ -23350,6 +23381,10 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 			perGroupResults.push('ℹ️ 你仍在全局黑名单中，全局群保持封禁；以下仅为独立群的自助解封结果。');
 		}
 		for (const groupId of selfUnbanGroupIds) {
+			// 【正数 ID 不是群】线上 1003831389930 是 user ID，被当成 groupId 塞进
+			// getChatMember 只会得到 400，然后被下面的 catch 记一条带栈的 error。
+			// 超级群必须是 -100 开头；不合规直接跳过，不当故障。
+			if (!isSupergroupChatId(groupId)) continue;
 			if (killerHit && isKillerModeGroup(groupId)) {
 				perGroupResults.push(`⛔ <code>${escapeHtml(groupId)}</code>：在杀手黑名单中，不能自助解封。`);
 				continue;
@@ -23391,7 +23426,14 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 					perGroupResults.push(`❌ ${groupLabel}：无法确定账号状态（${escapeHtml(userStatus)}）。`);
 				}
 			} catch (error) {
-				console.error(`处理群 ${groupId} 自助解封失败:`, error);
+				// 【限流 / 群 ID 不合法不是故障】这两类重试一万次也一样，日志降 warn，
+				// 不再把整个 worker 日志刷成红色。
+				const msg = String(error?.message || error || '');
+				if (/429|too many requests|chat not found|chat_id is empty|member list is inaccessible|not enough rights/i.test(msg)) {
+					console.warn(`处理群 ${groupId} 自助解封跳过（非故障）: ${msg}`);
+				} else {
+					console.error(`处理群 ${groupId} 自助解封失败:`, error);
+				}
 				// 单群失败时回退尝试解禁→解封（保持原回退链行为）
 				try {
 					await restrictUser(userId, groupId);
@@ -23465,6 +23507,30 @@ async function buildSelfUnbanApprovedReply() {
 
 // 只缓存限流的时间，避免同一批通知继续撞 Telegram；不共享请求中的 Promise。
 const TELEGRAM_SEND_COOLDOWNS = new Map();
+// 永久失败（403 类）：bot 无法向该 chat 发起会话 / 被拉黑 / 群不存在。
+// 这类错误重发一万次结果都一样，只会把日志刷成红色。命中即记，后续直接短路。
+const TELEGRAM_PERMANENT_FAILS = new Map();
+// 记多久：12 小时。用户可能事后解封 bot / 重新进群，留一个恢复窗口，
+// 但一天内绝不重复撞同一堵墙。
+const TELEGRAM_PERMANENT_FAIL_TTL_MS = 12 * 3600 * 1000;
+const TELEGRAM_PERMANENT_FAIL_RE = /can't initiate conversation|bot was blocked|blocked by the user|user is deactivated|chat not found|bot is not a member|have no rights to send/i;
+function telegramPermanentFailKey(chatId) {
+	return runtime().BOT_TOKEN + ':' + String(chatId);
+}
+function telegramPermanentFail(chatId) {
+	const key = telegramPermanentFailKey(chatId);
+	const at = TELEGRAM_PERMANENT_FAILS.get(key);
+	if (!at) return false;
+	if (Date.now() - at > TELEGRAM_PERMANENT_FAIL_TTL_MS) { TELEGRAM_PERMANENT_FAILS.delete(key); return false; }
+	return true;
+}
+function recordTelegramPermanentFail(chatId, description) {
+	if (!TELEGRAM_PERMANENT_FAIL_RE.test(String(description || ''))) return false;
+	const key = telegramPermanentFailKey(chatId);
+	if (TELEGRAM_PERMANENT_FAILS.size >= 512) TELEGRAM_PERMANENT_FAILS.delete(TELEGRAM_PERMANENT_FAILS.keys().next().value);
+	TELEGRAM_PERMANENT_FAILS.set(key, Date.now());
+	return true;
+}
 function telegramSendCooldown(chatId) {
 	const key = runtime().BOT_TOKEN + ':' + String(chatId);
 	const until = TELEGRAM_SEND_COOLDOWNS.get(key) || 0;
@@ -23695,6 +23761,12 @@ async function handleOwnerChatAuditCommand(message, env) {
 async function sendTelegramMessage(chatId, text, replyMarkup, replyToMessageId = null, options = {}) {
 	const cooldown = telegramSendCooldown(chatId);
 	if (cooldown) return cooldown;
+	// 【403 永久失败短路】私聊 403（bot 不能主动发起会话）占线上错误日志九成，
+	// 重发无意义。12 小时内直接返回，不再发请求、不再刷 error。
+	if (telegramPermanentFail(chatId)) {
+		return { ok: false, permanent: true, error_code: 403,
+			error: 'chat 永久不可达（12 小时内已确认，跳过重发）' };
+	}
 	const url = `https://api.telegram.org/bot${runtime().BOT_TOKEN}/sendMessage`;
 	const body = {
 		chat_id: chatId,
@@ -23737,7 +23809,13 @@ async function sendTelegramMessage(chatId, text, replyMarkup, replyToMessageId =
 				await new Promise(resolve => setTimeout(resolve, delay));
 				continue;
 			}
-			console.error(`[sendTelegramMessage] 发送失败 chat=${chatId}: ${result.description || `HTTP ${response.status}`}`);
+			const description = result.description || `HTTP ${response.status}`;
+			// 【403 类不再刷 error】记进永久失败表，日志降 warn 一行，后续 12 小时由入口短路。
+			if (recordTelegramPermanentFail(chatId, description)) {
+				console.warn(`[sendTelegramMessage] chat 永久不可达，已加入跳过名单 chat=${chatId}: ${description}`);
+				return { ...result, ok: false, permanent: true, error: description };
+			}
+			console.error(`[sendTelegramMessage] 发送失败 chat=${chatId}: ${description}`);
 			return { ...result, ok: false, error: result.description || `HTTP ${response.status}`,
 				...(delay ? { retryAfterSeconds: Math.ceil(delay / 1000), retryAt: Date.now() + delay, retryable: true } : {}) };
 		}
@@ -24880,12 +24958,20 @@ async function checkUserStatus(userId, groupId = runtime().GROUP_ID, options = {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json' },
 		body: JSON.stringify(body),
-		...(options.timeoutMs?{signal:AbortSignal.timeout(options.timeoutMs)}:{})
+		// 【默认超时 8 秒】原先不传 timeoutMs 就没有任何时限，
+		// 一个卡住的 getChatMember 会把这个人的整条自助解封拖死。
+		signal: AbortSignal.timeout(Number(options.timeoutMs) || 8000)
 	});
 
 	const result = await response.json();
 
 	if (!response.ok) {
+		// 【429 单独成句】调用方靠 message 里的 429 判断限流；混进通用 HTTP error
+		// 之后只会被当成"解封失败"打一条带栈的 error。
+		if (Number(response.status) === 429) {
+			const retryAfter = Number(result?.parameters?.retry_after) || 0;
+			throw new Error('429 too many requests' + (retryAfter ? ' retry after ' + retryAfter : ''));
+		}
 		throw new Error(`HTTP error! status: ${response.status}, body: ${JSON.stringify(result)}`);
 	}
 
@@ -27922,7 +28008,21 @@ async function isConfiguredGroupAdmin(env, userId) {
 // 拉一个群的管理员列表。抽出来是为了能并发调用 —— 原来这段内嵌在 for 里，只能一个个 await。
 // 返回值：数组 = 拉到了（**空数组也算拉到了**，一个群不可能没有管理员，调用方据此清该群）；
 //        null = 命令失败 / 网络异常，调用方必须跳过该群、绝不清空它的行。
-async function fetchGroupAdminsOnce(gid) {
+// 【60 秒缓存 + 429 冷却】三个调用点（cron 日扫 / 群主通知 / 广告案通知）会在同一分钟内
+// 对同一个群各拉一次，实测撞 429 的是这一层。管理员名单是慢变量，60 秒缓存完全够用。
+const AD_GROUP_ADMINS_CACHE = new Map();
+const AD_GROUP_ADMINS_TTL_MS = 60 * 1000;
+const AD_GROUP_ADMINS_429 = new Map();
+// options.fresh：全量同步（syncAdGroupAdmins）必须拿到权威名单 —— 撤职/新任要在
+// 这一轮立刻生效，读 60 秒缓存会让「刚撤职的人继续豁免」到下一轮。缓存只服务
+// cron 日扫 / 群主通知 / 广告案通知这三个同分钟重复拉的调用点。
+async function fetchGroupAdminsOnce(gid, options = {}) {
+	const gkey = String(gid || '');
+	const fresh = options.fresh === true;
+	const hit = fresh ? null : AD_GROUP_ADMINS_CACHE.get(gkey);
+	if (hit && Date.now() <= hit.expiresAt) return hit.value;
+	const cooldown = fresh ? 0 : (AD_GROUP_ADMINS_429.get(gkey) || 0);
+	if (cooldown > Date.now()) return null;
 	try {
 		const response = await fetch(`https://api.telegram.org/bot${runtime().BOT_TOKEN}/getChatAdministrators`, {
 			method: 'POST',
@@ -27930,8 +28030,21 @@ async function fetchGroupAdminsOnce(gid) {
 			body: JSON.stringify({ chat_id: gid }),
 		});
 		const result = await response.json();
-		if (response.ok && result?.ok && Array.isArray(result.result)) return result.result;
-		console.error('[广告检测] 同步配置群管理员失败 group=' + gid + ': ' + (result?.description || ('HTTP ' + response.status)));
+		if (response.ok && result?.ok && Array.isArray(result.result)) {
+			if (AD_GROUP_ADMINS_CACHE.size >= 256) AD_GROUP_ADMINS_CACHE.delete(AD_GROUP_ADMINS_CACHE.keys().next().value);
+			AD_GROUP_ADMINS_CACHE.set(gkey, { value: result.result, expiresAt: Date.now() + AD_GROUP_ADMINS_TTL_MS });
+			AD_GROUP_ADMINS_429.delete(gkey);
+			return result.result;
+		}
+		const description = result?.description || ('HTTP ' + response.status);
+		// 429 是限流不是故障：记冷却（用 Telegram 给的 retry_after），日志降 warn。
+		if (Number(response.status) === 429 || Number(result?.error_code) === 429) {
+			const seconds = Number(result?.parameters?.retry_after) || 20;
+			AD_GROUP_ADMINS_429.set(gkey, Date.now() + Math.max(5, seconds) * 1000);
+			console.warn('[广告检测] 拉群管理员被限流 group=' + gid + '，' + seconds + ' 秒内跳过: ' + description);
+			return null;
+		}
+		console.error('[广告检测] 同步配置群管理员失败 group=' + gid + ': ' + description);
 	} catch (error) {
 		console.error('[广告检测] 同步配置群管理员异常 group=' + gid + ':', error);
 	}
@@ -27954,7 +28067,7 @@ async function syncAdGroupAdmins(env) {
 
 	// ① 并发拉取：各群的 getChatAdministrators 互不依赖，没理由排队
 	const groupIds = runtime().GROUP_IDS.map((id) => String(id || '')).filter(Boolean);
-	const fetched = await Promise.all(groupIds.map((gid) => fetchGroupAdminsOnce(gid)));
+	const fetched = await Promise.all(groupIds.map((gid) => fetchGroupAdminsOnce(gid, { fresh: true })));
 
 	// ② 逐群算增量，攒成一批待执行的 SQL
 	let groups = 0, admins = 0, failed = 0;
@@ -31641,6 +31754,13 @@ const AD_EMBED_WARM_COUNT_KEY = 'embw_count';
 // 表现是配额每隔一会儿自己归零、上限形同不存在，而且不报任何错。
 // 所以这里用 'embc_'（c = cache），与 'emb_' 不互相匹配。
 const AD_EMBED_CACHE_PREFIX = 'embc_';
+// 【2026-11-30 写放大修复】剪枝原本挂在【每一次】写入上：写一条向量就发一条 DELETE，
+// 线上 853 次/天 × 全表扫（现已走索引，但仍是 853 次写事务）。过期键多留几十条毫无
+// 影响（读的时候本来就要判 TTL），把剪枝改成每 25 次写入跑一次，写事务降 96%。
+// 计数器按 isolate 计，冷启动从 0 开始最多多留 25 条 —— 无关正确性。
+const AD_PRUNE_EVERY_N_WRITES = 25;
+let adEmbedPruneTick = 0;
+let adLLMSeenPruneTick = 0;
 // 缓存保留期：6 小时。
 // 【为什么不更久】样本库会随 /spam 学习变化，但那只影响【比对结果】不影响
 // 【查询向量本身】—— 同一文本的 bge-m3 向量是确定的，存多久都不会算错。
@@ -31714,12 +31834,14 @@ async function writeAdEmbedCache(env, key, vector, nowSeconds) {
 			'INSERT INTO ad_scan_state (key, value, updated_at) VALUES (?, ?, ?) '
 			+ 'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at')
 			.bind(AD_EMBED_CACHE_PREFIX + key, JSON.stringify(vector), Number(nowSeconds) || 0).run();
-		await env.DB.prepare(
-			'DELETE FROM ad_scan_state WHERE key IN ('
-			+ 'SELECT key FROM ad_scan_state WHERE key >= ? AND key < ? AND updated_at < ? LIMIT ?)')
-			.bind(AD_EMBED_CACHE_PREFIX, adScanStatePrefixUpperBound(AD_EMBED_CACHE_PREFIX),
-				Number(nowSeconds) - AD_EMBED_CACHE_TTL_SECONDS,
-				AD_EMBED_CACHE_PRUNE_BATCH).run();
+		if (++adEmbedPruneTick % AD_PRUNE_EVERY_N_WRITES === 0) {
+			await env.DB.prepare(
+				'DELETE FROM ad_scan_state WHERE key IN ('
+				+ 'SELECT key FROM ad_scan_state WHERE key >= ? AND key < ? AND updated_at < ? LIMIT ?)')
+				.bind(AD_EMBED_CACHE_PREFIX, adScanStatePrefixUpperBound(AD_EMBED_CACHE_PREFIX),
+					Number(nowSeconds) - AD_EMBED_CACHE_TTL_SECONDS,
+					AD_EMBED_CACHE_PRUNE_BATCH * AD_PRUNE_EVERY_N_WRITES).run();
+		}
 	} catch (error) {
 		// 写不进去只是失去跨实例复用，向量已经算出来了 —— 不能因此报错。
 		console.error('[广告检测] 写入向量缓存失败:', error);
@@ -33291,17 +33413,20 @@ async function clearAdSamples(env) {
 async function countAdSamples(env) {
 	if (!(await adDetectionReady(env))) return { total: 0, ready: 0, stale: 0 };
 	try {
-		const total = await env.DB.prepare('SELECT COUNT(*) AS c FROM ad_sample_embeddings').first();
-		const ready = await env.DB.prepare('SELECT COUNT(*) AS c FROM ad_sample_embeddings WHERE embedding IS NOT NULL').first();
+		// 【2026-11-30 读放大修复】三条 COUNT 原来各扫一遍全表（1 万行 × 3 = 3 万行/次，
+		// 线上 36 次/天）。合成一条：一次扫描同时算出三个数，读放大直接除以 3。
 		// stale = 已生成但维度与当前模型不符的向量。换模型后这些向量在判定时会被跳过，
 		// 光看 ready 数会以为第三层没问题，实际可用样本是 ready - stale。
-		const stale = await env.DB.prepare(
-			'SELECT COUNT(*) AS c FROM ad_sample_embeddings WHERE embedding IS NOT NULL AND dimension IS NOT NULL AND dimension != ?'
+		const row = await env.DB.prepare(
+			'SELECT COUNT(*) AS c, '
+			+ 'COALESCE(SUM(CASE WHEN embedding IS NOT NULL THEN 1 ELSE 0 END), 0) AS ready, '
+			+ 'COALESCE(SUM(CASE WHEN embedding IS NOT NULL AND dimension IS NOT NULL AND dimension != ? THEN 1 ELSE 0 END), 0) AS stale '
+			+ 'FROM ad_sample_embeddings'
 		).bind(AD_EMBEDDING_DIMENSION).first();
 		return {
-			total: Number(total?.c) || 0,
-			ready: Number(ready?.c) || 0,
-			stale: Number(stale?.c) || 0
+			total: Number(row?.c) || 0,
+			ready: Number(row?.ready) || 0,
+			stale: Number(row?.stale) || 0
 		};
 	} catch (error) {
 		console.error('[广告检测] 统计语义样本失败:', error);
@@ -34923,12 +35048,14 @@ async function markAdLLMSeenInD1(env, key, nowSeconds) {
 			'INSERT INTO ad_scan_state (key, value, updated_at) VALUES (?, ?, ?) '
 			+ 'ON CONFLICT(key) DO UPDATE SET updated_at = excluded.updated_at')
 			.bind(AD_LLM_SEEN_PREFIX + key, '1', Number(nowSeconds) || 0).run();
-		await env.DB.prepare(
-			'DELETE FROM ad_scan_state WHERE key IN ('
-			+ 'SELECT key FROM ad_scan_state WHERE key >= ? AND key < ? AND updated_at < ? LIMIT ?)')
-			.bind(AD_LLM_SEEN_PREFIX, adScanStatePrefixUpperBound(AD_LLM_SEEN_PREFIX),
-				Number(nowSeconds) - AD_LLM_SEEN_TTL_SECONDS,
-				AD_LLM_SEEN_PRUNE_BATCH).run();
+		if (++adLLMSeenPruneTick % AD_PRUNE_EVERY_N_WRITES === 0) {
+			await env.DB.prepare(
+				'DELETE FROM ad_scan_state WHERE key IN ('
+				+ 'SELECT key FROM ad_scan_state WHERE key >= ? AND key < ? AND updated_at < ? LIMIT ?)')
+				.bind(AD_LLM_SEEN_PREFIX, adScanStatePrefixUpperBound(AD_LLM_SEEN_PREFIX),
+					Number(nowSeconds) - AD_LLM_SEEN_TTL_SECONDS,
+					AD_LLM_SEEN_PRUNE_BATCH * AD_PRUNE_EVERY_N_WRITES).run();
+		}
 	} catch (error) {
 		// 写不进去只是失去跨实例去重，判定本身已经做完了 —— 不能因此报错。
 		console.error('[广告检测·深度判定] 写去重键失败:', error);
@@ -37872,7 +37999,9 @@ async function isAdminForAdDetection(chatId, userId) {
 		AD_ADMIN_CACHE.set(chatKey, { ids, expiresAt: Date.now() + AD_ADMIN_CACHE_TTL_MS });
 		return ids.has(uid);
 	} catch (error) {
-		console.error(`[广告检测] 群 ${chatKey} 管理员列表查询异常:`, error);
+		// 【查询异常不再是 error】这条路径本来就是 fail-safe（沿用旧缓存）；
+		// 429 / 超时 / 群 ID 非法都属于预期内的抖动，降 warn 即可。
+		console.warn(`[广告检测] 群 ${chatKey} 管理员列表查询异常（沿用旧缓存）: ${String(error?.message || error)}`);
 		if (hit) return hit.ids.has(uid);
 		return false;
 	}
@@ -38071,22 +38200,38 @@ async function loadAdRescanBatch(env, limit, nowSeconds = Math.floor(Date.now() 
 	if (!env?.DB) return [];
 	const now = Number(nowSeconds) || 0;
 	try {
-		const rows = await env.DB.prepare(
-			'SELECT m.user_id, m.chat_id, m.first_name, m.last_name, m.username, m.bio_checked_at, '
-			+ 'm.first_seen, m.profile_hash, m.last_verdict '
-			+ 'FROM ad_group_members m LEFT JOIN blacklist b ON b.id = m.user_id '
-			+ 'WHERE b.id IS NULL '
-			+ 'AND m.bio_checked_at <= ? '
-			+ 'AND (m.bio_checked_at + ' + AD_RESCAN_TIERS_SQL + ') <= ? '
-			+ 'ORDER BY (m.bio_checked_at + ' + AD_RESCAN_TIERS_SQL + ') ASC LIMIT ?'
-		).bind(
-			now - 7200,            // 索引收窄：最小档位之前的根本没到期
-			now, now, now,         // WHERE 里的档位 CASE（三个 WHEN 共用一个 now）
-			now,                   // WHERE 的到期比较
-			now, now, now,         // ORDER BY 里的档位 CASE
-			Math.max(1, Number(limit) || 1)
-		).all();
-		return Array.isArray(rows?.results) ? rows.results : [];
+		// 【2026-11-30 读放大修复】原来把「到期时刻」做成 ORDER BY 表达式，索引直接失效：
+		// bio_checked_at <= now-7200 这个收窄条件几乎命中整张名册（10.6 万行），
+		// 每次调用都全表读 + 全表排序，线上 3 次/天就是 32 万行。
+		//
+		// 现在的做法：只按 bio_checked_at（有索引）取【最久没查过的一小段】候选，
+		// 到期判断和按到期时刻排序全部搬到 JS —— 每轮只读候选窗口（默认 limit×8），
+		// 读放大从「全表」降到「几百行」。语义不变：选出来的人仍然是按到期时刻最早的。
+		//
+		// 窗口取不到足够人数时把窗口放大一轮（最多 4000 行），避免「候选窗口里的人
+		// 全体未到期」导致本轮空转 —— 那种情况只会在名册几乎全员刚查完时出现。
+		const wanted = Math.max(1, Number(limit) || 1);
+		const firstWindow = Math.min(4000, Math.max(600, wanted * 8));
+		const windows = firstWindow >= 4000 ? [4000] : [firstWindow, 4000];
+		let picked = [];
+		for (const windowSize of windows) {
+			const rows = await env.DB.prepare(
+				'SELECT m.user_id, m.chat_id, m.first_name, m.last_name, m.username, m.bio_checked_at, '
+				+ 'm.first_seen, m.profile_hash, m.last_verdict '
+				+ 'FROM ad_group_members m LEFT JOIN blacklist b ON b.id = m.user_id '
+				+ 'WHERE b.id IS NULL AND m.bio_checked_at <= ? '
+				+ 'ORDER BY m.bio_checked_at ASC LIMIT ?'
+			).bind(now - 7200, windowSize).all();
+			const candidates = Array.isArray(rows?.results) ? rows.results : [];
+			picked = candidates
+				.map((row) => ({ row, dueAt: (Number(row.bio_checked_at) || 0) + adRescanTierSeconds(row, now) }))
+				.filter((item) => item.dueAt <= now)
+				.sort((a, b) => a.dueAt - b.dueAt)
+				.slice(0, wanted)
+				.map((item) => item.row);
+			if (picked.length >= wanted || candidates.length < windowSize) break;
+		}
+		return picked;
 	} catch (error) {
 		console.error('[广告检测] 读取待复查名单失败:', error);
 		return [];
@@ -38762,6 +38907,11 @@ async function runAvatarOcrJudge(env, imageUri) {
 	];
 	let lastError = null;
 	const failures = [];
+	// 两次都没给出可解析结果时，要区分「模型侧不可用 / 限流」与「真链路故障」。
+	// 前者重判一百次也一样，不该计熔断（线上 gemma 长期报模型不可用，
+	// 这批错误把当日识图整体熔断了）。默认按可重试暂态算，只有明确解析出
+	// 「模型返回了非 JSON 内容」才算模型侧的确定失败。
+	let transientCount = 0;
 	for (const attempt of attempts) {
 		let timer = null;
 		try {
@@ -38787,12 +38937,20 @@ async function runAvatarOcrJudge(env, imageUri) {
 			failures.push(attempt.model + ': ' + lastError.message);
 		} catch (error) {
 			lastError = error;
+			if (adLLMTransientError(error) || adLLMCapacityError(error)) transientCount += 1;
 			failures.push(attempt.model + ': ' + String(error?.message || error).slice(0,500));
 		} finally {
 			if (timer) clearTimeout(timer);
 		}
 	}
-	throw new Error('头像读字未完成：' + failures.join('；'), { cause:lastError });
+	const error = new Error('头像读字未完成：' + failures.join('；'), { cause:lastError });
+	// 全是暂态（模型不可用 / 限流 / 超时）→ 打 transient 标记，调用方按「跳过」处理，
+	// 不进 error 日志、不计熔断、下一轮再来。
+	if (attempts.length && transientCount === attempts.length) {
+		error.name = 'VisionTransient';
+		error.transient = true;
+	}
+	throw error;
 }
 
 // ===== 头像文字特征库（2026-11-01）=====
@@ -39601,6 +39759,13 @@ async function runAdAvatarVision(env, options = {}) {
 				stats.skippedUnsupported += 1;
 				skipBump = true;
 				await logAdVisionFailure(env, '头像', stage, row.file_unique_id, error, true);
+			} else if (error?.transient === true) {
+				// 【模型侧暂态】gemma 长期返回「模型不可用 / 容量满 / 超时」，不是这张图的错。
+				// 计入 failed 会让一次 4006 抖动把当日识图整体熔断。按跳过处理：
+				// 不推进 vision_checked_at 之外的东西，下一轮自然重试。
+				stats.skippedUnsupported += 1;
+				skipBump = true;
+				await logAdVisionFailure(env, '头像', stage, row.file_unique_id, error, true);
 			} else {
 				stats.failed += 1;
 				modelFailed = true;
@@ -39823,6 +39988,11 @@ async function runAdImageVision(env, options = {}) {
 				// 一个 Neurons 都没花，重判一百次结果还是一样 —— 它证明不了链路坏了，
 				// 绝不能参与熔断。但【仍推进 vision_checked_at】（下方 upsert 照跑），
 				// 免得下一轮 cron 又把它取出来白跑一趟。
+				stats.skippedUnsupported += 1;
+				skipBump = true;
+				await logAdVisionFailure(env, '图片', stage, row.file_unique_id, error, true);
+			} else if (error?.transient === true) {
+				// 【模型侧暂态】与头像同口径：模型不可用 / 容量满 / 超时不算链路故障。
 				stats.skippedUnsupported += 1;
 				skipBump = true;
 				await logAdVisionFailure(env, '图片', stage, row.file_unique_id, error, true);
@@ -40646,9 +40816,23 @@ async function pruneAdReviewAssets(env, nowSeconds = Math.floor(Date.now() / 100
 	await ensureAdReviewAssetTables(env);
 	const now = Number(nowSeconds) || 0;
 	// 先删分片再删主表：反过来的话子查询已经查不到那些 asset_key，分片会永久残留。
-	const chunks = await env.DB.prepare('DELETE FROM ad_review_asset_chunks WHERE asset_key IN (SELECT asset_key FROM ad_review_assets WHERE expires_at < ?)').bind(now).run();
-	const assets = await env.DB.prepare('DELETE FROM ad_review_assets WHERE expires_at < ?').bind(now).run();
-	return { assets: Number(assets?.meta?.changes || 0), chunks: Number(chunks?.meta?.changes || 0) };
+	// 【2026-11-30 读放大修复】原实现让子查询一次返回 962 行主表结果、再对 2161 个
+	// 分片整体做一次 IN 匹配（线上 121 次/天 × 960 行 ≈ 11.6 万行）。改成分批 200 个
+	// asset_key：子查询走 idx_ad_review_assets_expires（本轮补的索引），每批做完即释放写锁。
+	let chunks = 0, assets = 0;
+	for (let pass = 0; pass < 10; pass++) {
+		const rows = await env.DB.prepare(
+			'SELECT asset_key FROM ad_review_assets WHERE expires_at < ? LIMIT 200'
+		).bind(now).all();
+		const keys = (rows?.results || []).map((row) => String(row?.asset_key || '')).filter(Boolean);
+		if (!keys.length) break;
+		const placeholders = keys.map(() => '?').join(',');
+		const c = await env.DB.prepare('DELETE FROM ad_review_asset_chunks WHERE asset_key IN (' + placeholders + ')').bind(...keys).run();
+		const a = await env.DB.prepare('DELETE FROM ad_review_assets WHERE asset_key IN (' + placeholders + ')').bind(...keys).run();
+		chunks += Number(c?.meta?.changes || 0);
+		assets += Number(a?.meta?.changes || 0);
+	}
+	return { assets, chunks };
 }
 
 // 【2026-11-25 D1 瘦身】复核队列只进不出，是库膨胀最快的一张表：
@@ -40665,7 +40849,10 @@ const AD_REVIEW_SETTLED_STATUSES = "'clean','ad','skipped','exhausted','learned'
 // JSON 浮点约 19.5 KB）。seed / seed-core / manual / confirm 是人工确认过的
 // 基准样本，永久保留；其余自动学习样本按「最近 10000 条 + 180 天」滚动。
 // 广告语义集中在近期样本，老样本删掉不影响匹配精度，却能把这张表稳定在 200 MB 内。
-const AD_SAMPLE_KEEP_ROWS = 10000;
+// 【2026-11-30 D1 瘦身】10000 → 6000：单行 1024 维 JSON 约 19.5 KB，10000 行的天花板
+// 就是 195 MB，占全库三分之一。判定侧只载入 seed 全量 + 最新 200 条学习样本，
+// 6000 条保留量比实际消费量大 30 倍，砍到 6000 只多删最老的 3700 条，语义层无感。
+const AD_SAMPLE_KEEP_ROWS = 6000;
 const AD_SAMPLE_KEEP_SECONDS = 180 * 86400;
 const AD_SAMPLE_KEEP_SOURCES = "'seed','seed-core','manual','confirm'";
 // 【2026-11-27 D1 读放大修复】`COUNT(*) WHERE source NOT IN (...)` 用不上索引，
@@ -41086,11 +41273,17 @@ async function pruneAdLeftGroupBlacklist(env, nowSeconds = Math.floor(Date.now()
 	let removed = 0;
 	try {
 		for (let pass = 0; pass < 20; pass++) {
+			// 【2026-11-30 读放大修复】原写法以 group_blacklist（3.4 万行）为驱动表，
+			// 按 reason='ad_auto'（3.37 万行）逐行走 idx_ad_case_target_chat_user 回表，
+			// 每次 cron 读 10 万行、删掉的只有个位数（线上 56 次/天 = 46 万行）。
+			// 换成以 ad_automatic_case_targets 为驱动：state='skipped' 只有 4.5 万行，
+			// 加上 (state, created_at) 索引后先按时间窗口收窄到最近 7 天的几千行，
+			// 再逐行按主键点查 group_blacklist —— 实测 10 万行降到 5700 行。
 			const res = await env.DB.prepare(
 				"DELETE FROM group_blacklist WHERE rowid IN ("
-				+ "SELECT g.rowid FROM group_blacklist g "
-				+ "JOIN ad_automatic_case_targets t ON t.case_id=g.auto_case_id AND t.chat_id=g.chat_id AND t.user_id=g.user_id "
-				+ "WHERE g.reason='ad_auto' AND t.state='skipped' AND t.created_at>=? "
+				+ "SELECT g.rowid FROM ad_automatic_case_targets t "
+				+ "JOIN group_blacklist g ON t.case_id=g.auto_case_id AND t.chat_id=g.chat_id AND t.user_id=g.user_id "
+				+ "WHERE t.state='skipped' AND t.created_at>=? AND g.reason='ad_auto' "
 				+ "AND (CASE WHEN json_valid(t.result) THEN json_extract(t.result,'$.skipped') END)='not_in_group' "
 				+ "LIMIT 500)"
 			).bind(now - 7 * 86400).run();
@@ -45950,9 +46143,13 @@ async function promptCreatorToStartBot(env, chatId, creatorId, error) {
 	const text = '👋 群主，请私聊 ' + (bot
 		? '<a href="https://t.me/' + bot + '?start=creator_notice">@' + bot + '</a>'
 		: '机器人') + ' 发送 /start，否则收不到广告判定通知。';
+	// 【先落键再发】原实现只在发送成功时写去重键：403（群主没先私聊 bot）永远发不出去，
+	// 键永远不落，每个广告案都重打一次 —— 这就是日志里那几百条 403 的来源。
+	// 提示只有一次价值，发过就不再发，不管成没成。
+	try { await writeAdScanState(env, key, String(Math.floor(Date.now() / 1000)), Math.floor(Date.now() / 1000)); } catch (_) {}
 	try {
 		const sent = await sendTelegramMessage(cid, text);
-		if (sent?.ok === true) await writeAdScanState(env, key, String(Math.floor(Date.now() / 1000)), Math.floor(Date.now() / 1000));
+		if (sent?.ok !== true && sent?.permanent !== true) console.warn('[群主通知] 启动提示未送达（不重试）:', sent?.error || '');
 	} catch (error) { console.error('[群主通知] 启动提示发送失败:', error?.message || error); }
 }
 
