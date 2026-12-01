@@ -4025,6 +4025,8 @@ const D1_SCHEMA_VERSION = 9;
 const D1_CACHE_PRUNE_INTERVAL = 64;
 const D1_RUNTIME_CACHE_TTL_MS = 15000;
 const D1_INIT_PROMISES = new WeakMap();
+const D1_INIT_RETRY_AT = new WeakMap();
+const D1_SCHEMA_RETRY_COOLDOWN_MS = 30000;
 const D1_AD_VOTE_INIT_PROMISES = new WeakMap();
 const D1_DYNAMIC_GROUPS_CACHE = new WeakMap();
 
@@ -4152,6 +4154,7 @@ function isTransientD1SchemaError(error) {
 		// 它们下一次读基本就恢复，不补进来 retryD1Read 等于一次都不重试。
 		|| detail.includes('internal error')
 		|| detail.includes('too much load')
+		|| detail.includes('overloaded')
 		|| detail.includes('storage operation exceeded')
 		|| (!message && detail.includes('cloudflare-internal:d1-api'));
 }
@@ -4213,6 +4216,8 @@ async function ensureD1Table(env) {
 	if (!env.DB) return false;
 	const cached = D1_INIT_PROMISES.get(env.DB);
 	if (cached) return cached;
+	const retryAt = D1_INIT_RETRY_AT.get(env.DB);
+	if (retryAt && Date.now() < retryAt) return false;
 
 	const initPromise = (async () => {
 		try {
@@ -4318,6 +4323,14 @@ async function ensureD1Table(env) {
 		}
 	})();
 	const initialized = await rememberD1Initialization(D1_INIT_PROMISES, env.DB, initPromise);
+	// 【2026-12-01 D1 过载雪崩修复】初始化失败不缓存，此前每个后续请求都会重跑
+	// 全套 CREATE TABLE IF NOT EXISTS + CREATE INDEX（89 条 DDL），把已经过载的 D1
+	// 压得更死，形成正反馈。失败后冷却 30s 内直接返回 false，让请求走既有降级路径。
+	if (!initialized) {
+		D1_INIT_RETRY_AT.set(env.DB, Date.now() + D1_SCHEMA_RETRY_COOLDOWN_MS);
+	} else {
+		D1_INIT_RETRY_AT.delete(env.DB);
+	}
 	return initialized;
 }
 
@@ -41232,7 +41245,12 @@ const AD_STORAGE_WATCH = [
 	['ad_join_notices', 3000, '拦门通知'],
 	['ad_review_asset_chunks', 5000, '演练素材分片'],
 	['ad_automatic_case_targets', 100000, '自动处置目标'],
-	['ad_pending_snapshots', 40000, '待确认快照'],
+	// 【2026-12-01】这张表刻意不剪枝（序号防复用 + 案底，见 pruneAdDetectionData），
+	// enforceAdStorageLimits 也显式跳过它 —— 所以阈值只能按「体积该看一眼」定，
+	// 不能按「该删了」定。单行约 1.3 KB、月增约 8800 行（11 MB），
+	// 原来的 40000 行两个月就撞线，之后告警每天响两次且永远消不掉。
+	// 300000 行 ≈ 390 MB（5 GB 配额的 7.6%），按当前增速约两年半才触发。
+	['ad_pending_snapshots', 300000, '待确认快照（长期保留，不自动剪枝）'],
 	['ad_dryrun_close_bans', 12000, '演练逐群处罚'],
 	['ad_dryrun_close_cases', 30000, '演练收尾案件'],
 	['ad_dryrun_report_parts', 5000, '演练报告分片'],
