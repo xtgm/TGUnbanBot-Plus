@@ -30195,6 +30195,30 @@ function normalizeAdFingerprintValue(value) {
 		.slice(0, 200);
 }
 
+// \u3010\u53D8\u4F53\u6298\u53E0\u3011\u5339\u914D\u7AEF\u4E13\u7528\u5F52\u4E00\u5316\uFF1A\u5728\u4E25\u683C\u5F52\u4E00\u5316\u4E4B\u5916\u518D\u5265\u6389\u5168\u90E8\u4E0D\u53EF\u89C1\u5B57\u7B26\u4E0E\u7B26\u53F7\uFF0C
+// \u4F46\u3010\u4FDD\u7559\u3011\u82F1\u6587\u3001\u6570\u5B57\u3001\u6807\u70B9\u3001\u7A7A\u683C\u3002
+//
+// \u6307\u7EB9\u5E93\u6309\u539F\u6587\u5165\u5E93\uFF08\u4E00\u6761\u53D8\u4F53\u4E00\u884C\uFF0CUNIQUE \u4E0D\u7834\uFF09\uFF0C\u5339\u914D\u65F6\u7528\u8FD9\u4E2A\u5BBD\u677E\u503C\u6BD4\u5BF9\uFF0C
+// \u4E8E\u662F\u300C\u65E5\u5165\u8FC7\u4E07\u300D\u7684\u539F\u6587\u80FD\u547D\u4E2D\u300C\u65E5\u5165\u8FC7\uD83D\uDD25\u4E07\u300D\u300C\u65E5\u5165\u8FC7\u2728\u4E07\u300D\u300C\u65E5\u5165\uD83C\uDF40\u8FC7\u842C\u300D\u7B49\u53D8\u4F53\uFF0C
+// \u800C\u300C\u65E5\u5165\u8FC7\u4E07\u300D\u548C\u300C\u65E5\u5165\u5341\u4E07\u300D\u6570\u5B57\u4E0D\u540C \u2192 \u5BBD\u677E\u503C\u4E0D\u540C \u2192 \u4ECD\u662F\u4E24\u6761\uFF0C\u4E0D\u4F1A\u8BEF\u5E76\u3002
+//
+// \u8986\u76D6\u8303\u56F4\uFF1A
+//   \p{Default_Ignorable_Code_Point} \u96F6\u5BBD/\u683C\u5F0F\u7B26/BOM/\u8F6F\u8FDE\u5B57\u7B26/TAG \u533A/U+E0100 \u53D8\u4F53\u9009\u62E9\u7B26\u8865\u5145\u533A
+//   \p{S}  \u5168\u90E8\u7B26\u53F7\u7C7B\uFF08emoji\u3001\u2728\u273F\u2740\u2726\u2606\u2661\u2605\u266A\u25CB\u25C7 \u88C5\u9970\u7B26\u3001\u7BAD\u5934\u3001\u6570\u5B66\u7B26\u53F7\u3001\u8D27\u5E01\u7B26\u53F7\uFF09
+//   \uFFFD \u66FF\u6362\u5B57\u7B26
+//   \u00B7\u2027\u0387\u30FB\u2219\u22C5 \u5404\u79CD\u95F4\u9694\u70B9\uFF08\u00B7 \u2027 \u0387 \u30FB \u22C5 \u7B49\uFF0C\u7EAF\u88C5\u9970\uFF09
+//   \u0F3A\u0F3B\uA9C1\uA9C2 \u85CF\u6587/\u722A\u5937\u6587\u7684\u88C5\u9970\u62EC\u53F7\uFF08\uA9C1\uA9C2 \u0F3A\u0F3B\uFF09
+// \u4E0D\u80FD\u7528 \p{Emoji_Component}\uFF1A\u5B83\u628A ASCII \u6570\u5B57 0-9 \u548C # * \u4E5F\u7B97\u8FDB\u53BB\uFF0C\u4F1A\u628A\u6570\u5B57\u5265\u6389\u3002
+const AD_MATCH_STRIP_RE = /[\p{Default_Ignorable_Code_Point}\p{S}\uFFFD\u00B7\u2027\u0387\u30FB\u2219\u22C5\u0F3A\u0F3B\uA9C1\uA9C2]/gu;
+function normalizeAdMatchValue(value) {
+	return String(value ?? '')
+		.replace(AD_MATCH_STRIP_RE, '')
+		.replace(/\s+/g, ' ')
+		.trim()
+		.toLowerCase()
+		.slice(0, 200);
+}
+
 // \u624B\u673A\u53F7\u6307\u7EB9\u7684\u5F52\u4E00\u5316\uFF1A\u5265\u6389 +\u3001\u7A7A\u683C\u3001\u8FDE\u5B57\u7B26\uFF0C\u53EA\u7559\u6570\u5B57\u3002
 //
 // \u3010\u4E3A\u4EC0\u4E48\u5FC5\u987B\u5355\u72EC\u5F52\u4E00\u3011\u540C\u4E00\u4E2A\u53F7\u5728\u4E0D\u540C\u540D\u7247\u91CC\u5199\u6CD5\u4F1A\u53D8\uFF1A\u300C+1 667 701 4838\u300D
@@ -30785,20 +30809,26 @@ async function loadAdFingerprints(env, options = {}) {
 			).all();
 			if (options.strict && (response?.success === false || !Array.isArray(response?.results))) throw new Error('指纹纠错记录读取失败');
 			const results = response?.results;
-			return (results || []).map((row) => ({
-				fingerprint: String(row.fingerprint || ''),
-				type: String(row.type || 'keyword'),
-				value: String(row.value || ''),
-				normalized: normalizeAdFingerprintValue(row.value),
-				weight: Number(row.weight) || 1,
-				matchCount: Number(row.match_count) || 0,
-				falsePositiveCount: Number(row.false_positive_count) || 0,
-				confidence: Number.isFinite(Number(row.confidence)) ? Number(row.confidence) : 1,
-				source: String(row.source || ''),
-				// 【P1 单词不封】归一化后恰等于单个业务关键词的指纹标记为单业务词，
-				// 命中只计分、不单独构成封禁（见 evaluateAdSuspect 的 fingerprintBan）。
-				singleWord: isSingleBusinessWordFingerprint(normalizeAdFingerprintValue(row.value))
-			})).filter((row) => row.normalized);
+			return (results || []).map((row) => {
+				const normalized = normalizeAdFingerprintValue(row.value);
+				// 宽松值：剥符号后的匹配用值。短值（<6）宽松化风险大，退回严格值。
+				const looseValue = normalizeAdMatchValue(row.value);
+				return {
+					fingerprint: String(row.fingerprint || ''),
+					type: String(row.type || 'keyword'),
+					value: String(row.value || ''),
+					normalized,
+					normalizedLoose: looseValue.length >= 6 ? looseValue : normalized,
+					weight: Number(row.weight) || 1,
+					matchCount: Number(row.match_count) || 0,
+					falsePositiveCount: Number(row.false_positive_count) || 0,
+					confidence: Number.isFinite(Number(row.confidence)) ? Number(row.confidence) : 1,
+					source: String(row.source || ''),
+					// 【P1 单词不封】归一化后恰等于单个业务关键词的指纹标记为单业务词，
+					// 命中只计分、不单独构成封禁（见 evaluateAdSuspect 的 fingerprintBan）。
+					singleWord: isSingleBusinessWordFingerprint(normalized)
+				};
+			}).filter((row) => row.normalized);
 		};
 		const value = options.strict ? await loader()
 			: await loadAdCachedValue(AD_FINGERPRINT_CACHE, env.DB, AD_FINGERPRINT_CACHE_TTL_MS, loader);
@@ -30820,10 +30850,13 @@ async function matchAdFingerprints(env, payload, options = {}) {
 	// 【方案 A】haystack 去掉 payload.username —— 资料卡只看昵称 + 简介 + 正文。
 	// 用户名不参与任何指纹匹配，从匹配端也断掉这一维度。
 	const texts = Object.fromEntries(['name', 'bio', 'text'].map(key => [key, normalizeAdFingerprintValue(payload?.[key])]));
+	// 宽松 haystack：剥掉符号/emoji 后的文本，用于变体折叠比对（见 normalizeAdMatchValue）。
+	const textsLoose = Object.fromEntries(['name', 'bio', 'text'].map(key => [key, normalizeAdMatchValue(payload?.[key])]));
 	const original = options.originalPayload || payload;
 	const domains = new Set((payload?.domains || []).map((d) => normalizeAdDomain(d)).filter(Boolean));
 
 	const hits = [];
+	const seenLoose = new Set(); // 同一宽松骨架只算一条命中，防止一堆变体把 hits 挤满
 	let maxWeight = 0;
 	let nonSingleMaxWeight = 0; // 非单业务词命中的最大权重 —— P1：只有它才能构成指纹级封禁
 	for (const row of fingerprints) {
@@ -30860,21 +30893,27 @@ async function matchAdFingerprints(env, payload, options = {}) {
 				if (domain === row.normalized || domain.endsWith('.' + row.normalized)) { matched = true; break; }
 			}
 		} else {
-			positions = Object.keys(texts).filter(key => texts[key].includes(row.normalized));
+			// 严格值或宽松值任一命中即算命中：宽松值负责折叠 emoji/符号变体。
+			const needle = row.normalizedLoose || row.normalized;
+			positions = Object.keys(texts).filter(key => texts[key].includes(row.normalized) || textsLoose[key].includes(needle));
 			// 完整且有区分度的已确认话术不因附加豁免词失效；宽词、技术词和举报引用不能走此通道。
 			const strongCopy = ['keyword', 'bio'].includes(row.type) && !row.singleWord
-				&& row.weight >= AD_FINGERPRINT_BAN_WEIGHT && row.normalized.length >= 12
+				&& row.weight >= AD_FINGERPRINT_BAN_WEIGHT && needle.length >= 12
 				&& !adPositionExemptHits(row.value).length;
 			if (strongCopy) for (const key of Object.keys(texts)) {
 				const raw = String(original?.[key] || '');
 				if (positions.includes(key) || !raw || isAdNonPromotionalContext(raw)) continue;
-				if (normalizeAdFingerprintValue(raw).includes(row.normalized)) {
+				if (normalizeAdFingerprintValue(raw).includes(row.normalized) || normalizeAdMatchValue(raw).includes(needle)) {
 					positions.push(key); exemptOverridePositions.push(key);
 				}
 			}
 			matched = positions.length > 0;
 		}
 		if (!matched) continue;
+		// 宽松骨架去重：同一句广告的多条变体只计一条命中。
+		const looseKey = (row.normalizedLoose || row.normalized);
+		if (seenLoose.has(looseKey)) continue;
+		seenLoose.add(looseKey);
 		hits.push({ ...row, positions, exemptOverridePositions });
 		if (row.weight > maxWeight) maxWeight = row.weight;
 		// 单业务词命中（如 value='usdt'、'价格表'）只计分，不参与封禁权重判定。
