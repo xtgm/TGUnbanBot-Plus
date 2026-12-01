@@ -30804,9 +30804,10 @@ async function loadAdFingerprints(env, options = {}) {
 				if (options.strict) throw new Error('指纹纠错存储未就绪');
 				return [];
 			}
-			const response = await env.DB.prepare(
+			// 【D1 过载重试】裸 prepare 遇 overloaded 直接抛，retryD1Read 包一层退避重试。
+			const response = await retryD1Read(() => env.DB.prepare(
 				'SELECT fingerprint, type, value, weight, match_count, false_positive_count, confidence, source FROM ad_fingerprints ORDER BY confidence DESC, match_count DESC LIMIT 500'
-			).all();
+			).all());
 			if (options.strict && (response?.success === false || !Array.isArray(response?.results))) throw new Error('指纹纠错记录读取失败');
 			const results = response?.results;
 			return (results || []).map((row) => {
@@ -31779,13 +31780,14 @@ async function listAdFingerprints(env, options = {}) {
 	const likeArg = keyword ? '%' + keyword.replace(/[\\%_]/g, '\\$&') + '%' : null;
 	const where = keyword ? " WHERE value LIKE ? ESCAPE '\\'" : '';
 	try {
+		// 【D1 过载重试】管理面板的裸 prepare 遇 overloaded 直接抛，包一层退避重试。
 		const totalStmt = env.DB.prepare('SELECT COUNT(*) AS c FROM ad_fingerprints' + where);
-		const totalRow = await (keyword ? totalStmt.bind(likeArg) : totalStmt).first();
+		const totalRow = await retryD1Read(() => (keyword ? totalStmt.bind(likeArg) : totalStmt).first());
 		const listStmt = env.DB.prepare(
 			'SELECT type, value, weight, match_count, false_positive_count, confidence, source, created_at FROM ad_fingerprints'
 			+ where + ' ORDER BY match_count DESC, created_at DESC LIMIT ? OFFSET ?'
 		);
-		const { results } = await (keyword ? listStmt.bind(likeArg, limit, offset) : listStmt.bind(limit, offset)).all();
+		const { results } = await retryD1Read(() => (keyword ? listStmt.bind(likeArg, limit, offset) : listStmt.bind(limit, offset)).all());
 		return {
 			ok: true,
 			keyword,
