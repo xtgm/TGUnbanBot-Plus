@@ -44559,21 +44559,6 @@ async function enforceAdDetection(env, input, evaluation, options = {}) {
 	let autoCaseId = automatic ? String(options.automaticCaseId || newAutomaticAdCaseId()) : '';
 	const automaticTargets = [];
 	let prepareAutomaticTarget = null;
-	// 【2026-11-30 证据先于删除】原文马上要被封禁的 revoke_messages 与
-	// cleanupCurrentChatUserMessages 撤走，而主人复核（以及下方那条纠错通知）需要看到
-	// 「被处理的那条消息本身」。先把触发消息静默复制到本群留底：disable_notification
-	// 保证群里不响铃、不闪红点，不会把一次清理变成一次打扰。
-	// 复制失败不影响处置 —— D1 里的 saveAdCaseTrace 仍然是证据主源，
-	// 这里只是给主人一个能直接点开看的位置。
-	// 顺序要求：复制必须发生在封禁与删除之前，否则消息已被 revoke_messages 带走。
-	let evidenceMessageId=0;
-	{
-		const copyTargetId=Number(input?.messageId)>0&&!isTelegramServiceMessage(input.message||{})?Number(input.messageId):0;
-		if(copyTargetId>0&&chatId&&!options.suppressNotify) try {
-			const copied=await copyMessageToChat(chatId,chatId,copyTargetId,{disableNotification:true});
-			if(copied?.ok===true) evidenceMessageId=Number(copied.result?.message_id)||0;
-		} catch (error) { console.error('[广告检测] 复制原消息留证失败:', error?.message||error); }
-	}
 	// 先发起拒绝，同时登记禁言并核对成员状态；拒绝接口变慢不阻塞已经入群的用户禁言。
 	const joinReceiptPromise = joinRequest
 		? options.reviewJoinRequest?.declined ? Promise.resolve({ ok:true }) : declineJoinRequest(env,chatId,userId,{detailed:true,request:input.message.adJoinRequest,reviewGuard:options.reviewGuard,timeoutMs:options.telegramTimeoutMs})
@@ -44938,21 +44923,9 @@ async function enforceAdDetection(env, input, evaluation, options = {}) {
 		} catch (error) {
 			console.error('[广告检测] 推送判定通知失败:', error);
 		}
-		// 【2026-11-30 纠错就地回复】判定通知可能被后续消息顶走，主人回头找不到是哪条被处理了。
-		// 证据消息在群里（上面静默复制的那条），这里再回一条只挂「误封解除」一个按钮的短通知，
-		// 直接 reply 到证据上 —— 点开群就能看见「这条被删了，判错了点这里」。
-		// 只给一个按钮是刻意的：回复挂在证据上时，上下文已经说清是哪条，
-		// 解封 / 加白名单那两档留给私聊里的完整回执，避免群里误点。
-		if (evidenceMessageId > 0 && automatic && !joinRequest && !approvedJoin && options.drillCloseReplay !== true) try {
-			await sendTelegramMessage(chatId,
-				'⚠️ 本条消息已按广告处置：<code>' + escapeHtml(userId) + '</code>'
-				+ (seq ? '\n判定序号 <code>' + escapeHtml(String(seq)) + '</code>（第一主人可用 /ignore 撤销）' : '')
-				+ '\n如属误判，点下方按钮解除。',
-				{ inline_keyboard: [[{ text: '↩️ 误封解除（撤销关联学习）', callback_data: ADFIX_BUTTON_PREFIX + 'ig:' + Number(seq || 0) }]] },
-				evidenceMessageId);
-		} catch (error) {
-			console.error('[广告检测] 发送证据纠错通知失败:', error?.message || error);
-		}
+		// 【2026-12-01 主人口径】群聊里不再复制原文、也不再挂 reply 纠错通知：
+		// 任何权限的人引用 spam 触发处置，机器人都不能把广告原文复制或重发到群聊。
+		// 完整回执与纠错按钮只走私聊（见上一条 sendAdNoticeWithPending）。
 		// 第一道防线（入群申请/已入群）同样要通知独立群群主；没有正文消息时
 		// 不挂 trace 按钮，但通知本身带完整资料依据，群主仍可判断是否误封。
 		if (automatic && localScope && options.drillCloseReplay !== true&&options.suppressNotify!==true) await notifyIndependentGroupCreatorAdCase(env, chatId, seq, userId, notice + '\n范围：本群自动封禁（<code>' + escapeHtml(chatId) + '</code>）', triggerMessageId, { profileLinks: evaluation?.snapshot?.profileLinks, avatarText: evaluation?.snapshot?.avatarText, badgeText: evaluation?.snapshot?.badgeText });
