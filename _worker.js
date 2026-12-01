@@ -15663,21 +15663,25 @@ async function showAdContentReviewList(env,actorId,page=1,callbackMessage=null,f
 	await ensureAdContentReviewTable(env);page=Math.max(1,Number(page)||1);
 	let groups=[];if(!isPrimaryOwner(actorId)){for(const gid of runtime().INDEPENDENT_GROUP_IDS)if(await isGroupCreator(actorId,gid))groups.push(gid);if(!groups.length)throw new Error('仅第一主人或独立群群主可查看待核内容');}
 	const scope=isPrimaryOwner(actorId)?'':' AND chat_id IN (SELECT value FROM json_each(?))',args=isPrimaryOwner(actorId)?[]:[JSON.stringify(groups)];
-	const partial=filter==='partial',actions=filter==='actions',background=filter==='background',learning=filter==='learning';
-	const where=(partial?"status='partial'":actions?"status='action_failed'":learning?"source='operator'":background?
+	const partial=filter==='partial',actions=filter==='actions',background=filter==='background',learning=filter==='learning',audit=filter==='audit';
+	// 【2026-12-01 自动处置审计】audit 展示机器人自己执行过的处置（含成功），
+	// 按 updated_at 倒序，最近处置的在最上面；与 actions（仅未完成）区分开。
+	const where=(partial?"status='partial'":actions?"status='action_failed'":learning?"source='operator'":
+		audit?"status IN ('ad','action_failed','learning_failed') AND source<>'operator'":background?
 		"("+AD_REVIEW_ACTIVE_CONDITION+" AND json_extract(evaluation,'$.reviewRouting.lane')='background' AND "+AD_REVIEW_REPRESENTATIVE_CONDITION+")":AD_REVIEW_PENDING_CONDITION)+' AND expires_at>?'+scope;
 	const now=Math.floor(Date.now()/1000),count=await env.DB.prepare('SELECT COUNT(*) AS n,COUNT(DISTINCT user_id) AS users FROM ad_content_reviews WHERE '+where).bind(now,...args).first();
 	const total=Number(count?.n||0),pages=Math.max(1,Math.ceil(total/10));page=Math.min(page,pages);
-	const rows=(await env.DB.prepare('SELECT seq,chat_id,user_id,status,evaluation FROM ad_content_reviews WHERE '+where+' ORDER BY seq DESC LIMIT 10 OFFSET ?').bind(now,...args,(page-1)*10).all()).results||[];
-	const lines=[(partial?'仅完成可用画面核验':actions?'已确认广告 · 处置待完成':background?'后台自动补查':learning?'人工确认广告 · 学习记录':'自动补查后仍需人工判断')+' · 第 '+page+'/'+pages+' 页，共 '+total+' 条（'+Number(count?.users||0)+' 个用户）',
-		partial?'以下记录保留完整核验范围，可继续人工查看原文件。':actions?'内容结论已保留；后台只重试处置，不重复进行内容判定。各群失败原因可在详情核查。':background?'接口或素材补查在后台自动重试，无需逐条人工判断；未知结果不会记为正常。':learning?'这是第一主人引用处罚后的学习记录，不要求再次确认是否广告。':'这里只保留多次自动补查后仍有判断分歧的现场；重复内容只显示代表记录。'];
+	const rows=(await env.DB.prepare('SELECT seq,chat_id,user_id,status,evaluation FROM ad_content_reviews WHERE '+where+' ORDER BY '+(audit?'updated_at DESC,seq DESC':'seq DESC')+' LIMIT 10 OFFSET ?').bind(now,...args,(page-1)*10).all()).results||[];
+	const lines=[(partial?'仅完成可用画面核验':actions?'已确认广告 · 处置待完成':audit?'最近自动处置':background?'后台自动补查':learning?'人工确认广告 · 学习记录':'自动补查后仍需人工判断')+' · 第 '+page+'/'+pages+' 页，共 '+total+' 条（'+Number(count?.users||0)+' 个用户）',
+		partial?'以下记录保留完整核验范围，可继续人工查看原文件。':actions?'内容结论已保留；后台只重试处置，不重复进行内容判定。各群失败原因可在详情核查。':audit?'机器人自动执行的全部处置（含已成功）。点开可看头像、原文、判定依据和封禁回执；判错的点「确认正常」撤销并写入反例。':background?'接口或素材补查在后台自动重试，无需逐条人工判断；未知结果不会记为正常。':learning?'这是第一主人引用处罚后的学习记录，不要求再次确认是否广告。':'这里只保留多次自动补查后仍有判断分歧的现场；重复内容只显示代表记录。'];
 	if(await isAdContentReviewCapturePaused(env))lines.push('新增待核与提醒已暂停；广告检测、已有记录核验和人工处理继续。');
 	const keyboard=[];
 	for(const row of rows){const s=JSON.parse(row.evaluation||'{}').snapshot||{},label='#'+row.seq+' '+String(s.name||'用户').slice(0,40)+' · '+adReviewStatus(row);
 		lines.push(label);keyboard.push([{text:label.slice(0,60),callback_data:'review:open:'+row.seq}]);}
 	const navigation=[];if(page>1)navigation.push({text:'上一页',callback_data:'review:list:'+(page-1)+':'+filter});
 	if(page<pages)navigation.push({text:'下一页',callback_data:'review:list:'+(page+1)+':'+filter});if(navigation.length)keyboard.push(navigation);
-	keyboard.push([{text:partial||actions||background||learning?'返回待核列表':'查看后台自动补查',callback_data:'review:list:1:'+(partial||actions||background||learning?'pending':'background')}]);
+	keyboard.push([{text:partial||actions||background||learning||audit?'返回待核列表':'查看后台自动补查',callback_data:'review:list:1:'+(partial||actions||background||learning||audit?'pending':'background')}]);
+	if(!audit)keyboard.push([{text:'查看最近自动处置',callback_data:'review:list:1:audit'}]);
 	if(!partial)keyboard.push([{text:'查看仅核验画面的记录',callback_data:'review:list:1:partial'}]);
 	if(!learning)keyboard.push([{text:'查看人工广告学习记录',callback_data:'review:list:1:learning'}]);
 	if(!actions)keyboard.push([{text:'查看已确认但处置未完成',callback_data:'review:list:1:actions'}]);
@@ -15727,9 +15731,16 @@ async function editAdContentReviewMessage(env,actorId,row,callbackMessage,page=1
 		const selected=JSON.parse(row.review_sources||'[]');
 		for(const source of pageSources)keyboard.push([{text:(selected.includes(source.key)?'☑ ':'☐ ')+source.label,callback_data:'review:pick:'+row.seq+':'+source.key}]);
 		const together=duplicates.rows.length>1;
-		keyboard.push([{text:together?'确认正常 · 合并 '+duplicates.rows.length+' 条':'确认正常 · 写入反例',callback_data:'review:'+(together?'normal_all':'normal')+':'+row.seq},
-			{text:together?'勾选处为广告 · 合并 '+duplicates.rows.length+' 条':'确认勾选位置是广告',callback_data:'review:'+(together?'ad_all':'ad')+':'+row.seq}]);
-		keyboard.push([{text:'交回自动核验',callback_data:'review:auto:'+row.seq}]);
+		// 【2026-12-01 自动处置审计】已处置（status='ad'）的记录不再提供「确认广告」和
+		// 「交回自动核验」——处置早已执行，重跑没有意义。只留「确认正常」这一个纠错出口，
+		// 它走 finishAdNormalReview：写反例 + rollbackAutomaticAdCaseTargets 解封。
+		if(row.status==='ad'){
+			keyboard.push([{text:'确认正常 · 撤销处置并写入反例',callback_data:'review:normal:'+row.seq}]);
+		}else{
+			keyboard.push([{text:together?'确认正常 · 合并 '+duplicates.rows.length+' 条':'确认正常 · 写入反例',callback_data:'review:'+(together?'normal_all':'normal')+':'+row.seq},
+				{text:together?'勾选处为广告 · 合并 '+duplicates.rows.length+' 条':'确认勾选位置是广告',callback_data:'review:'+(together?'ad_all':'ad')+':'+row.seq}]);
+			keyboard.push([{text:'交回自动核验',callback_data:'review:auto:'+row.seq}]);
+		}
 	}else if(access.write&&row.decision&&!['normal','ad'].includes(row.status)){
 		keyboard.push([{text:'重试已登记的判断',callback_data:'review:retry:'+row.seq}]);
 	}
@@ -15917,7 +15928,7 @@ async function finishAdNormalReview(env,row) {
 	const access=await adContentReviewAccess(env,row.decision_by,row);if(!access.write)throw new Error('判断权限或群模式已变化，未扩展原处理范围');
 	const evaluation=JSON.parse(row.evaluation||'{}'),snapshot=evaluation.snapshot||{},message=JSON.parse(row.message_json||'{}');
 	const key=snapshot.groupAdContextKey||await buildGroupAdContextKey({message},evaluation);
-	const selected=JSON.parse(row.review_sources||'[]'),caseId=evaluation.reviewDuplicate?.caseId||evaluation.assistedReview?.caseId||evaluation.reviewBatch?.caseId||'content:'+row.id;
+	const selected=JSON.parse(row.review_sources||'[]'),caseId=evaluation.reviewAction?.autoCaseId||evaluation.reviewDuplicate?.caseId||evaluation.assistedReview?.caseId||evaluation.reviewBatch?.caseId||'content:'+row.id;
 	if(access.local){
 		const localSnapshot={...snapshot,automatic:true,punishmentScope:'local',punishmentChatId:row.chat_id,autoCaseId:caseId,groupAdContextKey:key,
 			imageId:selected.some(item=>['image','sticker'].includes(item))?snapshot.imageId:'',avatarId:selected.includes('avatar')?snapshot.avatarId:'',
@@ -16005,9 +16016,11 @@ function classifyAdContentReview(evaluation,memo=null){
 
 async function saveAdContentReview(env, message, evaluation, options = {}) {
 	if (!env?.DB || !message?.from?.id || !message?.chat?.id) return null;
-	const assessment=classifyAdContentReview(evaluation,options.llmMemo),operator=options.source==='operator',actionFailed=options.status==='action_failed',learningFailed=options.status==='learning_failed';
+	const assessment=classifyAdContentReview(evaluation,options.llmMemo),operator=options.source==='operator',actionFailed=options.status==='action_failed',learningFailed=options.status==='learning_failed',audit=options.status==='ad';
 	if(!operator&&!actionFailed&&!learningFailed&&options.automatic!==true&&await isAdContentReviewCapturePaused(env))return null;
-	if(!operator&&!actionFailed&&!learningFailed&&assessment.kind==='decided')return null;
+	// 【2026-12-01 自动处置审计】audit 是唯一放行的「已决」记录：处置成功也要留痕。
+	// AI 判定为正常（verdict=pass 且 decided）的照样 return null，不给正常用户留任何记录。
+	if(!operator&&!actionFailed&&!learningFailed&&!audit&&assessment.kind==='decided')return null;
 	await ensureAdContentReviewTable(env);
 	const uid=String(message.from.id),gid=String(message.chat.id),now=Math.floor(Date.now()/1000);
 	const source=options.source || (message.adJoinRequest?'join_request':Number(message.message_id)>0?'message':'profile');
@@ -16018,8 +16031,8 @@ async function saveAdContentReview(env, message, evaluation, options = {}) {
 		:Number(message.message_id)>0?'message:'+gid+':'+Number(message.message_id)+':'+uid+(message.edit_date?':edit:'+await exportSha256Hex(serialized):'')
 		:'profile:'+gid+':'+uid+':'+String(evaluation?.snapshot?.groupAdContextKey||await exportSha256Hex(JSON.stringify(message.from)));
 	if(new TextEncoder().encode(serialized).length>128*1024)throw new Error('待核原消息超过存储上限，未裁剪为完整现场');
-	evaluation={...evaluation,reviewRouting:{lane:operator||learningFailed?'learning':actionFailed?'actions':'background',...assessment}};
-	const status=operator?'learning_pending':learningFailed?'learning_failed':actionFailed?'action_failed':'pending';
+	evaluation={...evaluation,reviewRouting:{lane:operator||learningFailed?'learning':actionFailed?'actions':audit?'audit':'background',...assessment}};
+	const status=operator?'learning_pending':learningFailed?'learning_failed':actionFailed?'action_failed':audit?'ad':'pending';
 	await env.DB.prepare('INSERT INTO ad_content_reviews (id,user_id,chat_id,source,message_json,evaluation,status,next_at,created_at,updated_at,expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?) '
 		+ 'ON CONFLICT(id) DO UPDATE SET message_json=excluded.message_json,evaluation=excluded.evaluation,status=excluded.status,next_at=excluded.next_at,updated_at=excluded.updated_at '
 		+ 'WHERE ad_content_reviews.status IN (\'pending\',\'waiting\',\'manual\',\'partial\',\'clean\',\'action_failed\') AND ad_content_reviews.decision=\'\' AND NOT (ad_content_reviews.source<>\'operator\' AND ad_content_reviews.attempts>=8 AND json_valid(ad_content_reviews.evaluation) AND json_extract(ad_content_reviews.evaluation,\'$._adLlmMemo.answer.skipped\') IS 1) AND ad_content_reviews.lease_until<=?')
@@ -45014,10 +45027,14 @@ async function enforceAdDetectionWithRetry(env,input,evaluation,options={}) {
 	console.log('[广告处置] 结束 user=' + String(input?.userId || '') + ' chat=' + String(input?.chatId || '')
 		+ ' banned=' + String(result?.banned) + ' complete=' + String(result?.complete)
 		+ ' reason=' + String(result?.reason || '') + ' joinRequest=' + JSON.stringify(result?.joinRequest || null));
-	if(result?.complete===false||result?.learningComplete===false){
+	// 【2026-12-01 自动处置审计】成功处置也必须留痕。此前只有失败才写库，
+	// 74841 次自动处置里只有 25 条可查，主人无法核对机器人封了谁、依据是什么。
+	// 只在真的执行了封禁（banned===true）或确有未完成项时写；没处置就没有审计对象。
+	if(result?.banned===true||result?.complete===false||result?.learningComplete===false){
 		evaluation.reviewAction=adEnforcementReceipt({...result,autoCaseId});
 		const message=input.message||adProfileInspectionMessage({id:input.userId},input.chatId,input.chatTitle||'');
-		await saveAdContentReview(env,message,evaluation,{status:result.complete===false?'action_failed':'learning_failed',automatic:true});
+		const status=result?.complete===false?'action_failed':result?.learningComplete===false?'learning_failed':'ad';
+		await saveAdContentReview(env,message,evaluation,{status,automatic:true});
 	}
 	return result;
 }
