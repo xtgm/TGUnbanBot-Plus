@@ -7591,7 +7591,12 @@ async function performBulkJobD1Mutation(job, env, ids) {
 			lastResults = { success, exists: [], failed: local.failed };
 		} else {
 			lastResults = job.action === 'unban'
-				? await checkManyUnbanEligibility(ids, env, { allowD1Removal, operatorId: job.createdBy })
+				? await checkManyUnbanEligibility(ids, env, {
+					allowD1Removal,
+					operatorId: job.createdBy,
+					groupIds: getBulkJobConfiguredGroupIds(job),
+					purgeLearning: job.purgeLearning === true
+				})
 				: await addManyToBlacklist(ids, env, {
 					reason: job.reason,
 					by: job.createdBy,
@@ -13586,6 +13591,15 @@ function resolveModerationRoute(message, operatorId, cmd) {
 			return { kind: 'killer', groupIds: [chatId] };
 		}
 		return { kind: 'reject', text: '❌ 杀手群只执行杀手治理：请使用杀手权限命令；全群封禁仅第一主人可用 /sban。' };
+	}
+	// 【2026-12-01 主人口径】第一主人私聊 /unban 直接走全群解封，不被私聊收回。
+	// 封禁仍然只能 /sban（群内 / 私聊都行），解封是第一主人的全权，不再要求回目标群。
+	// 独立群、杀手群一个都不碰：本群 /unban 对它们本来就无效（local 只作用于源群），
+	// 私聊全群解封保持同一口径，需要解独立群 / 杀手群就到那个群里发。
+	if (isUnban && message?.chat?.type === 'private' && isPrimaryOwner(operatorId)) {
+		const scopeIds = runtime().GROUP_IDS.map(String)
+			.filter((gid) => !isIndependentGroup(gid) && !isKillerModeGroup(gid));
+		return { kind: 'global_sban', groupIds: scopeIds, notice: '' };
 	}
 	// 【2026-11-26 主人口径】除第一主人 /sban 外，跨群封禁 / 解封全部取消。
 	// 全局黑名单数据原样保留（历史记录仍可查、仍由后台管理），但不再承接新的群命令。
@@ -21314,7 +21328,7 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 	// 超时期间不写消息缓存：宁可这条不进 /search，也不能把可能的广告标成正常。
 	const adDetection = detectAdOnMessage(message, env, ctx);
 	if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(Promise.resolve(adDetection).catch(() => {}));
-	const adVerdict = await raceWithTimeout(adDetection, 25000, 'deferred');
+	const adVerdict = await raceWithTimeout(adDetection, 18000, 'deferred');
 	if (adVerdict === 'deferred') {
 		await enqueueAdPendingDetection(env, 'message', message, 'message_timeout');
 		return;
@@ -23329,7 +23343,13 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 		// 不回欢迎语、不撤回命令、不私聊主人、不产生任何 Telegram 请求。
 		// 原因：这段清单是给「被封禁用户私聊 bot」用的自助流程，任何人都能在群里
 		// 把它刷出来会污染群消息流，且清单里含解封确认整句，等于公开教学如何触发解封。
-		// 私聊完全不进此判定，权限与行为保持原样。
+		// 【2026-12-01 主人口径】第一主人私聊发裸 /unban 也不进自助清单：这份文案是给
+		// 被封用户看的，主人发它只可能是想批量解封，回用法提示，不冒充"亲爱的 xxx"。
+		if (message.chat.type === 'private' && isPrimaryOwner(getMessageActorId(message))) {
+			const scopeCount = runtime().GROUP_IDS.filter((gid) => !isIndependentGroup(gid) && !isKillerModeGroup(gid)).length;
+			await sendTelegramMessage(chatId, `❌ 使用方法：<code>/unban 用户ID</code> 或 <code>/unban 123,456,789</code>（最多 ${BATCH_LIMIT} 个）\n\n第一主人私聊 /unban 直接作用于全部 ${scopeCount} 个配置群。`);
+			return;
+		}
 		if (message.chat.type !== 'private' && !isPrimaryOwner(getMessageActorId(message))) {
 			return;
 		}
@@ -23514,6 +23534,38 @@ const TELEGRAM_PERMANENT_FAILS = new Map();
 // 但一天内绝不重复撞同一堵墙。
 const TELEGRAM_PERMANENT_FAIL_TTL_MS = 12 * 3600 * 1000;
 const TELEGRAM_PERMANENT_FAIL_RE = /can't initiate conversation|bot was blocked|blocked by the user|user is deactivated|chat not found|bot is not a member|have no rights to send/i;
+// 403 类永久失败落 D1：内存 Map 随 isolate 回收即清空，线上同一 chat 14 小时撞 30 次。
+const D1_TELEGRAM_PERM_FAIL_INIT = new WeakMap();
+async function ensureTelegramPermFailTable(env) {
+	if (!env?.DB) return false;
+	const cached = D1_TELEGRAM_PERM_FAIL_INIT.get(env.DB);
+	if (cached) return cached;
+	const init = (async () => {
+		await env.DB.prepare('CREATE TABLE IF NOT EXISTS telegram_perm_fails (key TEXT PRIMARY KEY, chat_id TEXT NOT NULL, reason TEXT NOT NULL, failed_at INTEGER NOT NULL)').run();
+		await env.DB.prepare('DELETE FROM telegram_perm_fails WHERE failed_at < ?').bind(Math.floor(Date.now() / 1000) - 12 * 3600).run();
+		return true;
+	})().catch((error) => { console.error('[403落库] 建表失败:', error); throw error; });
+	return rememberD1Initialization(D1_TELEGRAM_PERM_FAIL_INIT, env.DB, init);
+}
+async function telegramPermanentFailD1(chatId) {
+	const env = REQUEST_RUNTIME.getStore()?.ENV;
+	if (!env?.DB) return false;
+	try {
+		if (!(await ensureTelegramPermFailTable(env))) return false;
+		const row = await env.DB.prepare('SELECT failed_at FROM telegram_perm_fails WHERE chat_id = ?').bind(String(chatId)).first();
+		return !!row;
+	} catch (_) { return false; }
+}
+async function recordTelegramPermanentFailD1(env, chatId, reason) {
+	if (!env?.DB) return false;
+	try {
+		if (!(await ensureTelegramPermFailTable(env))) return false;
+		const key = runtime().BOT_TOKEN + ':' + String(chatId);
+		await env.DB.prepare('INSERT INTO telegram_perm_fails (key, chat_id, reason, failed_at) VALUES (?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET reason = excluded.reason, failed_at = excluded.failed_at')
+			.bind(key, String(chatId), String(reason || '').slice(0, 200), Math.floor(Date.now() / 1000)).run();
+		return true;
+	} catch (_) { return false; }
+}
 function telegramPermanentFailKey(chatId) {
 	return runtime().BOT_TOKEN + ':' + String(chatId);
 }
@@ -23763,7 +23815,8 @@ async function sendTelegramMessage(chatId, text, replyMarkup, replyToMessageId =
 	if (cooldown) return cooldown;
 	// 【403 永久失败短路】私聊 403（bot 不能主动发起会话）占线上错误日志九成，
 	// 重发无意义。12 小时内直接返回，不再发请求、不再刷 error。
-	if (telegramPermanentFail(chatId)) {
+	// 内存 Map 随 isolate 回收清空，所以先查 D1 —— 线上同一 chat 14 小时撞 30 次。
+	if (telegramPermanentFail(chatId) || await telegramPermanentFailD1(chatId)) {
 		return { ok: false, permanent: true, error_code: 403,
 			error: 'chat 永久不可达（12 小时内已确认，跳过重发）' };
 	}
@@ -23811,7 +23864,9 @@ async function sendTelegramMessage(chatId, text, replyMarkup, replyToMessageId =
 			}
 			const description = result.description || `HTTP ${response.status}`;
 			// 【403 类不再刷 error】记进永久失败表，日志降 warn 一行，后续 12 小时由入口短路。
+			// 内存 Map + D1 双写：isolate 回收后内存清空，靠 D1 继续短路。
 			if (recordTelegramPermanentFail(chatId, description)) {
+				recordTelegramPermanentFailD1(REQUEST_RUNTIME.getStore()?.ENV, chatId, description);
 				console.warn(`[sendTelegramMessage] chat 永久不可达，已加入跳过名单 chat=${chatId}: ${description}`);
 				return { ...result, ok: false, permanent: true, error: description };
 			}
@@ -27168,6 +27223,11 @@ const AD_SAMPLE_SEED_TEXTS = [
 // 新指纹（见 handleSpamCommand 的引用分支）。种子只负责钉死「正常人绝不会说」的铁证，
 // 剩下的交给人工判定 + 自动学习，这样种子表永远不会成为误封源头。
 const AD_FINGERPRINT_SEED = [
+	// —— A6API 品牌广告（2026-12-01 主人人工 /spam 确认）——
+	// 头像是蓝色圆环 + "A6api" 字，41 个号复用；资料卡 first_name 直接写 A6API，
+	// bio 是「Token 交流站 / 官网 www.a6api.ai / 交流群 t.me/a6apicom」。
+	// 域名指纹已有，但 first_name 里的纯品牌名一直靠豁免词 api 漏过 —— 补一条 keyword。
+	{ type: 'keyword', value: 'a6api' },
 	// —— 收购账号型：35 图里的主力形态 ——
 	{ type: 'keyword', value: '收网赚号' },
 	{ type: 'keyword', value: '高价收网赚' },
@@ -34098,6 +34158,10 @@ function isReliableAdAvatarText(avatar) {
 		|| isAdNonPromotionalContext(text)) return false;
 	const hit = avatar.textHit;
 	const matched = hit && normalizeAdAvatarText(text).includes(normalizeAdAvatarText(hit.value));
+	// 主人亲手定的中心特征（AD_AVATAR_TEXT_SEED / source='seed'）直接授予封禁权：
+	// 纯品牌名（A6api 这类）没有招揽动词，走下面的业务∧招揽判定永远过不了，
+	// 主人人工 /spam 提交过的品牌就是必杀特征，不能再被词表挡回 clean。
+	if (hit && matched && String(hit.source || '') === 'seed') return true;
 	// 已有明确引流文字例外仍生效；自动学入的普通文字不能反过来授予封禁权。
 	if (/点我(?:进群|头像|主页|简介|赚钱)|看我(?:主页|简介|头像)|主页赚钱|赚钱看我|进群赚钱/.test(normalizeAdAvatarText(text))) return true;
 	const business = countAdKeywordHits(text, AD_BUSINESS_KEYWORDS).length || countAdKeywordHits(text, AD_PORN_PATTERNS).length;
@@ -37135,6 +37199,14 @@ async function inspectAdDynamicContent(env, media) {
 			|| value.verdict === 'ad' && value.contentVerified === true && isReliableAdImageContentSignature(value.signature));
 	let saved = await read();
 	if (finished(saved)) return saved;
+	// 失败冷却：上次识别失败距现在不满 AD_IMAGE_RETRY_DELAY_SEC，把已存进度原样
+	// 交回去 —— 零下载、零模型。这是动态轨唯一的防重烧闸（它没有日预算闸门，
+	// 与静态图共用 img_count 池），把「转发 N 次 = 2N 次模型调用」压成一次。
+	// 只认非终局的记录：clean/ad 终局在上面 finished 已经挡掉，这里只剩 pending。
+	if (saved?.version === 1 && saved.verdict === 'pending' && saved.lastAttemptAt
+		&& Math.floor(Date.now() / 1000) - saved.lastAttemptAt < AD_IMAGE_RETRY_DELAY_SEC) {
+		return pending(saved.reason || 'dynamic_failed', { nextFrame: saved.nextFrame, totalFrames: saved.totalFrames, seenHashes: saved.seenHashes });
+	}
 	if (!env.AI?.run) return pending('no_ai');
 	const config = loadAdDetectionConfig(env), now = Math.floor(Date.now() / 1000);
 	if (config.imageVisionDaily <= 0) return pending('disabled');
@@ -37169,9 +37241,20 @@ async function inspectAdDynamicContent(env, media) {
 				.bind(now, dayStart, dayStart, config.imageVisionDaily).first();
 			if (!quota) return pending('quota');
 			await writeAdScanState(env, 'img_day', new Date(now * 1000).toISOString().slice(0, 10), now, { strict: true });
-			const described = await describeAdImageSimilarityContent(env, '', { content, video: format === 'video',
+			const described = await describeAdImageSimilarityContent(env, '', { content, video: format === 'video', quotaScope: 'review',
 				hint: '输入是同一份动画或视频的实际内容。检查所提供的全部画面，任一画面出现广告就提取该画面的完整证据，不得只看首帧，也不得用正常画面抵消其中的广告。' });
-			if (!described.ok) return pending(described.reason || 'dynamic_model_failed');
+			if (!described.ok) {
+				// 模型失败也要落库【上次成功进度 + 失败时刻】。不落库的话同一份动画被转发
+				// 几次就重下几次、烧几遍模型，帧永远学不完（与 2026-11-14 的 DogeEmoji 空转同源）。
+				// 注意 nextFrame / seenHashes 取【saved】而不是本轮的 batch：本轮渲染出来的帧
+				// 一个都没送进模型，记成已看等于把这些帧里的广告永久漏掉。进度只在前一轮
+				// 真正判过之后才前进。
+				const failed = { ...pending(described.reason || 'dynamic_model_failed',
+					{ nextFrame: saved?.nextFrame || 0, totalFrames: saved?.totalFrames || 0, seenHashes: saved?.seenHashes || [] }),
+					lastAttemptAt: Math.floor(Date.now() / 1000) };
+				await writeAdScanState(env, key, JSON.stringify(failed), Math.floor(Date.now() / 1000), { strict: true });
+				return failed;
+			}
 			signature = described.signature;
 		}
 		if (!signature) return pending('dynamic_no_content');
@@ -37584,10 +37667,18 @@ async function scanAdStickerPack(env, setName, options = {}) {
 		await save({ ad: false, images: true });
 		return { ad: false };
 	}
-	const quota = await readImageVisionQuota(env, nowSeconds, 'img');
-	const remaining = Math.max(0, dailyLimit - quota.used);
-	if ((await readVisionBreakState(env, nowSeconds)).broken || remaining <= 0) return null;
-	const take = picked.slice(0, remaining);
+	// 【2026-11-30 原子预留】贴纸包是并发抽图，最不能容忍「读 → 判 → 写回」：
+	// 同一批 4 张同时读到同一个 used，最后写回 used+4 会把别的路径的额度覆盖掉。
+	// 改成每张先原子预留一份，拿不到预留的直接不调模型。
+	if ((await readVisionBreakState(env, nowSeconds)).broken) return null;
+	const reserved = [];
+	for (const item of picked) {
+		const slot = await reserveAdVisionQuota(env, 'img', dailyLimit, nowSeconds);
+		if (!slot) break;
+		reserved.push(item);
+	}
+	if (!reserved.length) return null;
+	const take = reserved;
 	let called = 0;
 	const results = await Promise.all(take.map(async ({ i, fileId, uniqueId }) => {
 		try {
@@ -37613,7 +37704,6 @@ async function scanAdStickerPack(env, setName, options = {}) {
 			return { done: false, failed: true, i };
 		}
 	}));
-	if (called) await writeAdScanState(env, 'img_count', String(quota.used + called), nowSeconds);
 	const okCount = results.filter((r) => r.gate).length;
 	if (okCount) await bumpVisionBreakState(env, true, nowSeconds);
 	else if (results.some((r) => r.failed)) await bumpVisionBreakState(env, false, nowSeconds);
@@ -38682,6 +38772,13 @@ const AD_VISION_RETRY_COOLDOWN_SEC = 24 * 60 * 60;
 // verdict 保持 pending、台账与数据都不删，手动审查照常可见。
 const AD_VISION_FILE_MISSING_PARK_AFTER = 3;
 const AD_VISION_PARK_AHEAD_SEC = 10 * 365 * 24 * 60 * 60;
+// 动态贴纸 / 视频识别失败后的冷却（秒）。与 24h 的 vision_checked_at 冷却同一取向：
+// 一份动画在群里被转发 N 次，就该是 N 次白下载 + 2N 次模型调用（gemma + qwen）——
+// 失败的进度不写进 ad_scan_state 的持久化，每次都从第 0 帧重新开始，帧永远学不完。
+// 300 秒对应：失败后 5 分钟内的后续消息直接返回上次的进度（零下载、零模型），
+// 冷却期过后从【已存】的 nextFrame / seenHashes 继续，而不是从头重下。
+// 动态轨没有日预算闸门（与静态图共用 img_count 池），冷却是它唯一的防重烧闸。
+const AD_IMAGE_RETRY_DELAY_SEC = 300;
 // 单轮 cron 最多推理多少张。取「日预算 ÷ 每天轮次」，正好让两轮吃完 300：
 // crons 是每天 2 次（03:17 / 15:17），设 100 的话日预算永远用不完，
 // 配置上限与实际消耗对不上，看板上「当日 x/300」会一直停在 200 以下。
@@ -38757,7 +38854,21 @@ const AD_IMAGE_CATEGORY_LABELS = { porn: '色情类', gambling: '赌博类', sca
 const AD_IMAGE_CATEGORY_AD_PROB = 0.6;
 
 // 返回 { ad, prob, confidence, category, categoryProb }；拿不到判定返回 null（调用方按失败处理 → stage=ai.run）。
-async function runVisionJudge(env, imageUri, state) {
+async function runVisionJudge(env, imageUri, state, options = {}) {
+	// 【2026-12-01】调用方可传 quotaPrefix / dailyLimit 时，预留与模型调用是一体的 ——
+	// 「判额度 + 自增」压成一条 UPSERT（reserveAdVisionQuota），并发下不会重复放行。
+	// 不传就保持原行为（纯模型调用，额度由 judgeAdMediaRealtime 等调用方自己预留）。
+	let quota = null;
+	if (options.quotaPrefix) {
+		const nowSeconds = Math.floor(Date.now() / 1000);
+		quota = await reserveAdVisionQuota(env, options.quotaPrefix, options.dailyLimit, nowSeconds);
+		if (!quota) {
+			const error = new Error('视觉额度预留失败');
+			error.name = 'AdVisionQuotaError';
+			error.reason = 'quota_error';
+			throw error;
+		}
+	}
 	const result = await env.AI.run(AD_IMAGE_VISION_MODEL, {
 		model: 'clef-flash',
 		state,
@@ -38785,7 +38896,8 @@ async function runVisionJudge(env, imageUri, state) {
 		prob: Number.isFinite(prob) && prob >= 0 && prob <= 1 ? prob : 0,
 		confidence: Number(ans?.confidence ?? 0),
 		category,
-		categoryProb
+		categoryProb,
+		quota
 	};
 }
 
@@ -38972,7 +39084,8 @@ async function runAvatarOcrJudge(env, imageUri) {
 const AD_AVATAR_TEXT_SEED = [
 	'点我进群', '点我头像', '点我主页', '点我简介', '点我赚钱',
 	'看我主页', '看我简介', '看我头像', '主页赚钱', '赚钱看我', '进群赚钱',
-	'进群', '果聊', '虚拟卡', '代发', '自动发货', '协议号'
+	'进群', '果聊', '虚拟卡', '代发', '自动发货', '协议号',
+	'A6api'
 ];
 // 学进库的头像文字最短几个字（归一化后）。太短的字（「大明」「NASA」）当特征会误杀。
 const AD_AVATAR_TEXT_MIN_LEARN_LENGTH = 4;
@@ -39013,7 +39126,7 @@ async function matchAdAvatarText(env, ocrText, options = {}) {
 	const text = normalizeAdAvatarText(ocrText);
 	if (!text) return null;
 	for (const row of await loadAdAvatarTexts(env)) {
-		if (text.includes(row.normalized)) return { value: row.value, from: 'avatar_text' };
+		if (text.includes(row.normalized)) return { value: row.value, from: 'avatar_text', source: row.source };
 	}
 	const config = options.config || loadAdDetectionConfig(env);
 	for (const row of await loadAdFingerprints(env)) {
@@ -39331,9 +39444,22 @@ async function readAdLLMOutcome(env, nowSeconds) {
 async function readAvatarVisionQuota(env, nowSeconds, prefix = 'avatar') {
 	const today = new Date(nowSeconds * 1000).toISOString().slice(0, 10);
 	const savedDay = await readAdScanState(env, prefix + '_day', '');
-	const count = savedDay === today ? (Number(await readAdScanState(env, prefix + '_count', '0')) || 0) : 0;
-	if (savedDay !== today) await writeAdScanState(env, prefix + '_day', today, nowSeconds);
-	return { today, used: count };
+	if (savedDay === today) return { today, used: Number(await readAdScanState(env, prefix + '_count', '0')) || 0 };
+	// 【2026-12-01 修】与 readImageVisionQuota 同一个 bug：旧实现只写 day、不写 count。
+	// 第一次读拿到 0（正确），但 count 还停在昨天的数字 —— 同一个请求链里第二次读
+	// 就是「day=今天、count=昨天」，头像额度当天直接锁死，/adstats 只显示一行「已用满」。
+	// day 与 count 用 batch 原子写，避免两次独立写之间被穿插出中间态。
+	try {
+		await env.DB.batch([
+			env.DB.prepare('INSERT INTO ad_scan_state (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at')
+				.bind(prefix + '_day', today, Number(nowSeconds) || 0),
+			env.DB.prepare('INSERT INTO ad_scan_state (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at')
+				.bind(prefix + '_count', '0', Number(nowSeconds) || 0)
+		]);
+	} catch (error) {
+		console.error('[广告检测] 跨天清零头像额度失败 key=' + String(prefix) + ':', error);
+	}
+	return { today, used: 0 };
 }
 
 // 视觉识别失败的统一日志。
@@ -39791,8 +39917,14 @@ async function runAdAvatarVision(env, options = {}) {
 		if (verdict === 'ad') stats.ad += 1;
 		else if (verdict === 'clean') stats.clean += 1;
 		if (verdict !== 'pending') stats.done += 1;
-		used += 1;
-		await writeAdScanState(env, quotaPrefix + '_count', String(used), Math.floor(Date.now() / 1000));
+		// 【额度记账】只有真正调了模型的才扣一份。skipBump 的三种分支（文件永久失效 /
+		// 非位图 / 模型侧暂态）全部死在 ai.run【之前】或根本没进模型，一个 Neurons 没花 ——
+		// 让它们照旧 used+1 等于把当天预算烧在文件本身没了的图上，50 张失效头像就能
+		// 把额度吃光，正常头像一张都判不了（旧口径的实况：跑批后 /adstats 显示 20/20）。
+		if (!skipBump) {
+			used += 1;
+			await writeAdScanState(env, quotaPrefix + '_count', String(used), Math.floor(Date.now() / 1000));
+		}
 	}
 	console.log('[广告检测·头像] 本轮 队列=' + stats.queued + ' 完成=' + stats.done
 		+ ' 广告=' + stats.ad + ' 干净=' + stats.clean + ' 失败=' + stats.failed
@@ -39837,6 +39969,45 @@ async function readImageVisionQuota(env, nowSeconds, prefix = 'img') {
 
 // ===== 正文图片视觉识别（L2）=====
 // 结构照抄 runAdAvatarVision：cron 队列消费、按张数熔断、逐张推 vision_checked_at。
+// 【2026-11-30 视觉额度原子预留】三处实时/抽查路径（正文图、头像、贴纸包）
+// 原先都是 readXxxVisionQuota 读出来、判 remaining、再在结尾 writeAdScanState 写回
+// 「used + n」。这中间隔着 getFile + 下载 + 模型调用（几百毫秒到几秒），
+// 并发窗口极大：同一批 12 个请求可以各自读到 used=0、各自放行、各自写回，
+// 实际花了 12 次钱却只记 1 次 —— 付费层超出不报错，是照单计费。
+// 与 bumpAdScanCounter 同一个修法：把「判额度 + 自增」压成一条 UPSERT，
+// 靠 RETURNING 拿到预留后的值；跨天时用 updated_at 判断，顺带把计数重置成 1。
+// 返回 null 表示额度已满（或当天关闭），调用方按「没判成」处理。
+async function reserveAdVisionQuota(env, prefix, limit, nowSeconds) {
+	const cap = Number(limit);
+	if (!env?.DB || !(cap > 0)) return null;
+	const now = Number(nowSeconds) || Math.floor(Date.now() / 1000);
+	const dayStart = Math.floor(now / 86400) * 86400;
+	try {
+		const row = await env.DB.prepare(
+			'INSERT INTO ad_scan_state (key, value, updated_at) VALUES (?, \'1\', ?) '
+			+ 'ON CONFLICT(key) DO UPDATE SET '
+			+ 'value = CASE WHEN ad_scan_state.updated_at < ? THEN \'1\' '
+			+ 'ELSE CAST(CAST(ad_scan_state.value AS INTEGER) + 1 AS TEXT) END, '
+			// 【2026-12-01 修】updated_at 只进不退：一次跨午夜迟到的预留带着前一天的时间戳，
+			// 若照抄 excluded.updated_at 就会把日期标签倒退，下一次正常预留又判成「跨天」，
+			// 把当天已用的份数重置成 1 —— 额度凭空多出一整池。
+			+ 'updated_at = CASE WHEN ad_scan_state.updated_at > excluded.updated_at '
+			+ 'THEN ad_scan_state.updated_at ELSE excluded.updated_at END '
+			+ 'WHERE ad_scan_state.updated_at < ? OR CAST(ad_scan_state.value AS INTEGER) < ? '
+			+ 'RETURNING value'
+		).bind(String(prefix) + '_count', now, dayStart, dayStart, cap).first();
+		if (!row) return null;
+		// 日期键与计数分开写：它只是给人看的标签，写失败不影响已经预留的额度。
+		await writeAdScanState(env, String(prefix) + '_day', new Date(now * 1000).toISOString().slice(0, 10), now);
+		return { used: Number(row.value) || 1, limit: cap };
+	} catch (error) {
+		// 【不能按零额度放行】存储挂了就当作「预留失败」，调用方据此停止模型调用 ——
+		// 放行等于在账本不可用的时候无限烧钱。
+		console.error('[广告检测] 视觉额度预留失败 prefix=' + String(prefix) + ':', error?.message || error);
+		return null;
+	}
+}
+
 // 挂 cron 而不是消息路径的理由与头像完全相同 —— 一次推理要 getFile + 下载 +
 // 模型调用，挂在消息上会拖慢每一次回复，且撞子请求配额；付费层解决的是
 // 「超限报错」，解决不了「每条消息慢半秒」。
@@ -40018,8 +40189,12 @@ async function runAdImageVision(env, options = {}) {
 		if (verdict === 'ad') stats.ad += 1;
 		else if (verdict === 'clean') stats.clean += 1;
 		if (verdict !== 'pending') stats.done += 1;
-		used += 1;
-		await writeAdScanState(env, quotaPrefix + '_count', String(used), Math.floor(Date.now() / 1000));
+		// 与头像轨同一口径（见 runAdAvatarVision 同名注释）：skipBump 的分支一个
+		// Neurons 都没花，不扣当日预算。
+		if (!skipBump) {
+			used += 1;
+			await writeAdScanState(env, quotaPrefix + '_count', String(used), Math.floor(Date.now() / 1000));
+		}
 	}
 	console.log('[广告检测·图片] 本轮 队列=' + stats.queued + ' 完成=' + stats.done
 		+ ' 广告=' + stats.ad + ' 干净=' + stats.clean + ' 失败=' + stats.failed
@@ -40134,8 +40309,10 @@ async function judgeAdMediaRealtime(env, media, userId, options = {}) {
 	// 原行，applyImageVerdict 照旧原样放过，只是调用方据此给第一主人推一条带按钮的通知。
 	const base = row || { file_unique_id: key, verdict: 'pending', hits: 0, source: null, last_user_id: uid };
 	const nowSeconds = Math.floor(Date.now() / 1000);
-	const quota = await readImageVisionQuota(env, nowSeconds, 'img');
-	if (dailyLimit - quota.used <= 0) return adImageMiss(base, 'quota');
+	// 【2026-11-30】原子预留，判额度与自增是同一条 SQL —— 见 reserveAdVisionQuota。
+	// 旧实现「读出来 → 判 remaining → 末尾写回 used+1」在并发下会重复放行。
+	const quota = await reserveAdVisionQuota(env, 'img', dailyLimit, nowSeconds);
+	if (!quota) return adImageMiss(base, 'quota');
 	if ((await readVisionBreakState(env, nowSeconds)).broken) return adImageMiss(base, 'break');
 
 	// ③ 当场判。media.visionFileId 是 extractAdMedia 挑好的「能喂模型的那一份」：
@@ -40217,7 +40394,6 @@ async function judgeAdMediaRealtime(env, media, userId, options = {}) {
 		console.error('[图片实时判定] 写回结果失败:', error);
 	}
 	if (!skipBump) await bumpVisionBreakState(env, !modelFailed, Math.floor(Date.now() / 1000));
-	await writeAdScanState(env, 'img_count', String(quota.used + 1), Math.floor(Date.now() / 1000));
 
 	if(capturedImage&&verdict==='pending')await cacheAdReviewAsset(env,'image',key,capturedImage,staticContent?'body':'thumbnail');
 	const latestRow = await readAdImage(env, key);
@@ -40597,6 +40773,12 @@ async function judgeAdAvatarRealtime(env, avatarId, profile, options = {}) {
 	// 治的是 6101665227 那一类：头像上明写「看我简介」，clef 判成 clean 后命中库直接返回，
 	// 这张图之后永远不会再被看第二眼。人工判过的（source='manual'）永不补读 ——
 	// 主人拍过板的结论不让模型再改。
+	// 【2026-12-01 口径修正】isReread 的判据从「本体 verdict 不是 pending」改为
+	// 「本体已经有过一次视觉判定（vision_checked_at > 0）」。2026-11-17 起 clef 判 clean
+	// 即终局，头像本体永远停在 pending（只有判 ad 才写 clean/ad 结论），旧判据把
+	// 「clef 判过干净但没读过字」这一大类误判成本体未判过 → 走首判路径，每条消息
+	// 重下载 + 烧一次 clef。新判据下，凡判过（无论 pending/clean/ad）且还没读过字的
+	// 都走补读路径，补读一次后就凭 ocr_at 冷却 24 小时不再重烧。
 	const isReread = Boolean(row) && String(row.verdict || '') !== 'pending';
 	if (row) {
 		// 【方案 A】已移出识别队列的 pending 头像（vision_checked_at 在远期），
@@ -40626,8 +40808,9 @@ async function judgeAdAvatarRealtime(env, avatarId, profile, options = {}) {
 	const dailyLimit = Number(config.avatarVisionDaily);
 	if (dailyLimit <= 0) return row || null;
 	const nowSeconds = Math.floor(Date.now() / 1000);
-	const quota = await readAvatarVisionQuota(env, nowSeconds, 'avatar');
-	if (dailyLimit - quota.used <= 0) return row || null;
+	// 【2026-11-30】原子预留，与正文图同一修法，见 reserveAdVisionQuota。
+	const quota = await reserveAdVisionQuota(env, 'avatar', dailyLimit, nowSeconds);
+	if (!quota) return row || null;
 	if ((await readVisionBreakState(env, nowSeconds)).broken) return row || null;
 
 	// ③ 当场判。优先用库里存的句柄；失效时换成用户【当前】的头像再试一次 ——
@@ -40691,8 +40874,11 @@ async function judgeAdAvatarRealtime(env, avatarId, profile, options = {}) {
 		} else {
 		verdict = judge.ad ? 'ad' : 'clean';
 		ocrText = judge.text;
-		const seeded=AD_AVATAR_TEXT_SEED.find(value=>normalizeAdAvatarText(ocrText).includes(normalizeAdAvatarText(value)));
-		const textEvidence=isReliableAdAvatarText({ocr_text:ocrText,textHit:seeded?{value:seeded}:null});
+		// 头像文字比特征库：原来这里只拿 AD_AVATAR_TEXT_SEED 常量比，库里后补的种子
+		//（如主人特批的 A6api）和 ocr 学到的整段原文都够不到，实时判定路径形同虚设。
+		// 改成走 matchAdAvatarText（带 60s 缓存），种子命中即判 ad。
+		const liveTextHit = await matchAdAvatarText(env, ocrText);
+		const textEvidence = isReliableAdAvatarText({ ocr_text: ocrText, textHit: liveTextHit });
 		if(textEvidence)verdict='ad';
 		else if(judge.ad){
 			contentResult=await verifyAdImageVisibleContent(env,{fileUniqueId:'avatar:'+key,kind:'photo'},bytesToBase64(new Uint8Array(buffer)),judge);
@@ -40758,7 +40944,6 @@ async function judgeAdAvatarRealtime(env, avatarId, profile, options = {}) {
 		console.error('[头像实时判定] 写回结果失败:', error);
 	}
 	if (!skipBump) await bumpVisionBreakState(env, !modelFailed, Math.floor(Date.now() / 1000));
-	await writeAdScanState(env, 'avatar_count', String(quota.used + 1), Math.floor(Date.now() / 1000));
 
 	if(capturedAvatar&&!isVerifiedAdAvatarRow(withContent({verdict,ocr_text:ocrText,ocr_verdict:ocrVerdict,ocr_at:ocrAt,source:'vision'},contentResult)))await cacheAdReviewAsset(env,'avatar',key,capturedAvatar);
 	if (verdict === 'pending') return row ? { ...row, verdict: 'pending', missReason: 'no_reliable_ad_evidence' } : null;
@@ -42026,6 +42211,12 @@ function adAsciiWordPresent(source, word) {
 // （日常问候 / 反诈举报语境 / 技术语境），只能整段放过。
 function adExemptAnalysis(text) {
 	const source = String(text || '');
+	// 【2026-12-01 主人特批：a6api 全词不可豁免】A6api 是主人人工 /spam 提交确认过的
+	// 广告品牌（头像 + 资料卡 + 域名 www.a6api.ai / a6api.com 全在库）。技术群里
+	// 「Token 交流站」「API 接口」这类词本是豁免词，广告号拿它们当护身符把 score
+	// 压到 -3 放行。api / token 单独出现照常豁免，只有 a6api 这个【全词】出现才
+	// 整段豁免失效 —— 前后不能是 ASCII 字母数字下划线，mya6apix 这类不算。
+	if (/(?:^|[^a-z0-9_])a6api(?=$|[^a-z0-9_])/i.test(source)) return { hits: [], contextual: false };
 	// 【2026-11-15 线上漏放】≥2 个 @xxxbot、正文几乎没有自然语言、无斜杠命令 ——
 	// 这是形态 B 的批量代发诱饵，「bot」在这里不是技术豁免词。旧逻辑把整条正文
 	// 判成「命中豁免词 bot」、位置证据 grade=0，形态 B 强档永远拿不到证据，
@@ -43957,18 +44148,21 @@ async function learnAdFeaturesOnVerdict(env, evaluation, options = {}) {
 			const convictedByAvatarLayer = (evaluation?.reasons || [])
 				.some((r) => String(r) === AD_CONVICT_MARK + '头像');
 			if ((!convictedByAvatarLayer||options.eventKey) && await step('avatar:'+immediateAvatar,()=>options.eventKey&&options.ownerConfirmed?true:learnAdAvatarOnBan(env, immediateAvatar, userId))) avatars += 1;
-			// 头像上读到的字学进头像文字库（主人口径「查杀并自动学习该特征入头像特征库」）。
+			// 定罪即学习：把这张头像上读到的字学进头像文字库（source='ocr'）。
 			// 只学两种：头像文字层自己定的罪（字已命中特征库，整段原文入库拦同款），
 			// 或模型自己也判这张图是广告（verdict='ad'）—— 被别的通道定罪的人，
 			// 头像上的字可能只是普通文字（店名、海报），不能跟着学。
+			// 【2026-12-01 主人特批例外】人工 /spam 提交（ownerConfirmed）时无条件学：
+			// 纯品牌名「A6api」这类过不了 isReliableAdAvatarText 的招揽词门槛，
+			// 而主人 spam 提交过的头像就是必杀特征，不能再被词表挡回 clean。
 			try {
 				const avatarRow = await readAdAvatar(env, immediateAvatar);
 				const ocrText = String(avatarRow?.ocr_text || '').trim();
 				const byAvatarText = (evaluation?.reasons || []).some((r) => String(r) === AD_CONVICT_MARK + '文字头像');
 				if (ocrText && String(avatarRow?.source || '') !== 'manual'
-					&& (byAvatarText || String(avatarRow?.verdict || '') === 'ad')) {
+					&& (options.ownerConfirmed || byAvatarText || String(avatarRow?.verdict || '') === 'ad')) {
 					const textHit=await matchAdAvatarText(env,ocrText);
-					if(isReliableAdAvatarText({ocr_text:ocrText,textHit}))await step('avatar_text:'+immediateAvatar,()=>learnAdAvatarText(env, ocrText,{eventKey:options.eventKey}));
+					if(options.ownerConfirmed||isReliableAdAvatarText({ocr_text:ocrText,textHit}))await step('avatar_text:'+immediateAvatar,()=>learnAdAvatarText(env, ocrText,{eventKey:options.eventKey}));
 				}
 			} catch (_) { errors.push('avatar_text'); }
 			// 会员标跟着同一条路径学：两者都来自同一份 getChat 响应，
@@ -44365,6 +44559,21 @@ async function enforceAdDetection(env, input, evaluation, options = {}) {
 	let autoCaseId = automatic ? String(options.automaticCaseId || newAutomaticAdCaseId()) : '';
 	const automaticTargets = [];
 	let prepareAutomaticTarget = null;
+	// 【2026-11-30 证据先于删除】原文马上要被封禁的 revoke_messages 与
+	// cleanupCurrentChatUserMessages 撤走，而主人复核（以及下方那条纠错通知）需要看到
+	// 「被处理的那条消息本身」。先把触发消息静默复制到本群留底：disable_notification
+	// 保证群里不响铃、不闪红点，不会把一次清理变成一次打扰。
+	// 复制失败不影响处置 —— D1 里的 saveAdCaseTrace 仍然是证据主源，
+	// 这里只是给主人一个能直接点开看的位置。
+	// 顺序要求：复制必须发生在封禁与删除之前，否则消息已被 revoke_messages 带走。
+	let evidenceMessageId=0;
+	{
+		const copyTargetId=Number(input?.messageId)>0&&!isTelegramServiceMessage(input.message||{})?Number(input.messageId):0;
+		if(copyTargetId>0&&chatId&&!options.suppressNotify) try {
+			const copied=await copyMessageToChat(chatId,chatId,copyTargetId,{disableNotification:true});
+			if(copied?.ok===true) evidenceMessageId=Number(copied.result?.message_id)||0;
+		} catch (error) { console.error('[广告检测] 复制原消息留证失败:', error?.message||error); }
+	}
 	// 先发起拒绝，同时登记禁言并核对成员状态；拒绝接口变慢不阻塞已经入群的用户禁言。
 	const joinReceiptPromise = joinRequest
 		? options.reviewJoinRequest?.declined ? Promise.resolve({ ok:true }) : declineJoinRequest(env,chatId,userId,{detailed:true,request:input.message.adJoinRequest,reviewGuard:options.reviewGuard,timeoutMs:options.telegramTimeoutMs})
@@ -44418,6 +44627,9 @@ async function enforceAdDetection(env, input, evaluation, options = {}) {
 		console.error('[广告检测] 加入黑名单失败:', error);
 		blacklistCode = 'ERROR';
 	}
+
+	// 触发消息 ID 在这里先算一次，下面清扫段复用同一个值（口径必须一致）。
+	const triggerMessageId=Number(input?.messageId)>0&&!isTelegramServiceMessage(input.message||{})?Number(input.messageId):0;
 
 	let banResults = [];
 	const reviewExecution=automatic&&options.reviewExecution?.userId===userId&&options.reviewExecution.chatId===chatId?options.reviewExecution:null;
@@ -44666,7 +44878,6 @@ async function enforceAdDetection(env, input, evaluation, options = {}) {
 	// 常常先发广告再触发入群复核，缓存里那几条必须一起收走。
 	let messageDeletion=options.reviewMessageDeletion||null;
 	let messageCleanup=null;
-	const triggerMessageId=Number(input?.messageId)>0&&!isTelegramServiceMessage(input.message||{})?Number(input.messageId):0;
 
 	// 【2026-11-26 通知证据链】必须在 cleanupCurrentChatUserMessages 删原文之前冻结现场。
 	// 通知里的「定位违规痕迹」只读这份快照，不再依赖群内那条会被删掉的消息。
@@ -44726,6 +44937,21 @@ async function enforceAdDetection(env, input, evaluation, options = {}) {
 			});
 		} catch (error) {
 			console.error('[广告检测] 推送判定通知失败:', error);
+		}
+		// 【2026-11-30 纠错就地回复】判定通知可能被后续消息顶走，主人回头找不到是哪条被处理了。
+		// 证据消息在群里（上面静默复制的那条），这里再回一条只挂「误封解除」一个按钮的短通知，
+		// 直接 reply 到证据上 —— 点开群就能看见「这条被删了，判错了点这里」。
+		// 只给一个按钮是刻意的：回复挂在证据上时，上下文已经说清是哪条，
+		// 解封 / 加白名单那两档留给私聊里的完整回执，避免群里误点。
+		if (evidenceMessageId > 0 && automatic && !joinRequest && !approvedJoin && options.drillCloseReplay !== true) try {
+			await sendTelegramMessage(chatId,
+				'⚠️ 本条消息已按广告处置：<code>' + escapeHtml(userId) + '</code>'
+				+ (seq ? '\n判定序号 <code>' + escapeHtml(String(seq)) + '</code>（第一主人可用 /ignore 撤销）' : '')
+				+ '\n如属误判，点下方按钮解除。',
+				{ inline_keyboard: [[{ text: '↩️ 误封解除（撤销关联学习）', callback_data: ADFIX_BUTTON_PREFIX + 'ig:' + Number(seq || 0) }]] },
+				evidenceMessageId);
+		} catch (error) {
+			console.error('[广告检测] 发送证据纠错通知失败:', error?.message || error);
 		}
 		// 第一道防线（入群申请/已入群）同样要通知独立群群主；没有正文消息时
 		// 不挂 trace 按钮，但通知本身带完整资料依据，群主仍可判断是否误封。
@@ -44998,7 +45224,7 @@ async function screenAdJoinMember(env, member, options = {}) {
     const joinCollect=collectGlobalDryRunEvaluation(env,inspection,null,{source:options.source||'join',normalDetection:!drill,scopeChatId:chatId,
       refreshProfile:true,config:options.config,whitelist:options.whitelist,reviewPool:'join',forceReview:true});
     if(options.ctx&&typeof options.ctx.waitUntil==='function')options.ctx.waitUntil(Promise.resolve(joinCollect).catch(()=>{}));
-    const result=await raceWithTimeout(joinCollect,AD_JOIN_DETECT_BUDGET_MS,null);
+    const result=await raceWithTimeout(joinCollect,12000,null);
     if(!result){
       await enqueueAdPendingDetection(env,'join',{chatId:String(chatId||''),chatTitle:options.chatTitle||'',
         messageId:options.messageId||0,source:options.source||'join',joinDate:Number(options.joinDate)||0,
