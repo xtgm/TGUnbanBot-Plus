@@ -4173,6 +4173,34 @@ async function retryD1Read(loader) {
 	}
 }
 
+// 【2026-12-03 修】D1 写路径重试。
+// 12-02 线上 `D1_ERROR: internal error; reference=e_...` 全打在写路径上
+//（跨天清零 / 额度自增 / 观测计数 / 写入扫描状态 / 深度判定去重键），
+// 而这些写此前只有 console.error、从不重试 —— 一次平台抖动就丢计数、刷 error。
+// 读路径早有 retryD1Read；写路径缺同一层兜底。
+//
+// 【幂等性是分水岭】只有确定「没落库」的过载类错误才重放：
+//   · too much load / overloaded / internal error / sqlite_busy —— D1 明确拒绝、未提交，重放安全；
+//   · network connection lost —— 结果不确定，非幂等自增重放会双计，一律不重试。
+// idempotent=true（UPSERT/清零这类重复执行结果一致）时，网络类也可重放。
+function isRetryableWriteError(error, idempotent) {
+	if (!isTransientD1SchemaError(error)) return false;
+	if (idempotent) return true;
+	const detail = formatD1SchemaError(error).toLowerCase();
+	return !detail.includes('network connection lost');
+}
+
+async function retryD1Write(loader, options = {}) {
+	const idempotent = options.idempotent === true;
+	for (let attempt = 1; ; attempt++) {
+		try { return await loader(); }
+		catch (error) {
+			if (attempt >= 4 || !isRetryableWriteError(error, idempotent)) throw error;
+			await new Promise(resolve => setTimeout(resolve, 120 * attempt + Math.floor(Math.random() * 80)));
+		}
+	}
+}
+
 async function runD1SchemaStatement(env, label, sql, options = {}) {
 	const optional = options.optional === true;
 	const maxAttempts = Math.max(1, Math.min(Number(options.maxAttempts) || 3, 3));
@@ -20432,10 +20460,10 @@ async function reserveAdImageSimilarityQuota(env, scope) {
 	const day = new Date().toISOString().slice(0, 10);
 	try {
 		// INSERT/UPDATE 是同一条原子语句：并发 isolate 不会各自读到旧额度后重复花钱。
-		const row = await env.DB.prepare('INSERT INTO ad_scan_state (key, value, updated_at) VALUES (?, \'1\', ?) '
+		const row = await retryD1Write(() => env.DB.prepare('INSERT INTO ad_scan_state (key, value, updated_at) VALUES (?, \'1\', ?) '
 			+ 'ON CONFLICT(key) DO UPDATE SET value = CAST(ad_scan_state.value AS INTEGER) + 1, updated_at = excluded.updated_at '
 			+ 'WHERE CAST(ad_scan_state.value AS INTEGER) < ? RETURNING value')
-			.bind((review ? 'img_review_count:' : 'img_similarity_count:') + day, Math.floor(Date.now() / 1000), limit).first();
+			.bind((review ? 'img_review_count:' : 'img_similarity_count:') + day, Math.floor(Date.now() / 1000), limit).first());
 		return row ? { ok: true, day, used: Number(row.value), limit } : { ok: false, reason: 'daily_limit' };
 	} catch (_) { return { ok: false, reason: 'quota_error' }; }
 }
@@ -32035,17 +32063,17 @@ function adScanStatePrefixUpperBound(prefix) {
 async function writeAdEmbedCache(env, key, vector, nowSeconds) {
 	if (!env?.DB) return;
 	try {
-		await env.DB.prepare(
+		await retryD1Write(() => env.DB.prepare(
 			'INSERT INTO ad_scan_state (key, value, updated_at) VALUES (?, ?, ?) '
 			+ 'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at')
-			.bind(AD_EMBED_CACHE_PREFIX + key, JSON.stringify(vector), Number(nowSeconds) || 0).run();
+			.bind(AD_EMBED_CACHE_PREFIX + key, JSON.stringify(vector), Number(nowSeconds) || 0).run(), { idempotent: true });
 		if (++adEmbedPruneTick % AD_PRUNE_EVERY_N_WRITES === 0) {
-			await env.DB.prepare(
+			await retryD1Write(() => env.DB.prepare(
 				'DELETE FROM ad_scan_state WHERE key IN ('
 				+ 'SELECT key FROM ad_scan_state WHERE key >= ? AND key < ? AND updated_at < ? LIMIT ?)')
 				.bind(AD_EMBED_CACHE_PREFIX, adScanStatePrefixUpperBound(AD_EMBED_CACHE_PREFIX),
 					Number(nowSeconds) - AD_EMBED_CACHE_TTL_SECONDS,
-					AD_EMBED_CACHE_PRUNE_BATCH * AD_PRUNE_EVERY_N_WRITES).run();
+					AD_EMBED_CACHE_PRUNE_BATCH * AD_PRUNE_EVERY_N_WRITES).run(), { idempotent: true });
 		}
 	} catch (error) {
 		// 写不进去只是失去跨实例复用，向量已经算出来了 —— 不能因此报错。
@@ -35253,17 +35281,17 @@ async function hasAdLLMSeenInD1(env, key, nowSeconds) {
 async function markAdLLMSeenInD1(env, key, nowSeconds) {
 	if (!env?.DB) return;
 	try {
-		await env.DB.prepare(
+		await retryD1Write(() => env.DB.prepare(
 			'INSERT INTO ad_scan_state (key, value, updated_at) VALUES (?, ?, ?) '
 			+ 'ON CONFLICT(key) DO UPDATE SET updated_at = excluded.updated_at')
-			.bind(AD_LLM_SEEN_PREFIX + key, '1', Number(nowSeconds) || 0).run();
+			.bind(AD_LLM_SEEN_PREFIX + key, '1', Number(nowSeconds) || 0).run(), { idempotent: true });
 		if (++adLLMSeenPruneTick % AD_PRUNE_EVERY_N_WRITES === 0) {
-			await env.DB.prepare(
+			await retryD1Write(() => env.DB.prepare(
 				'DELETE FROM ad_scan_state WHERE key IN ('
 				+ 'SELECT key FROM ad_scan_state WHERE key >= ? AND key < ? AND updated_at < ? LIMIT ?)')
 				.bind(AD_LLM_SEEN_PREFIX, adScanStatePrefixUpperBound(AD_LLM_SEEN_PREFIX),
 					Number(nowSeconds) - AD_LLM_SEEN_TTL_SECONDS,
-					AD_LLM_SEEN_PRUNE_BATCH * AD_PRUNE_EVERY_N_WRITES).run();
+					AD_LLM_SEEN_PRUNE_BATCH * AD_PRUNE_EVERY_N_WRITES).run(), { idempotent: true });
 		}
 	} catch (error) {
 		// 写不进去只是失去跨实例去重，判定本身已经做完了 —— 不能因此报错。
@@ -37383,8 +37411,8 @@ async function inspectAdDynamicContent(env, media) {
 	const lockKey = key + ':lock', token = crypto.randomUUID();
 	let claimed = false;
 	try {
-		const claim = await env.DB.prepare("INSERT INTO ad_scan_state(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at WHERE ad_scan_state.updated_at<=? RETURNING value")
-			.bind(lockKey, token, now, now - 180).first();
+		const claim = await retryD1Write(() => env.DB.prepare("INSERT INTO ad_scan_state(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at WHERE ad_scan_state.updated_at<=? RETURNING value")
+			.bind(lockKey, token, now, now - 180).first(), { idempotent: true });
 		if (!claim) return pending('dynamic_busy');
 		claimed = true;
 		saved = await read();
@@ -37407,8 +37435,8 @@ async function inspectAdDynamicContent(env, media) {
 			if ((await readVisionBreakState(env, now)).broken) return pending('break');
 			// 与已有识图共用日额度，先原子预留，再进行模型调用。
 			const dayStart = Math.floor(now / 86400) * 86400;
-			const quota = await env.DB.prepare("INSERT INTO ad_scan_state(key,value,updated_at) VALUES('img_count','1',?) ON CONFLICT(key) DO UPDATE SET value=CASE WHEN ad_scan_state.updated_at<? THEN '1' ELSE CAST(CAST(ad_scan_state.value AS INTEGER)+1 AS TEXT) END,updated_at=excluded.updated_at WHERE ad_scan_state.updated_at<? OR CAST(ad_scan_state.value AS INTEGER)<? RETURNING value")
-				.bind(now, dayStart, dayStart, config.imageVisionDaily).first();
+			const quota = await retryD1Write(() => env.DB.prepare("INSERT INTO ad_scan_state(key,value,updated_at) VALUES('img_count','1',?) ON CONFLICT(key) DO UPDATE SET value=CASE WHEN ad_scan_state.updated_at<? THEN '1' ELSE CAST(CAST(ad_scan_state.value AS INTEGER)+1 AS TEXT) END,updated_at=excluded.updated_at WHERE ad_scan_state.updated_at<? OR CAST(ad_scan_state.value AS INTEGER)<? RETURNING value")
+				.bind(now, dayStart, dayStart, config.imageVisionDaily).first());
 			if (!quota) return pending('quota');
 			await writeAdScanState(env, 'img_day', new Date(now * 1000).toISOString().slice(0, 10), now, { strict: true });
 			const described = await describeAdImageSimilarityContent(env, '', { content, video: format === 'video', quotaScope: 'review',
@@ -38366,10 +38394,10 @@ async function writeAdScanState(env, key, value, nowSeconds = Math.floor(Date.no
 		return;
 	}
 	try {
-		const result = await env.DB.prepare(
+		const result = await retryD1Write(() => env.DB.prepare(
 			'INSERT INTO ad_scan_state (key, value, updated_at) VALUES (?, ?, ?) '
 			+ 'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
-		).bind(String(key), String(value), Number(nowSeconds) || 0).run();
+		).bind(String(key), String(value), Number(nowSeconds) || 0).run(), { idempotent: true });
 		if (options.strict && result?.success === false) throw new Error('扫描状态写入失败');
 	} catch (error) {
 		console.error('[广告检测] 写入扫描状态失败:', error);
@@ -38405,7 +38433,7 @@ function adScanCounterStatement(env, key, delta, nowSeconds) {
 async function bumpAdScanCounter(env, key, delta = 1, nowSeconds = 0) {
 	if (!env?.DB) return;
 	try {
-		await adScanCounterStatement(env, key, delta, nowSeconds).run();
+		await retryD1Write(() => adScanCounterStatement(env, key, delta, nowSeconds).run());
 	} catch (error) {
 		// 计数失败不能把判定链带崩 —— 与 writeAdScanState 同一口径，只记日志。
 		console.error('[广告检测] 计数自增失败 key=' + key + ':', error);
@@ -39463,7 +39491,7 @@ async function bumpAdLLMQuota(env, pool, nowSeconds) {
 		statements.push(adScanCounterStatement(env, 'llm_pool_' + pool, 1, nowSeconds));
 	}
 	try {
-		await env.DB.batch(statements);
+		await retryD1Write(() => env.DB.batch(statements));
 	} catch (error) {
 		console.error('[广告检测] 额度自增失败 pool=' + String(pool) + ':', error);
 	}
@@ -39506,10 +39534,10 @@ async function readAdLLMQuota(env, nowSeconds) {
 			['llm_last_success_seq', '0']
 		];
 		try {
-			await env.DB.batch(resets.map(([key, value]) => env.DB.prepare(
+			await retryD1Write(() => env.DB.batch(resets.map(([key, value]) => env.DB.prepare(
 				'INSERT INTO ad_scan_state (key, value, updated_at) VALUES (?, ?, ?) '
 				+ 'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
-			).bind(key, String(value), Number(nowSeconds) || 0)));
+			).bind(key, String(value), Number(nowSeconds) || 0))), { idempotent: true });
 		} catch (error) {
 			// 清零失败不能把判定链带崩 —— 与 writeAdScanState 同一口径，只记日志。
 			console.error('[广告检测] 跨天清零额度失败:', error);
@@ -39553,7 +39581,7 @@ async function bumpAdLLMOutcome(env, reachedLine) {
 	const statements = [adScanCounterStatement(env, 'llm_hits', 1, now)];
 	if (reachedLine) statements.push(adScanCounterStatement(env, 'llm_bans', 1, now));
 	try {
-		await env.DB.batch(statements);
+		await retryD1Write(() => env.DB.batch(statements));
 	} catch (error) {
 		console.error('[广告检测] 观测计数自增失败:', error);
 	}
@@ -39620,12 +39648,12 @@ async function readAvatarVisionQuota(env, nowSeconds, prefix = 'avatar') {
 	// 就是「day=今天、count=昨天」，头像额度当天直接锁死，/adstats 只显示一行「已用满」。
 	// day 与 count 用 batch 原子写，避免两次独立写之间被穿插出中间态。
 	try {
-		await env.DB.batch([
+		await retryD1Write(() => env.DB.batch([
 			env.DB.prepare('INSERT INTO ad_scan_state (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at')
 				.bind(prefix + '_day', today, Number(nowSeconds) || 0),
 			env.DB.prepare('INSERT INTO ad_scan_state (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at')
 				.bind(prefix + '_count', '0', Number(nowSeconds) || 0)
-		]);
+		]), { idempotent: true });
 	} catch (error) {
 		console.error('[广告检测] 跨天清零头像额度失败 key=' + String(prefix) + ':', error);
 	}
@@ -40124,12 +40152,12 @@ async function readImageVisionQuota(env, nowSeconds, prefix = 'img') {
 	// 两次独立写之间被别的请求穿插会留下「day=今天、count=昨天」的中间态，
 	// 与 readAdLLMQuota 同一处理：用 batch 原子写，要么全成要么全不成。
 	try {
-		await env.DB.batch([
+		await retryD1Write(() => env.DB.batch([
 			env.DB.prepare('INSERT INTO ad_scan_state (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at')
 				.bind(prefix + '_day', today, Number(nowSeconds) || 0),
 			env.DB.prepare('INSERT INTO ad_scan_state (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at')
 				.bind(prefix + '_count', '0', Number(nowSeconds) || 0)
-		]);
+		]), { idempotent: true });
 	} catch (error) {
 		// 清零失败不能把判定链带崩 —— 与 readAdLLMQuota 同一口径，只记日志。
 		console.error('[广告检测] 跨天清零视觉额度失败 key=' + String(prefix) + ':', error);
@@ -40153,7 +40181,7 @@ async function reserveAdVisionQuota(env, prefix, limit, nowSeconds) {
 	const now = Number(nowSeconds) || Math.floor(Date.now() / 1000);
 	const dayStart = Math.floor(now / 86400) * 86400;
 	try {
-		const row = await env.DB.prepare(
+		const row = await retryD1Write(() => env.DB.prepare(
 			'INSERT INTO ad_scan_state (key, value, updated_at) VALUES (?, \'1\', ?) '
 			+ 'ON CONFLICT(key) DO UPDATE SET '
 			+ 'value = CASE WHEN ad_scan_state.updated_at < ? THEN \'1\' '
@@ -40165,7 +40193,7 @@ async function reserveAdVisionQuota(env, prefix, limit, nowSeconds) {
 			+ 'THEN ad_scan_state.updated_at ELSE excluded.updated_at END '
 			+ 'WHERE ad_scan_state.updated_at < ? OR CAST(ad_scan_state.value AS INTEGER) < ? '
 			+ 'RETURNING value'
-		).bind(String(prefix) + '_count', now, dayStart, dayStart, cap).first();
+		).bind(String(prefix) + '_count', now, dayStart, dayStart, cap).first());
 		if (!row) return null;
 		// 日期键与计数分开写：它只是给人看的标签，写失败不影响已经预留的额度。
 		await writeAdScanState(env, String(prefix) + '_day', new Date(now * 1000).toISOString().slice(0, 10), now);
