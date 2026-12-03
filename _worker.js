@@ -15270,7 +15270,10 @@ async function collectGlobalDryRunEvaluation(env, message, prior = null, options
 			username: profile.username || '', bio: profile.bio || '', text });
 		const bioProse = String(profile.bio || '').replace(/(?:https?:\/\/)?t\.me\/\S+|@[A-Za-z0-9_]+/gi, '');
 		const linkCandidate = extractAdProfileHandles(profile).length > 0 && !hasAdProtectedTechnicalContext(bioProse);
-		if (!filtered.bio && linkCandidate) filtered.bio = String(profile.bio || '');
+		// 【转接机器人豁免（2026-12-03）】bio 被豁免词清空后又因有 handle 还原给模型时，
+		// 抹掉转接语境覆盖的 @xxxbot —— 否则「私聊机器人 @xxx_bot」会原样送回模型当引流出口，
+		// 6968066608 就是在这里漏出去的（bio 还原 + 正文「拉人」→ 硬证据「出口∧招揽」）。
+		if (!filtered.bio && linkCandidate) filtered.bio = stripAdRelayBotMentions(String(profile.bio || ''));
 		const reviewProfile = { ...evaluationProfile, firstName: filtered.name, lastName: '', username: filtered.username, bio: filtered.bio,
 			...Object.fromEntries(['avatarText','badgeText','customEmojiText'].map(key=>[key,adPositionExemptHits(evaluationProfile[key]).length?'':evaluationProfile[key]])) };
 		const contactDisplay = message.contact ? [message.contact.first_name, message.contact.last_name].filter(Boolean).join(' ') : '';
@@ -16908,6 +16911,10 @@ async function handleGlobalDryRunMessage(message, env, options = {}) {
 		|| !options.profileOnly && (isTelegramServiceMessage(message) || !hasAdMessageContent(message))) return false;
 	if (!(await isDryRunGroup(env, chatId))) return false;
 	if (await isAdDryRunClosing(env)) return true;
+	// 【2026-12-01】有权限的人不参与演练：副主人、超管、任意配置群的群主/管理员都豁免。
+	// 演练只为普通用户画像，管理者身份本身就是安全信号，采样了他们只会污染特征分布。
+	// 用零成本判断（内存 + D1 缓存表），不在热路径发 Telegram API 请求。
+	if (isAdDetectionExemptUser(message.from.id) || await isConfiguredGroupAdmin(env, message.from.id)) return true;
 	// 演练只挡处置，不挡留痕：命中消息照常进缓存（is_ad=1，连带反查与 /search 排除都靠它），
 	// 但绝不写同款直封名单 —— 演练群后续同款仍走既有通道判定，避免演练反噬真处置。
 	try { await cacheModerationMessage(env, message, { isAd: true }); } catch (error) { console.error('[演练] 写入消息缓存失败:', error); }
@@ -26756,7 +26763,7 @@ function judgeAdJoinProfileMulti(card) {
 // 两个后台共用分类数据；检测词表按原顺序展开，避免展示内容与实际规则不一致。
 const AD_EXEMPT_KEYWORD_CATEGORIES = [
 	{ name: '通用技术术语', words: [
-	'双向', '机器人', 'bot', '开源', 'github', 'gitlab', '助手', '工具', '客服',
+	'双向', '机器人', 'bot', '传声筒', '开源', 'github', 'gitlab', '助手', '工具', '客服',
 	'通知', '订阅', '备份', '监控', '签到', '翻译', '下载', '论坛', '博客', '文档',
 	] },
 	// —— 代理传输协议 ——
@@ -28539,6 +28546,73 @@ function hasAdRepeatedSegment(text) {
 	return false;
 }
 
+// ===== 转接机器人豁免语境（2026-12-03 主人口径）=====
+//
+// 主人原话：「传声筒的意思应该跟双向机器人的意思差不多，我觉得不应该被检测并封禁。
+// 而且这也不算引流。豁免词的应用在于自动检测。所有的自动检测都应该走豁免词。因为是
+// 自动检测，所以要保证好正常用户不被误封。而在自动检测之前走豁免词为前提。」
+//
+// 【为什么单独成函数】`私聊机器人 @xxx_bot` / `双向机器人 @xxx_bot` 这类是转接、翻译、
+// 客服、双向私信的中继 bot，属于正常工具，不是把人往外导的广告出口。旧逻辑里
+// hasAdSuspiciousLink 只要看见任意 @xxxbot 就无条件 +2 / grade 3，LLM 硬证据又把
+// 「@handle 出口 ∧ 招揽动作」当成引流出口，于是「私聊机器人 @bot」+ 一句群规
+// （如「必须要拉人才可以」）就能凑成「引流出口与招揽同现」直接封号 —— 6968066608
+// 就是这么被封的。
+//
+// 【判据刻意宽松】只要同时满足：
+//   ① 文本里【恰好一个】@xxxbot；
+//   ② 转接类词紧贴在它【前面】8 字内（私聊 / 机器人 / 双向 / 传声筒 / 助手 / 工具 / 客服）；
+//   ③ 不含独立有害内容（色情 / 赌博 / 洗钱 / 招募佣金等，复用 hasAdIndependentHarmfulContent）。
+// 就认定这个 bot 提及是转接工具而非引流出口。
+//
+// 【为什么必须「恰好一个」】转接工具就是「一个」bot：`私聊机器人 @xxx_bot`。
+// 两个以上 bot 是引流矩阵，属于形态 B 强档：`@a_bot @b_bot 私聊`、`私聊 @a_bot @b_bot`
+// 都是基线里判死的真广告，只要给它们冠一个「私聊」就整段摘掉出口 = 直接放走。
+// 实测基线：这两条 formBHard=true / guilty=true；放宽成「有词就算」后全变 guilty=false。
+//
+// 【为什么要「紧挨着」】`@x_bot 私聊我 日赚三千` 里那个「私聊」是招揽话术，不是对 bot 的
+// 定性说明。只看「同段出现」会把这类一起放掉。窗口取前 8 字：足够盖住
+// 「双向传声筒 / 私聊机器人 / 客服助手 / 这是我的私聊机器人」这类定语，
+// 又不会跨句捞到「私聊我啊各位朋友大家好 @x_bot」这种上一句的招揽词。
+//
+// 【为什么不查 AD_TRADE_VERBS】「拉人才能进群」这类是群规说明，不是成交动作；用户明确
+// 要求转接 bot 不算引流。真广告不会只靠这一条放走：招揽∧行业同现的结构形态 A、
+// 指纹库命中、金额承诺通道全都还在，`收购 USDT 私聊 @xxx_bot` 照样被结构层封。
+// 这里只负责把「@bot 这个出口」从判据里摘掉，不负责给整条文案开无罪证明。
+// 【别把 'bot' 加进来】@xxxbot 自身就含 'bot' 子串，countAdKeywordHits 按 includes 匹配，
+// 一旦收 'bot'，任何 @xxxbot 都会被判成转接语境 —— 真广告「@a_bot @b_bot」也会被抹、
+// 形态 B 强档永远拿不到证据。中文「机器人」与英文 bot 不是同一串，不会互相误命中。
+const AD_RELAY_BOT_KEYWORDS = ['私聊', '机器人', '双向', '传声筒', '助手', '工具', '客服'];
+// @xxxbot 周围这个字数的窗口内出现转接类词，才算「在说明这个 bot 是转接工具」。
+const AD_RELAY_BOT_WINDOW = 8;
+function adRelayBotExemptContext(text) {
+	const source = String(text || '');
+	if (!source.trim()) return false;
+	// 【恰好一个 bot】两个以上是引流矩阵（形态 B 强档），不享受转接豁免。
+	const botNames = [...new Set((source.match(/@[A-Za-z0-9_]{2,}bot\b/gi) || []).map((x) => x.toLowerCase()))];
+	if (botNames.length !== 1) return false;
+	if (hasAdIndependentHarmfulContent(source)) return false;
+	// 【只认紧挨着 bot 的那几个词】在匹配位置前后开窗，压缩空白后比对。
+	// 不做全文 includes —— 「@x_bot 私聊我 日赚三千」的「私聊」在招揽，不是在给 bot 定性。
+	const hit = /@[A-Za-z0-9_]{2,}bot\b/i.exec(source);
+	if (!hit) return false;
+	// 【只认 bot 前面的定性词】中文的定语在前：`私聊机器人 @x_bot`、`双向传声筒 @relay_bot`。
+	// 反过来 `@x_bot 私聊我 日赚三千` 里的「私聊」在 bot 后面，是招揽话术，不是给它定性 ——
+	// 实测这类文案正是「挂一个转接词 + 招揽动作」的真广告，前后开窗会把它一起放掉。
+	// 所以窗口只向【前】开，不向【后】开。
+	const from = Math.max(0, hit.index - AD_RELAY_BOT_WINDOW);
+	const window = source.slice(from, hit.index);
+	return countAdKeywordHits(window, AD_RELAY_BOT_KEYWORDS).length > 0;
+}
+
+// 把被转接语境覆盖的 @xxxbot 提及抹成空格，供「出口识别」使用 —— 正文 / 招揽词不动。
+// 只抹 bot 提及，不抹普通 @handle 与电话：那些仍是独立出口，命中照旧算证据。
+function stripAdRelayBotMentions(text) {
+	const source = String(text || '');
+	if (!adRelayBotExemptContext(source)) return source;
+	return source.replace(/@[A-Za-z0-9_]{2,}bot\b/gi, ' ');
+}
+
 // 文本里是否含非白名单引流链接。
 //
 // 2026-09-08 主人下令重排本函数的三条判据，原话：「t.me 不该成为封禁词，也加豁免。
@@ -28559,7 +28633,8 @@ function hasAdSuspiciousLink(text, whitelistSet, options = {}) {
 	const source = String(text ?? '');
 	if (!source) return false;
 	if (hasAdProtectedTechnicalContext(source) && !hasAdIndependentHarmfulContent(source)) return false;
-	if (AD_BOT_MENTION_RE.test(source)) return true;
+	// 转接机器人（私聊 / 双向 / 传声筒 / 客服 @xxxbot）不算引流出口，见 adRelayBotExemptContext。
+	if (AD_BOT_MENTION_RE.test(source) && !adRelayBotExemptContext(source)) return true;
 	// @handle 只在同现业务关键词时才算引流出口，详见上表。
 	if (options.businessHit === true && /@[A-Za-z0-9_]{5,}/.test(source)) return true;
 	for (const domain of extractAdDomains(source)) {
@@ -28920,7 +28995,9 @@ function judgeAdStructure(text, selfUsername, channel) {
 		|| countAdKeywordHits(source, AD_TRADE_VERBS).length > 0 || gamblingPromotion;
 	const biz = AD_STRUCT_MATCH(AD_BIZ_PATTERNS, source)
 		|| countAdKeywordHits(source, AD_BUSINESS_KEYWORDS).length > 0 || gamblingPromotion;
-	const outlets = analyzeAdOutlets(source, selfUsername);
+	// 【转接机器人豁免（2026-12-03）】转接语境下的 @xxxbot 不计入引流出口；
+	// 只影响出口计数，招揽词 / 行业词仍按原文判定（formA / formC 不受影响）。
+	const outlets = analyzeAdOutlets(adRelayBotExemptContext(source) ? stripAdRelayBotMentions(source) : source, selfUsername);
 
 	// 形态 A 明说型：招揽 ∧ 行业。刻意【不要求有联系出口】——
 	// 「大量收U 秒结」这句话本身就是广告，他会私聊你，不留联系方式一样是广告。
@@ -35658,8 +35735,10 @@ async function judgeAdByLLM(env, config, input, options) {
 // 三个字段都由调用处从 message.contact 取出，这里再验一遍形态，不信任模型输出。
 function collectAdLLMHardEvidence(input) {
 	const profile = input?.profile || {};
+	// 【转接机器人豁免（2026-12-03）】先按字段抹掉转接语境覆盖的 @xxxbot，再算出口。
+	// 只抹 bot 提及，字段里的招揽词与普通 @handle / 电话原样保留 —— 详见 adRelayBotExemptContext。
 	const text = [profile.firstName, profile.lastName, profile.bio,profile.avatarText,profile.badgeText,profile.customEmojiText, input?.text]
-		.filter(Boolean).join(' ');
+		.filter(Boolean).map((part) => stripAdRelayBotMentions(part)).filter(Boolean).join(' ');
 	if (!text.trim()) return [];
 	const hits = [];
 	// ① 真私有群一次性邀请链接：正常人发的是 t.me/username，不是 t.me/+xxx
@@ -35847,8 +35926,11 @@ function sanitizeAdLLMFeatures(features, input) {
 // 实测那 5 条正常场景一条都不成立。
 function collectAdLLMSecondEvidence(input, current) {
 	const profile = input?.profile || {};
+	// 【转接机器人豁免（2026-12-03）】与 collectAdLLMHardEvidence 同口径：抹掉转接语境
+	// 覆盖的 @xxxbot 再判。这里的 ①③④ 是词表同现，bot 提及本身不参与；抹掉只为与硬证据
+	// 通道保持一致，避免「硬证据放行、第二证据仍凭同一句 @bot 定罪」的半吊子状态。
 	const text = [profile.firstName, profile.lastName, profile.bio, input?.text]
-		.filter(Boolean).join(' ');
+		.filter(Boolean).map((part) => stripAdRelayBotMentions(part)).filter(Boolean).join(' ');
 	const hits = [];
 	if (text.trim()) {
 		// ① 招揽 ∧ 行业同现。单类命中一律不算 —— 10646 的「楼凤」正是单类，
@@ -36524,8 +36606,18 @@ async function runAdDryRunCloseJob(env,sessionId,options={}) {
 	const leased=await env.DB.prepare("UPDATE ad_dryrun_sessions SET lease_until=?,lease_token=? WHERE id=? AND status IN ('closing','processing','partial') AND lease_until<=? AND next_at<=? RETURNING *")
 		.bind(now+300,token,id,now,now).first();
 	if(!leased){
-		const state=await env.DB.prepare('SELECT status,report_sent,next_at FROM ad_dryrun_sessions WHERE id=?').bind(id).first();
+		const state=await env.DB.prepare('SELECT status,report_sent,next_at,lease_until FROM ad_dryrun_sessions WHERE id=?').bind(id).first();
 		if(state?.status==='closed'&&!state.report_sent)await sendAdDryRunCloseReport(env,id);
+		// 没拿到租约不等于收完：上一轮 job 可能被 Worker 超时打断，lease_until 还卡着 300 秒。
+		// 收尾中的会话必须自己续排，否则 1 秒自续链断掉，只能等 cron 每 10 分钟一扫才复活 —— 表现就是「收尾卡住」。
+		// 只对 closing/processing/partial 续排；open 会话不归 drill_close 管，续排会无限空转。
+		if(state&&['closing','processing','partial'].includes(state.status)){
+			// 上限 240 秒：队列消费者会丢弃 timestamp 超过 300 秒的 drill_close（见 QUEUE_STALE_DROP_SECONDS），
+			// 延迟离 300 太近的消息一到就超龄被丢，白白退回 10 分钟 cron。压在阈值下方，自续链才真的转得起来。
+			const retryAfter=Math.min(240,Math.max(5,Number(state.next_at||0)-now,Number(state.lease_until||0)-now));
+			await queueAdDryRunClose(env,id,retryAfter);
+			return {complete:false,partial:state.status==='partial',busy:true,retryAfter};
+		}
 		return {complete:state?.status==='closed',partial:state?.status==='partial',busy:!!state&&state.status!=='closed',retryAfter:Math.max(5,Number(state?.next_at||0)-now)};
 	}
 	// 【到上限直接封存】不再跑任何批次，也不再把作业排回队列 —— 这条分支就是
@@ -36578,7 +36670,13 @@ async function runAdDryRunCloseJob(env,sessionId,options={}) {
 					await env.DB.prepare("UPDATE ad_dryrun_close_cases SET status='done',normal_done=1,revert_done=1,normal_tally=?,error='' WHERE session_id=? AND row_id=?").bind(JSON.stringify(tally),id,row.id).run();continue;
 				}
 				if(Date.now()>=deadline)break;
-				if(!row.delete_done)continue;
+				// 原消息还没删到（删除批次每轮只吃 100×3 条，超出部分本轮轮不到）。
+				// 必须推进 next_at，否则 MIN(next_at) 被钉在过去，队列每秒空转重排。
+				if(!row.delete_done){
+					await env.DB.prepare('UPDATE ad_dryrun_close_cases SET next_at=? WHERE session_id=? AND row_id=?')
+						.bind(now+1,id,row.id).run();
+					continue;
+				}
 				const original=evaluation.snapshot.sourceMessage||{};
 				if(!row.request_done){
 					if(original.adJoinRequest){
@@ -36619,6 +36717,10 @@ async function runAdDryRunCloseJob(env,sessionId,options={}) {
 				if(!targets.every(target=>finished.has(target))){
 					const failed=await env.DB.prepare("SELECT target_chat_id,error FROM ad_dryrun_close_bans WHERE session_id=? AND user_id=? AND status='failed' LIMIT 1").bind(id,row.user_id).first();
 					if(failed){const error=new Error(failed.target_chat_id+'：'+failed.error);error.retryAfter=targetRetryAfter;throw error;}
+					// 目标没封完但也没有失败回执 = 本轮 targetBudget 被前序案件吃完，这一案根本没轮到（selected 为空）。
+					// 和删除批次同一个坑：不推进 next_at，MIN(next_at) 被钉在过去，队列每秒空转重排。
+					await env.DB.prepare('UPDATE ad_dryrun_close_cases SET next_at=? WHERE session_id=? AND row_id=?')
+						.bind(now+1,id,row.id).run();
 					continue;
 				}
 				await env.DB.batch([
