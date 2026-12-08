@@ -4087,7 +4087,9 @@ function normalizeD1BlacklistRow(row) {
 }
 
 async function d1ColumnExists(env, table, column) {
-	const { results } = await env.DB.prepare(`PRAGMA table_info(${table})`).all();
+	// PRAGMA 也是 D1 读：线上出现过空消息的 cloudflare-internal:d1-api 抖动，
+	// 首次建表/补列会因此直接失败。读路径必须和普通查询共用重试。
+	const { results } = await retryD1Read(() => env.DB.prepare(`PRAGMA table_info(${table})`).all());
 	return (results || []).some((row) => String(row.name) === column);
 }
 
@@ -12842,9 +12844,14 @@ async function resumeAutomaticAdCaseTargets(env) {
 		const attempts = Number(previous.resumeAttempts) || 0;
 		const mark = async (state, extra = {}) => {
 			try {
-				await env.DB.prepare('UPDATE ad_automatic_case_targets SET state=?,result=? WHERE case_id=? AND chat_id=? AND user_id=?')
-					.bind(state, JSON.stringify({ ...previous, ...extra, resumeAttempts: attempts + 1, resumedAt: now }), caseId, gid, uid).run();
-			} catch (error) { console.error('[补杀] 记账失败 ' + caseId + '/' + gid + ': ' + formatD1SchemaError(error)); }
+				// 写的是绝对 state/result（resumeAttempts 也由外层固定），重复执行结果一致；
+				// 网络丢失也可以安全重放，避免一次抖动让补杀账本和实际处置脱节。
+				await retryD1Write(
+					() => env.DB.prepare('UPDATE ad_automatic_case_targets SET state=?,result=? WHERE case_id=? AND chat_id=? AND user_id=?')
+						.bind(state, JSON.stringify({ ...previous, ...extra, resumeAttempts: attempts + 1, resumedAt: now }), caseId, gid, uid).run(),
+					{ idempotent: true }
+				);
+			} catch (error) { console.warn('[补杀] 记账失败 ' + caseId + '/' + gid + ': ' + formatD1SchemaError(error)); }
 		};
 		if (attempts >= AD_RESUME_CASE_MAX_ATTEMPTS) { await mark('failed', { reason: '补杀重试上限' }); return false; }
 		if (isAdDetectionExemptUser(uid) || await isAdUserWhitelisted(env, uid)
@@ -23708,12 +23715,19 @@ async function claimUpdateId(env, updateId) {
 	try {
 		if (!(await ensureProcessedUpdatesTable(env))) return true;
 		const now = Math.floor(Date.now() / 1000);
-		const result = await env.DB.prepare('INSERT OR IGNORE INTO processed_updates (update_id, at) VALUES (?, ?)').bind(id, now).run();
+		// 不能标 idempotent：网络丢失后重放若返回 changes=0，会被误判成「已处理」而漏掉消息。
+		// 默认策略只重放 D1 明确拒绝的过载类错误；结果不确定时交给 catch 按首次处理。
+		const result = await retryD1Write(
+			() => env.DB.prepare('INSERT OR IGNORE INTO processed_updates (update_id, at) VALUES (?, ?)').bind(id, now).run()
+		);
 		if (Number(result?.meta?.changes) === 0) return false;
 		await purgeProcessedUpdates(env, now);
 		return true;
 	} catch (error) {
-		console.error('[更新去重] 检查失败，按首次处理:', error);
+		// 去重是「防重复」不是「防漏消息」：重试后仍失败就放行。
+		// 用 warn 而不是 error —— 业务已经继续，且网络丢失时 D1 可能其实已落库，
+		// 这里无法判定，只能接受极小概率的重复执行。
+		console.warn('[更新去重] 检查失败，按首次处理 update_id=' + id + ': ' + formatD1SchemaError(error));
 		return true;
 	}
 }
@@ -23908,8 +23922,24 @@ async function sendTelegramMessage(chatId, text, replyMarkup, replyToMessageId =
 			body: JSON.stringify(body),
 			...(options.timeoutMs?{signal:AbortSignal.timeout(options.timeoutMs)}:{})
 		});
-		const result = await response.json();
-		console.log(`发送消息到 Telegram，状态: ${response.status}, 响应: ${JSON.stringify(result)}`);
+		const raw = await response.text();
+		let result = null;
+		try { result = raw ? JSON.parse(raw) : null; } catch (_) { result = null; }
+		// Telegram 在 429 / 网关抖动时可能返回空体或 HTML。不能直接 response.json()：
+		// 那会抛一个空 message 的 SyntaxError，既丢掉 429 的 retry_after，又只能按 error 记日志。
+		const nonJson = !result || typeof result !== 'object';
+		if (nonJson) {
+			const headerRetry = Math.max(0, Math.floor(Number(response.headers.get('retry-after')) || 0));
+			const retryAfter = Number(response.status) === 429 ? Math.max(1, headerRetry || 5) : 0;
+			result = {
+				ok: false,
+				description: 'Telegram 返回非 JSON 响应（HTTP ' + response.status + (raw ? '' : '，空响应体') + '）',
+				...(retryAfter ? { error_code: 429, parameters: { retry_after: retryAfter } } : {})
+			};
+			console.warn(`[sendTelegramMessage] 非 JSON 响应 chat=${chatId} status=${response.status} body=${raw.slice(0, 200)}`);
+		} else {
+			console.log(`发送消息到 Telegram，状态: ${response.status}, 响应: ${JSON.stringify(result)}`);
+		}
 
 		if (!response.ok || !result.ok) {
 			if (body.reply_to_message_id && !replyFallbackUsed && /message to be replied not found|reply message not found/i.test(String(result.description || ''))) {
@@ -23932,9 +23962,13 @@ async function sendTelegramMessage(chatId, text, replyMarkup, replyToMessageId =
 				console.warn(`[sendTelegramMessage] chat 永久不可达，已加入跳过名单 chat=${chatId}: ${description}`);
 				return { ...result, ok: false, permanent: true, error: description };
 			}
-			console.error(`[sendTelegramMessage] 发送失败 chat=${chatId}: ${description}`);
+			// 429 / 5xx / 非 JSON 都是可重试的瞬态故障，降 warn；其余业务错误仍按 error 记录。
+			const transientFailure = Number(response.status) === 429 || Number(response.status) >= 500 || nonJson;
+			const logFailure = transientFailure ? console.warn : console.error;
+			logFailure(`[sendTelegramMessage] 发送失败 chat=${chatId}: ${description}`);
 			return { ...result, ok: false, error: result.description || `HTTP ${response.status}`,
-				...(delay ? { retryAfterSeconds: Math.ceil(delay / 1000), retryAt: Date.now() + delay, retryable: true } : {}) };
+				...(delay ? { retryAfterSeconds: Math.ceil(delay / 1000), retryAt: Date.now() + delay, retryable: true }
+					: nonJson ? { retryAfterSeconds: 5, retryAt: Date.now() + 5000, retryable: true } : {}) };
 		}
 		TELEGRAM_SEND_COOLDOWNS.delete(runtime().BOT_TOKEN + ':' + String(chatId));
 		captureWebAdminReply(chatId, body.text);
@@ -23942,8 +23976,13 @@ async function sendTelegramMessage(chatId, text, replyMarkup, replyToMessageId =
 		maybeRecordOwnerChatAudit('out', chatId, body.text);
 		return result;
 	} catch (error) {
-		console.error(`[sendTelegramMessage] 异常 chat=${chatId}:`, error);
-		return { ok: false, error: error.message };
+		// 网络层异常（含空 message 的 fetch 失败）是瞬态的：降 warn 并标 retryable，
+		// 让调用方的补发队列按退避重试，而不是当成永久失败刷 error。
+		const message = String(error?.message ?? '');
+		const transient = !message || isTransientNetworkError(error);
+		const logError = transient ? console.warn : console.error;
+		logError(`[sendTelegramMessage] 异常 chat=${chatId}:`, error);
+		return { ok: false, error: message || '网络请求异常', ...(transient ? { retryable: true, retryAfterSeconds: 5 } : {}) };
 	}
 	}
 }
@@ -48860,12 +48899,17 @@ async function recordMemberEvent(env, chatId, kind, nowMs = Date.now()) {
 		const day = statDayString(env, nowMs);
 		const col = kind === 'join' ? 'join_count' : (kind === 'leave' ? 'leave_count' : 'kicked_count');
 		// kind 已白名单校验，列名/初值拼接安全；其余值走参数绑定。
-		await env.DB.prepare(
-			'INSERT INTO stat_member (chat_id, day, join_count, leave_count, kicked_count, updated_at) VALUES (?, ?, '
-			+ (kind === 'join' ? 1 : 0) + ', ' + (kind === 'leave' ? 1 : 0) + ', ' + (kind === 'kicked' ? 1 : 0) + ', ?) '
-			+ 'ON CONFLICT(chat_id, day) DO UPDATE SET ' + col + ' = ' + col + ' + 1, updated_at = excluded.updated_at'
-		).bind(String(chatId), day, Math.floor(nowMs / 1000)).run();
-	} catch (error) { console.error('[群统计] 记录成员事件失败: ' + formatD1SchemaError(error)); }
+		// +1 是非幂等自增：网络结果不确定时绝不能重放，retryD1Write 默认只重试
+		// D1 明确拒绝的过载类错误。最终失败降 warn —— 统计是尽力而为，不影响处置。
+		await retryD1Write(
+			() => env.DB.prepare(
+				'INSERT INTO stat_member (chat_id, day, join_count, leave_count, kicked_count, updated_at) VALUES (?, ?, '
+				+ (kind === 'join' ? 1 : 0) + ', ' + (kind === 'leave' ? 1 : 0) + ', ' + (kind === 'kicked' ? 1 : 0) + ', ?) '
+				+ 'ON CONFLICT(chat_id, day) DO UPDATE SET ' + col + ' = ' + col + ' + 1, updated_at = excluded.updated_at'
+			).bind(String(chatId), day, Math.floor(nowMs / 1000)).run(),
+			{ idempotent: false }
+		);
+	} catch (error) { console.warn('[群统计] 记录成员事件失败: ' + formatD1SchemaError(error)); }
 }
 
 // ===== 入群 / 退群 / 申请 事件明细（第2批 · 2026-10-02）=====
@@ -50206,9 +50250,14 @@ async function verifyAdJoinProtection(userId,chatId) {
 }
 
 function isAdJoinMuteComplete(approvedJoin,decline,result,verification){
-	const protectedNow=result?.muted===true&&!result.accountingFailed
-		&& (result.ok===true&&!result.skipped&&verification?.isMember===true&&verification?.muted===true
-			|| verification?.notInGroup===true&&(result.pendingMute===true||result.ok===true));
+	// manual_punishment_retained：自动处罚没有接手，因为该群已有主人手工处罚（封禁/禁言）。
+	// 这是账本明确给出的「已受保护」结论，不能再要求 muted 字段 —— 跳过行本来就不带它。
+	// 否则每次遇到手工处罚都会把 complete 判成 false，重试三次后刷「部分目标未成功」。
+	const manualRetained=result?.ok===true&&result.skipped==='manual_punishment_retained'&&!result.accountingFailed;
+	const protectedNow=manualRetained
+		|| (result?.muted===true&&!result.accountingFailed
+			&& (result.ok===true&&!result.skipped&&verification?.isMember===true&&verification?.muted===true
+				|| verification?.notInGroup===true&&(result.pendingMute===true||result.ok===true)));
 	return protectedNow&&(approvedJoin===true||decline?.declined===true||decline?.ok===true||decline?.requestAbsent===true);
 }
 
