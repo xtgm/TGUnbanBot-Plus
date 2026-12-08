@@ -767,6 +767,10 @@ export default {
 			// 避免入群事件热路径承担额外写操作。每日 cron 两次足够。
 			try { await pruneD1OperationalData(env); }
 			catch (error) { console.error('[D1运行数据] 清理失败:', error); }
+			// 【2026-12-08 D1 读放大修复】行数硬上限是兜底，不该在每条消息的热路径跑；
+			// 跟日 cron 的其它剪枝一起做，保留兜底又不让正常消息为 OFFSET 全表扫买单。
+			try { await pruneAutoincrementCacheHardLimit(env, 'moderation_messages'); }
+			catch (error) { console.error('[清扫缓存] 硬上限剪枝失败: ' + formatD1SchemaError(error)); }
 			// 群统计明细超期剪枝（保留 STAT_RETENTION_DAYS 天），同样搭 cron 的稳定节拍。
 			await pruneStatData(env);
 			// 【2026-11-25】存储自检：超了要真倒，不能只发通知。
@@ -4020,9 +4024,13 @@ async function deleteAuthorizedGroupCommandMessage(message, commandName) {
 // 【9】2026-10-06：moderation_messages 新增 is_ad（演练/封禁/观察命中的消息照常进缓存，
 // 但要与 /search 检索源分开 —— 广告不进搜索库是第 2 批的既定规则，改用标记继承而不是靠不写表。
 // 此前「判过的消息不写缓存」导致 /spam 的同款连带与当前群清扫一条都追不到，演练模式下尤其明显。
-// 后来者新增列时务必同步 +1。
-const D1_SCHEMA_VERSION = 9;
-const D1_CACHE_PRUNE_INTERVAL = 64;
+// 【10】2026-12-08：moderation_messages 新增 created_at 单列索引，时间剪枝不再全表扫。
+// 后来者新增列/索引时务必同步 +1。
+const D1_SCHEMA_VERSION = 10;
+// 【2026-12-08 D1 读放大修复】64 太密：按线上约 4,400 条/天算，一天要跑 ~69 次时间剪枝。
+// 7 天保留期约 3.1 万行，远低于 5 万硬上限；512 约等于每 2 小时一次，足够及时。
+// 行数硬上限已从热路径移到日 cron（pruneAutoincrementCacheHardLimit），这里只做时间剪枝。
+const D1_CACHE_PRUNE_INTERVAL = 512;
 const D1_RUNTIME_CACHE_TTL_MS = 15000;
 const D1_INIT_PROMISES = new WeakMap();
 const D1_INIT_RETRY_AT = new WeakMap();
@@ -4280,6 +4288,9 @@ async function ensureD1Table(env) {
 				// 【2026-11-27 D1 读放大修复】网页/check 按 from_id 统计与取最近 5 条，
 				// 原先没有前导 from_id 索引，每次全表扫 15,399 行；补上后只读该用户的行。
 				['idx_moderation_from_id', 'CREATE INDEX IF NOT EXISTS idx_moderation_from_id ON moderation_messages(from_id, id);'],
+				// 【2026-12-08 D1 读放大修复】时间剪枝 `created_at < ?` 原先全表扫 15,777 行；
+				// 补单列索引后稳态（没有过期行时）只做一次索引范围探测，不再扫全表。
+				['idx_moderation_created', 'CREATE INDEX IF NOT EXISTS idx_moderation_created ON moderation_messages(created_at);'],
 			];
 
 			try {
@@ -4324,7 +4335,10 @@ async function ensureD1Table(env) {
 				['idx_moderation_text_hash', 'CREATE INDEX IF NOT EXISTS idx_moderation_text_hash ON moderation_messages(text_hash, created_at);']
 			);
 			for (const [label, sql] of optionalIndexes) {
-				await runD1SchemaStatement(env, label, sql, { optional: true });
+				// 【2026-12-08】读放大关键索引不能“失败也照样写版本号”：optional 失败会被吞掉，
+				// 但下面仍把 schema_meta 写成 10，老库从此不会再重跑迁移，索引永远补不上。
+				// 让它按必需索引处理：失败就不写版本号，下个 isolate 会重新迁移；核心表已在则不影响现有访问。
+				await runD1SchemaStatement(env, label, sql, { optional: label !== 'idx_moderation_created' });
 			}
 
 			try {
@@ -4596,7 +4610,8 @@ async function pruneAutoincrementCacheTable(env, table, keepLimit, nowMs = Date.
 	// /spam 与同款直封因此双双失效 —— 详见 MSG_CACHE_RETENTION_DAYS 上方那段。
 	const cacheCutoffIso = new Date(nowMs - MSG_CACHE_RETENTION_DAYS * 86400000).toISOString();
 	// 【第2批 · 分群裁剪】搜索群按 created_at 保留 STAT_SEARCH_RETENTION_DAYS 天（/search 的历史来源），
-	// 其余群按 MSG_CACHE_RETENTION_DAYS 天保留，行数只做兜底。
+	// 其余群按 MSG_CACHE_RETENTION_DAYS 天保留。行数硬上限不在这里做：那是日 cron 的兜底，
+	// 不该让每一条正常消息都替它扫一遍表（见 pruneAutoincrementCacheHardLimit）。
 	if (runtime().STAT_SEARCH_GROUPS.length) {
 		const notIn = runtime().STAT_SEARCH_GROUPS.map(() => '?').join(',');
 		// created_at 存的是 UTC ISO（new Date().toISOString()），字典序即时间序，直接比字符串。
@@ -4604,10 +4619,26 @@ async function pruneAutoincrementCacheTable(env, table, keepLimit, nowMs = Date.
 		await env.DB.prepare(
 			`DELETE FROM ${table} WHERE chat_id IN (${notIn}) AND created_at < ?`
 		).bind(...runtime().STAT_SEARCH_GROUPS, searchCutoffIso).run();
-		// 非搜索群的保留窗。放在行数兜底之前，两道都过才算留下。
+		// 非搜索群的保留窗。
 		await env.DB.prepare(
 			`DELETE FROM ${table} WHERE chat_id NOT IN (${notIn}) AND created_at < ?`
 		).bind(...runtime().STAT_SEARCH_GROUPS, cacheCutoffIso).run();
+		return;
+	}
+	await env.DB.prepare(`DELETE FROM ${table} WHERE created_at < ?`).bind(cacheCutoffIso).run();
+}
+
+// 行数硬上限：只给日 cron 跑，不进消息热路径。
+// 非搜索群 7 天保留通常只有 ~3 万行，50,000 的硬上限很少触发；但查询本身是
+// `ORDER BY id DESC LIMIT 1 OFFSET 50000`，表不到 5 万行时会白扫全表。
+// 把它从每 512 条一次的热路径移到日 cron，既保留兜底，又不让正常消息为它买单。
+async function pruneAutoincrementCacheHardLimit(env, table = 'moderation_messages') {
+	if (!env?.DB) return;
+	if (table !== 'moderation_messages') {
+		throw new Error(`Unsupported D1 cache table: ${table}`);
+	}
+	if (runtime().STAT_SEARCH_GROUPS.length) {
+		const notIn = runtime().STAT_SEARCH_GROUPS.map(() => '?').join(',');
 		// 行数硬上限：名额必须【只在非搜索群里算】——
 		// 子查询不排除搜索群的话，搜索群的行会占掉名额，别的群实际保留数少于上限。
 		await env.DB.prepare(
@@ -4623,7 +4654,6 @@ async function pruneAutoincrementCacheTable(env, table, keepLimit, nowMs = Date.
 		).bind(...runtime().STAT_SEARCH_GROUPS, ...runtime().STAT_SEARCH_GROUPS, MSG_CACHE_HARD_LIMIT).run();
 		return;
 	}
-	await env.DB.prepare(`DELETE FROM ${table} WHERE created_at < ?`).bind(cacheCutoffIso).run();
 	await env.DB.prepare(`DELETE FROM ${table} WHERE id <= COALESCE((SELECT id FROM ${table} ORDER BY id DESC LIMIT 1 OFFSET ?), 0)`)
 		.bind(MSG_CACHE_HARD_LIMIT)
 		.run();
@@ -48818,6 +48848,10 @@ async function ensureStatTables(env) {
 			}
 			await runD1SchemaStatement(env, 'idx_stat_speech_chat_day',
 				'CREATE INDEX IF NOT EXISTS idx_stat_speech_chat_day ON stat_speech (chat_id, day)', { optional: true });
+			// 【2026-12-08 D1 读放大修复】剪枝条件是 `day < ?`，chat_id 在前的复合索引用不上；
+			// 补单列 day 索引，稳态下没有过期行时只做一次范围探测，不再全表扫 5.5 万行。
+			await runD1SchemaStatement(env, 'idx_stat_speech_day',
+				'CREATE INDEX IF NOT EXISTS idx_stat_speech_day ON stat_speech (day)', { optional: true });
 			await runD1SchemaStatement(env, 'stat_member',
 				'CREATE TABLE IF NOT EXISTS stat_member (chat_id TEXT NOT NULL, day TEXT NOT NULL, '
 				+ 'join_count INTEGER NOT NULL DEFAULT 0, leave_count INTEGER NOT NULL DEFAULT 0, kicked_count INTEGER NOT NULL DEFAULT 0, '
