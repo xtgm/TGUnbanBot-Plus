@@ -11680,6 +11680,13 @@ async function handleBotSelfJoin(update, env) {
 // 入群通知上的「添加进动态群 / 清理机器人退群」按钮。
 // 目标群 ID 只从 callback_data 里取：通知落在第一主人私聊，callbackQuery.message.chat.id
 // 是主人的私聊 ID，拿它去加群/退群会操作错对象。
+// getChatMember / leaveChat 对「机器人根本不在群里」的错误文案并不统一：
+// 可能是 user not found、chat not found，也可能是 bot is not a member。
+// 这几种都等价于「已经不在群」，不能当成退群失败。
+function isBotNotInChatError(error) {
+	return /bot is not a member|not a member of the chat|chat not found|participant_id_invalid|user not found/i.test(String(error || ''));
+}
+
 async function handleBotJoinCallback(callbackQuery, env) {
 	const data = String(callbackQuery?.data || '');
 	const match = data.slice(BOT_JOIN_CALLBACK_PREFIX.length).match(/^([al]):(-100\d{6,})$/);
@@ -11779,7 +11786,9 @@ async function handleBotJoinCallback(callbackQuery, env) {
 	}
 
 	const beforeLeave = await getBotChatMembership(targetChatId);
-	if (beforeLeave.ok && !beforeLeave.inChat) {
+	const alreadyOut = (beforeLeave.ok && !beforeLeave.inChat)
+		|| (!beforeLeave.ok && isBotNotInChatError(beforeLeave.error));
+	if (alreadyOut) {
 		await answerAdVoteCallback(callbackQuery?.id, '机器人已不在该群');
 		await editTelegramMessage(ownerId, messageId,
 			'✅ <b>已清理</b>\n\n'
@@ -11790,7 +11799,7 @@ async function handleBotJoinCallback(callbackQuery, env) {
 	}
 
 	const leaveResult = await leaveTelegramChat(targetChatId);
-	if (!leaveResult.ok) {
+	if (!leaveResult.ok && !isBotNotInChatError(leaveResult.error)) {
 		await answerAdVoteCallback(callbackQuery?.id, '退群失败', true);
 		await editTelegramMessage(ownerId, messageId,
 			'⚠️ <b>已清理，但退群失败</b>\n\n'
