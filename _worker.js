@@ -228,6 +228,10 @@ const DRYRUN_BUTTON_PREFIX = 'dry:';
 // 两档语义分开是 menshen 的做法：「撤判定」与「只放人」对判据库的影响完全不同，
 // 混成一个按钮就没了中间档，主人只能二选一地把指纹和样本也一起动了。
 const ADFIX_BUTTON_PREFIX = 'adfix:';
+// 机器人被拉进群后发给第一主人的通知按钮。data 形如 bjoin:a:-1001234567890 /
+// bjoin:l:-1001234567890，a=加入动态群，l=清理退群 —— 目标群 ID 必须来自回调数据，
+// 不能用 callbackQuery.message.chat.id（那是主人私聊）。
+const BOT_JOIN_CALLBACK_PREFIX = 'bjoin:';
 const AD_WORDS_PAGINATION_PREFIX = 'adwords:';
 const AD_JOB_PAGINATION_PREFIX = 'adjob:';
 const AD_WORDS_PAGE_LIMIT = 20;
@@ -11591,6 +11595,40 @@ async function handleBotSelfJoin(update, env) {
 		console.log('[动态群组] 非第一主人将机器人加入，未自动登记:', JSON.stringify({
 			群ID: chat.id, 群名: chat.title, 操作人ID: actor.id, 机器人ID: botId
 		}));
+		// 只认 my_chat_member 的「首次入群」：同一次添加 Telegram 还会推一条
+		// new_chat_members 服务消息，两条都通知会重复；而 my_chat_member 在群和频道
+		// 都必定送达，是唯一可靠的触发点。old 状态是 member/administrator 时说明
+		// 机器人早就在群里（例如刚被提权），不是新入群，也不重复打扰。
+		const oldStatus = String(update.my_chat_member?.old_chat_member?.status || '').toLowerCase();
+		const freshJoin = Boolean(update.my_chat_member) && (!oldStatus || oldStatus === 'left' || oldStatus === 'kicked');
+		if (freshJoin && !isConfiguredGroup(chat.id)) {
+			const ownerId = runtime().OWNER_IDS[0];
+			if (ownerId) {
+				const isChannel = chat.type === 'channel';
+				const inviterLabel = formatUserMention(actor);
+				const inviterLine = inviterLabel
+					? inviterLabel + '\n邀请人 TGID：<code>' + escapeHtml(String(actor.id)) + '</code>'
+					: '<code>' + escapeHtml(String(actor.id)) + '</code>';
+				try {
+					const notice = await sendTelegramMessage(ownerId,
+						'🤖 <b>有用户把你的机器人拉入群聊</b>\n\n'
+						+ '该群为：<b>' + escapeHtml(chat.title || String(chat.id)) + '</b>\n'
+						+ '群 ID：<code>' + escapeHtml(String(chat.id)) + '</code>\n'
+						+ '类型：' + (isChannel ? '频道' : '超级群组') + '\n'
+						+ '邀请人：' + inviterLine + '\n\n'
+						+ '请问是否需要添加进动态群？',
+						{ inline_keyboard: [[
+							{ text: '✅ 添加进动态群', callback_data: BOT_JOIN_CALLBACK_PREFIX + 'a:' + String(chat.id) },
+							{ text: '🚪 清理机器人退群', callback_data: BOT_JOIN_CALLBACK_PREFIX + 'l:' + String(chat.id) }
+						]] });
+					if (!notice?.ok) {
+						console.error('[动态群组] 入群通知发送失败:', JSON.stringify({ 群ID: chat.id, 结果: notice }));
+					}
+				} catch (error) {
+					console.error('[动态群组] 入群通知异常:', error);
+				}
+			}
+		}
 		return false;
 	}
 
@@ -11637,6 +11675,141 @@ async function handleBotSelfJoin(update, env) {
 	}
 
 	return true;
+}
+
+// 入群通知上的「添加进动态群 / 清理机器人退群」按钮。
+// 目标群 ID 只从 callback_data 里取：通知落在第一主人私聊，callbackQuery.message.chat.id
+// 是主人的私聊 ID，拿它去加群/退群会操作错对象。
+async function handleBotJoinCallback(callbackQuery, env) {
+	const data = String(callbackQuery?.data || '');
+	const match = data.slice(BOT_JOIN_CALLBACK_PREFIX.length).match(/^([al]):(-100\d{6,})$/);
+	if (!match) {
+		await answerAdVoteCallback(callbackQuery?.id, '按钮数据无效', true);
+		return;
+	}
+	const action = match[1];
+	const targetChatId = match[2];
+	const ownerId = String(runtime().OWNER_IDS[0] || '');
+	const clickerId = String(callbackQuery?.from?.id || '');
+	const messageChatId = String(callbackQuery?.message?.chat?.id || '');
+	const messageId = Number(callbackQuery?.message?.message_id) || 0;
+	if (!ownerId || clickerId !== ownerId || messageChatId !== ownerId) {
+		await answerAdVoteCallback(callbackQuery?.id, '只有第一主人可以操作这条通知', true);
+		return;
+	}
+
+	const info = await fetchConfiguredGroupInfo(targetChatId);
+	const fetchedTitle = String(info?.ok ? (info.chat?.title || info.chat?.first_name || '') : '').trim();
+	const title = fetchedTitle || targetChatId;
+	const isChannel = Boolean(info?.ok) && String(info.chat?.type || '') === 'channel';
+	const groupLabel = isChannel ? '频道' : '群';
+
+	if (action === 'a') {
+		if (runtime().ENV_GROUP_IDS.some((g) => String(g) === targetChatId)) {
+			await answerAdVoteCallback(callbackQuery?.id, '该群已在环境变量治理列表中', true);
+			await editTelegramMessage(ownerId, messageId,
+				'ℹ️ <b>无需添加</b>\n\n'
+				+ groupLabel + '：<b>' + escapeHtml(title) + '</b>\n'
+				+ 'ID：<code>' + escapeHtml(targetChatId) + '</code>\n'
+				+ '该群已在环境变量治理列表中。');
+			return;
+		}
+
+		const result = await addDynamicGroup(env, targetChatId, {
+			title: fetchedTitle || null,
+			addedBy: 'owner:notice',
+			note: isChannel
+				? '第一主人通过入群通知添加（频道无成员可封，仅登记展示）'
+				: '第一主人通过入群通知添加'
+		});
+		let text;
+		if (result.ok) {
+			let accessLine = '';
+			if (!isChannel) {
+				const botId = await getBotId();
+				if (botId) {
+					const access = await checkPurgeGroupAccess(targetChatId, botId);
+					accessLine = access.ok
+						? '\n✅ 已具备管理员权限与封禁用户权限。'
+						: '\n⚠️ 还差权限：' + escapeHtml(access.reason || '未知')
+							+ '。把机器人设为管理员并勾选「封禁用户」后才会真正处置。';
+				}
+			}
+			text = '✅ <b>已添加进动态群</b>\n\n'
+				+ groupLabel + '：<b>' + escapeHtml(title) + '</b>\n'
+				+ 'ID：<code>' + escapeHtml(targetChatId) + '</code>\n'
+				+ (isChannel ? '\n⚠️ 频道没有成员可封，治理动作不会发生，这里只做登记与展示。' : '')
+				+ accessLine;
+		} else if (result.code === 'EXISTS') {
+			text = 'ℹ️ <b>该群已在动态群组列表中</b>\n\n'
+				+ groupLabel + '：<b>' + escapeHtml(title) + '</b>\n'
+				+ 'ID：<code>' + escapeHtml(targetChatId) + '</code>';
+		} else if (result.code === 'ENV_DUPLICATE') {
+			text = 'ℹ️ <b>该群已在环境变量治理列表中</b>\n\n'
+				+ groupLabel + '：<b>' + escapeHtml(title) + '</b>\n'
+				+ 'ID：<code>' + escapeHtml(targetChatId) + '</code>';
+		} else {
+			text = '❌ <b>添加失败</b>\n\n'
+				+ groupLabel + '：<b>' + escapeHtml(title) + '</b>\n'
+				+ 'ID：<code>' + escapeHtml(targetChatId) + '</code>\n'
+				+ '原因：' + escapeHtml(result.message || '未知错误');
+		}
+		await answerAdVoteCallback(callbackQuery?.id,
+			result.ok ? '已加入动态群' : '未加入动态群',
+			!result.ok && result.code !== 'EXISTS' && result.code !== 'ENV_DUPLICATE');
+		await editTelegramMessage(ownerId, messageId, text);
+		return;
+	}
+
+	// action === 'l'：先删动态群配置，再退群。顺序不能反 —— 退群成功但删库失败，
+	// 该群会留在治理列表里，之后每次全群操作都要吃一次 chat not found。
+	if (runtime().ENV_GROUP_IDS.some((g) => String(g) === targetChatId)) {
+		await answerAdVoteCallback(callbackQuery?.id, '环境变量治理群不能用按钮退群', true);
+		return;
+	}
+	const removed = await removeDynamicGroup(env, targetChatId);
+	if (!removed.ok && removed.code !== 'NOT_FOUND') {
+		await answerAdVoteCallback(callbackQuery?.id, '清理动态群失败，未执行退群', true);
+		await editTelegramMessage(ownerId, messageId,
+			'❌ <b>清理失败，未退群</b>\n\n'
+			+ groupLabel + '：<b>' + escapeHtml(title) + '</b>\n'
+			+ 'ID：<code>' + escapeHtml(targetChatId) + '</code>\n'
+			+ '原因：' + escapeHtml(removed.message || '未知错误'));
+		return;
+	}
+
+	const beforeLeave = await getBotChatMembership(targetChatId);
+	if (beforeLeave.ok && !beforeLeave.inChat) {
+		await answerAdVoteCallback(callbackQuery?.id, '机器人已不在该群');
+		await editTelegramMessage(ownerId, messageId,
+			'✅ <b>已清理</b>\n\n'
+			+ groupLabel + '：<b>' + escapeHtml(title) + '</b>\n'
+			+ 'ID：<code>' + escapeHtml(targetChatId) + '</code>\n'
+			+ '已从动态群组列表移除；机器人本就不在该群。');
+		return;
+	}
+
+	const leaveResult = await leaveTelegramChat(targetChatId);
+	if (!leaveResult.ok) {
+		await answerAdVoteCallback(callbackQuery?.id, '退群失败', true);
+		await editTelegramMessage(ownerId, messageId,
+			'⚠️ <b>已清理，但退群失败</b>\n\n'
+			+ groupLabel + '：<b>' + escapeHtml(title) + '</b>\n'
+			+ 'ID：<code>' + escapeHtml(targetChatId) + '</code>\n'
+			+ '原因：' + escapeHtml(translateLeaveChatError(leaveResult.error)) + '\n\n'
+			+ '治理配置已移除，机器人留在群内也不会再处置。');
+		return;
+	}
+
+	const afterLeave = await getBotChatMembership(targetChatId);
+	const confirmed = afterLeave.ok && !afterLeave.inChat;
+	await answerAdVoteCallback(callbackQuery?.id, '已清理并退群');
+	await editTelegramMessage(ownerId, messageId,
+		'✅ <b>已清理机器人退群</b>\n\n'
+		+ groupLabel + '：<b>' + escapeHtml(title) + '</b>\n'
+		+ 'ID：<code>' + escapeHtml(targetChatId) + '</code>\n'
+		+ '已从动态群组列表移除。\n'
+		+ (confirmed ? '已确认退出该' + groupLabel + '。' : '退出请求已发送。'));
 }
 
 async function handleNewChatMemberBots(message) {
@@ -20876,6 +21049,10 @@ async function handleBulkJobPaginationCallback(callbackQuery, env) {
 async function handleAdCallbackQuery(callbackQuery, env, ctx) {
 	if (callbackQuery?.from?.is_bot === true) return;
 	const data = String(callbackQuery?.data || '');
+	if (data.startsWith(BOT_JOIN_CALLBACK_PREFIX)) {
+		await handleBotJoinCallback(callbackQuery, env);
+		return;
+	}
 	// 三分支分流。必须排在 adv: 校验【之前】：投票分支开头那道 isConfiguredGroup
 	// 会把私聊来的回调全部挡掉，而 /words 本来就只在私聊里用。
 	if (data === NOTICE_CONFIRM_DATA || data === NOTICE_CANCEL_DATA) {
