@@ -548,10 +548,9 @@ export default {
 				// 后面的消息全排在它屁股后面 —— 抢广告、抢入群申请都慢人一步。
 				// 现在先确认收到，再在后台把活干完；各慢路径仍有自己的针对性上限。
 				const dispatchTask = (async () => {
-					// bot 自己被拉进群 / 频道 → 第一主人操作时自动登记为动态群组。
+					// bot 自己被拉进群 / 频道 → 私聊通知第一主人，由主人点按钮决定是否纳入动态群。
 					// 必须放在 handleMessage 之前：handleMessage 里的 handleNewChatMemberBots
-					// 对未配置群一律 return true 把整条进群消息吃掉，落在后面就永远轮不到登记
-					// ——这正是「用 /start 的添加按钮拉进来、机器人毫无反应」的根因。
+					// 对未配置群一律 return true 把整条进群消息吃掉，落在后面就永远轮不到处理。
 					await handleBotSelfJoin(update, env);
 
 					// 分发：普通消息 / 群成员状态变更
@@ -4522,6 +4521,13 @@ function isDynamicGroup(chatId) {
 
 function isSupergroupChatId(value) {
 	return /^-100\d{6,}$/.test(String(value || '').trim());
+}
+
+// 普通群（未升级超级群组）的 ID 是负数但非 -100 开头。普通群可以收到入群通知、
+// 也可以让机器人退群，但 dynamic_groups 的治理动作仍只接受超级群组。
+function isBasicGroupChatId(value) {
+	const id = String(value || '').trim();
+	return /^-\d+$/.test(id) && !isSupergroupChatId(id);
 }
 
 async function addDynamicGroup(env, chatId, options = {}) {
@@ -11532,21 +11538,15 @@ function getNewMemberLogInfo(message, member) {
 	};
 }
 
-// 【自动纳入动态群组】第一主人通过 /start 的「添加到群组 / 添加到频道」按钮把机器人
-// 加进去之后，不必再手动 /addgroup，这里直接登记进 dynamic_groups。
+// 【机器人被拉进群】只私聊通知第一主人，不自动登记动态群组。
+// 谁拉的都通知，包括第一主人自己 —— 主人要在私聊里点「添加进动态群」按钮，
+// 这个群才会进 dynamic_groups；没点之前动态群列表里不会有它。
 //
-// 为什么必须核对操作人：Telegram 深链 https://t.me/<bot>?startgroup=true 本身没有
-// 任何鉴权 —— 地址被谁复制走，谁就能点、就能把机器人拉进任意群。按钮只长在主人专属
-// 面板里（renderOwnerHome 仅 isOwner 可达）并不等于深链也专属。所以登记前必须核对
-// 三种事件里的 from 字段：它就是【动手的那一个】，Telegram 保证不可伪造。
-// 不是第一主人拉进来的一律不登记 —— 拉进去也没用，机器人不会在那个群做任何治理。
-//
-// 三个来源都要认，缺一就会在真实操作顺序里漏掉：
-//   ① message.new_chat_members —— 被拉进群时 Telegram 发的 service message
-//   ② chat_member              —— 机器人自身的成员状态变化（被提为管理员也走这里）
-//   ③ my_chat_member           —— 频道【唯一】通道，群里同样会推
-// 只认 ① 会漏掉「先拉进群、事后才给管理员权限」这条实际路径：那个时刻 from 才是主人，
-// 而 ① 那次 from 同样是主人、其实能覆盖；但频道完全只有 ③，所以 ③ 不能省。
+// 触发点只认 my_chat_member 的首次入群：同一次添加 Telegram 还会推一条
+// message.new_chat_members 服务消息，两条都通知会重复；my_chat_member 在普通群、
+// 超级群组和频道都必定送达，是唯一可靠且不重复的触发点。
+// old 状态是 member/administrator 时说明机器人早就在群里（例如刚被提权），
+// 不是新入群，不重复打扰。
 async function handleBotSelfJoin(update, env) {
 	if (!update || !env?.DB) return false;
 
@@ -11571,7 +11571,7 @@ async function handleBotSelfJoin(update, env) {
 		chat = cm?.chat || null;
 		actor = cm?.from || null;
 		member = cm?.new_chat_member?.user || null;
-		// 已经离开 / 被踢时不登记
+		// 已经离开 / 被踢时不通知
 		const status = cm?.new_chat_member?.status;
 		if (status && !['member', 'administrator', 'creator', 'restricted'].includes(status)) {
 			return false;
@@ -11580,9 +11580,11 @@ async function handleBotSelfJoin(update, env) {
 
 	if (!chat || !actor) return false;
 	if (candidateMembers && candidateMembers.length === 0) return false;
-	// 只处理超级群组与频道：普通群的 ID 不是 -100 开头，与 /addgroup 的口径保持一致。
-	if (chat.type !== 'supergroup' && chat.type !== 'channel') return false;
-	if (!isSupergroupChatId(chat.id)) return false;
+	// 普通群也收：my_chat_member 对普通群同样推送，第一主人需要知道机器人被谁拉进了哪个群。
+	// 但普通群不能写进 dynamic_groups（治理口径仍只认 -100 超级群组），添加按钮会提示先升级。
+	const isBasicGroup = chat.type === 'group';
+	if (chat.type !== 'supergroup' && chat.type !== 'channel' && !isBasicGroup) return false;
+	if (isBasicGroup ? !isBasicGroupChatId(chat.id) : !isSupergroupChatId(chat.id)) return false;
 
 	const botId = await getBotId();
 	if (!botId) return false;
@@ -11591,90 +11593,45 @@ async function handleBotSelfJoin(update, env) {
 	}
 	if (!member || String(member.id) !== String(botId)) return false;
 
-	if (!isPrimaryOwner(actor.id)) {
-		console.log('[动态群组] 非第一主人将机器人加入，未自动登记:', JSON.stringify({
-			群ID: chat.id, 群名: chat.title, 操作人ID: actor.id, 机器人ID: botId
-		}));
-		// 只认 my_chat_member 的「首次入群」：同一次添加 Telegram 还会推一条
-		// new_chat_members 服务消息，两条都通知会重复；而 my_chat_member 在群和频道
-		// 都必定送达，是唯一可靠的触发点。old 状态是 member/administrator 时说明
-		// 机器人早就在群里（例如刚被提权），不是新入群，也不重复打扰。
-		const oldStatus = String(update.my_chat_member?.old_chat_member?.status || '').toLowerCase();
-		const freshJoin = Boolean(update.my_chat_member) && (!oldStatus || oldStatus === 'left' || oldStatus === 'kicked');
-		if (freshJoin && !isConfiguredGroup(chat.id)) {
-			const ownerId = runtime().OWNER_IDS[0];
-			if (ownerId) {
-				const isChannel = chat.type === 'channel';
-				const inviterLabel = formatUserMention(actor);
-				const inviterLine = inviterLabel
-					? inviterLabel + '\n邀请人 TGID：<code>' + escapeHtml(String(actor.id)) + '</code>'
-					: '<code>' + escapeHtml(String(actor.id)) + '</code>';
-				try {
-					const notice = await sendTelegramMessage(ownerId,
-						'🤖 <b>有用户把你的机器人拉入群聊</b>\n\n'
-						+ '该群为：<b>' + escapeHtml(chat.title || String(chat.id)) + '</b>\n'
-						+ '群 ID：<code>' + escapeHtml(String(chat.id)) + '</code>\n'
-						+ '类型：' + (isChannel ? '频道' : '超级群组') + '\n'
-						+ '邀请人：' + inviterLine + '\n\n'
-						+ '请问是否需要添加进动态群？',
-						{ inline_keyboard: [[
-							{ text: '✅ 添加进动态群', callback_data: BOT_JOIN_CALLBACK_PREFIX + 'a:' + String(chat.id) },
-							{ text: '🚪 清理机器人退群', callback_data: BOT_JOIN_CALLBACK_PREFIX + 'l:' + String(chat.id) }
-						]] });
-					if (!notice?.ok) {
-						console.error('[动态群组] 入群通知发送失败:', JSON.stringify({ 群ID: chat.id, 结果: notice }));
-					}
-				} catch (error) {
-					console.error('[动态群组] 入群通知异常:', error);
-				}
-			}
-		}
-		return false;
-	}
+	const oldStatus = String(update.my_chat_member?.old_chat_member?.status || '').toLowerCase();
+	const freshJoin = Boolean(update.my_chat_member) && (!oldStatus || oldStatus === 'left' || oldStatus === 'kicked');
+	if (!freshJoin) return false;
 
+	console.log('[动态群组] 机器人被拉入新群，通知第一主人:', JSON.stringify({
+		群ID: chat.id, 群名: chat.title, 类型: chat.type,
+		操作人ID: actor.id, 操作人昵称: actor.first_name, 机器人ID: botId
+	}));
+
+	const ownerId = runtime().OWNER_IDS[0];
+	if (!ownerId) return false;
 	const isChannel = chat.type === 'channel';
-	const result = await addDynamicGroup(env, chat.id, {
-		title: chat.title || null,
-		addedBy: 'auto:owner',
-		note: isChannel
-			? '第一主人通过 /start 添加频道自动登记（频道无成员可封，仅登记展示）'
-			: '第一主人通过 /start 添加群组自动登记'
-	});
-
-	if (!result?.ok) {
-		// EXISTS / ENV_DUPLICATE 是同一件事的重复事件（入群与提权各来一次），静默即可，
-		// 否则主人每加一个群都会收到两条一样的通知。
-		if (result?.code !== 'EXISTS' && result?.code !== 'ENV_DUPLICATE') {
-			console.error('[动态群组] 自动登记失败:', JSON.stringify({ 群ID: chat.id, 结果: result }));
-		}
-		return false;
-	}
-
-	// 只在【首次登记成功】时通知一次。权限预检不阻断登记 —— 主人的实际操作顺序是
-	// 「先添加、后授权」，此刻没权限是正常状态，提示他补权限即可。
-	let accessLine = '';
-	if (isChannel) {
-		accessLine = '⚠️ 频道没有成员可封，治理动作不会发生，这里只做登记与展示。';
-	} else {
-		const access = await checkPurgeGroupAccess(chat.id, botId);
-		accessLine = access.ok
-			? '✅ 已具备管理员权限与封禁用户权限。'
-			: '⚠️ 还差权限：' + (access.reason || '未知')
-				+ '。把机器人设为管理员并勾选「封禁用户」后才会真正处置。';
-	}
-
+	const typeLabel = isChannel ? '频道' : (isBasicGroup ? '普通群（未升级超级群组）' : '超级群组');
+	const inviterLabel = formatUserMention(actor);
+	const inviterLine = inviterLabel
+		? inviterLabel + '\n邀请人 TGID：<code>' + escapeHtml(String(actor.id)) + '</code>'
+		: '<code>' + escapeHtml(String(actor.id)) + '</code>';
 	try {
-		await sendTelegramMessage(runtime().OWNER_IDS[0],
-			'🆕 <b>已自动纳入动态群组</b>\n\n'
-			+ '名称：' + escapeHtml(chat.title || String(chat.id)) + '\n'
-			+ 'ID：<code>' + escapeHtml(String(chat.id)) + '</code>\n'
-			+ '类型：' + (isChannel ? '频道' : '超级群组') + '\n\n'
-			+ accessLine);
+		const notice = await sendTelegramMessage(ownerId,
+			'🤖 <b>有用户把你的机器人拉入群聊</b>\n\n'
+			+ '该群为：<b>' + escapeHtml(chat.title || String(chat.id)) + '</b>\n'
+			+ '群 ID：<code>' + escapeHtml(String(chat.id)) + '</code>\n'
+			+ '类型：' + typeLabel + '\n'
+			+ '邀请人：' + inviterLine + '\n\n'
+			+ '请问是否需要添加进动态群？'
+			+ (isBasicGroup
+				? '\n普通群需先在群设置里升级为超级群组，升级后重新拉一次机器人才能添加进动态群。'
+				: ''),
+			{ inline_keyboard: [[
+				{ text: '✅ 添加进动态群', callback_data: BOT_JOIN_CALLBACK_PREFIX + 'a:' + String(chat.id) },
+				{ text: '🚪 清理机器人退群', callback_data: BOT_JOIN_CALLBACK_PREFIX + 'l:' + String(chat.id) }
+			]] });
+		if (!notice?.ok) {
+			console.error('[动态群组] 入群通知发送失败:', JSON.stringify({ 群ID: chat.id, 结果: notice }));
+		}
 	} catch (error) {
-		console.error('[动态群组] 通知主人失败:', error);
+		console.error('[动态群组] 入群通知异常:', error);
 	}
-
-	return true;
+	return false;
 }
 
 // 入群通知上的「添加进动态群 / 清理机器人退群」按钮。
@@ -11689,7 +11646,7 @@ function isBotNotInChatError(error) {
 
 async function handleBotJoinCallback(callbackQuery, env) {
 	const data = String(callbackQuery?.data || '');
-	const match = data.slice(BOT_JOIN_CALLBACK_PREFIX.length).match(/^([al]):(-100\d{6,})$/);
+	const match = data.slice(BOT_JOIN_CALLBACK_PREFIX.length).match(/^([al]):(-\d+)$/);
 	if (!match) {
 		await answerAdVoteCallback(callbackQuery?.id, '按钮数据无效', true);
 		return;
@@ -11712,6 +11669,15 @@ async function handleBotJoinCallback(callbackQuery, env) {
 	const groupLabel = isChannel ? '频道' : '群';
 
 	if (action === 'a') {
+		if (!isSupergroupChatId(targetChatId)) {
+			await answerAdVoteCallback(callbackQuery?.id, '普通群不能加入动态群，请先升级为超级群组', true);
+			await editTelegramMessage(ownerId, messageId,
+				'ℹ️ <b>普通群暂不支持加入动态群</b>\n\n'
+				+ groupLabel + '：<b>' + escapeHtml(title) + '</b>\n'
+				+ 'ID：<code>' + escapeHtml(targetChatId) + '</code>\n'
+				+ '请先在群设置里把该群升级为超级群组；升级后重新拉一次机器人，新通知会带新的超级群组 ID。');
+			return;
+		}
 		if (runtime().ENV_GROUP_IDS.some((g) => String(g) === targetChatId)) {
 			await answerAdVoteCallback(callbackQuery?.id, '该群已在环境变量治理列表中', true);
 			await editTelegramMessage(ownerId, messageId,
@@ -11811,7 +11777,8 @@ async function handleBotJoinCallback(callbackQuery, env) {
 	}
 
 	const afterLeave = await getBotChatMembership(targetChatId);
-	const confirmed = afterLeave.ok && !afterLeave.inChat;
+	const confirmed = (afterLeave.ok && !afterLeave.inChat)
+		|| (!afterLeave.ok && isBotNotInChatError(afterLeave.error));
 	await answerAdVoteCallback(callbackQuery?.id, '已清理并退群');
 	await editTelegramMessage(ownerId, messageId,
 		'✅ <b>已清理机器人退群</b>\n\n'
