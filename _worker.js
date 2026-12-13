@@ -25172,14 +25172,22 @@ async function sendFlashMessage(chatId, text, ctx, ttlMs, replyMarkup = null) {
 	const messageId = result?.result?.message_id;
 	if (!messageId || ttl <= 0 || !ctx || typeof ctx.waitUntil !== 'function') return result;
 	ctx.waitUntil((async () => {
-		// 秒撤回：优先用 Workers 原生 scheduler.wait，避免 isolate 回收导致 setTimeout 未触发。
-		if (typeof scheduler !== 'undefined' && scheduler && typeof scheduler.wait === 'function') await scheduler.wait(ttl);
-		else await new Promise((r) => setTimeout(r, ttl));
+		const sleep = async (ms) => {
+			// 秒撤回：优先用 Workers 原生 scheduler.wait，避免 isolate 回收导致 setTimeout 未触发。
+			if (typeof scheduler !== 'undefined' && scheduler && typeof scheduler.wait === 'function') await scheduler.wait(ms);
+			else await new Promise((r) => setTimeout(r, ms));
+		};
+		await sleep(ttl);
 		let deleted = await deleteMessage(chatId, messageId);
+		// 失败最多补 3 刀（共 4 次）。退避 1s/2s/4s 递增；
+		// Telegram 明确给 retry_after 时优先按它等，429 期间越急越失败。
+		for (let attempt = 1; deleted?.ok !== true && attempt <= 3; attempt++) {
+			const retryAfter = Number(deleted?.retryAfterSeconds) || 0;
+			await sleep(retryAfter > 0 ? Math.min(retryAfter, 30) * 1000 : 1000 * 2 ** (attempt - 1));
+			deleted = await deleteMessage(chatId, messageId);
+		}
 		if (deleted?.ok !== true) {
-			// 单次失败（Telegram 抖动 / 429）再补一刀，撤不掉的几率降到最低。
-			await new Promise((r) => setTimeout(r, 500));
-			await deleteMessage(chatId, messageId);
+			console.error(`[sendFlashMessage] 撤回失败 chat=${chatId} msg=${messageId} error=${deleted?.error || 'unknown'}`);
 		}
 	})());
 	return result;
@@ -37616,7 +37624,8 @@ async function inspectAdDynamicContent(env, media) {
 	};
 	const finished = value => value?.version === 1 && value.format === format && adImageContentSignature(value.signature)
 		&& (value.verdict === 'clean' && value.complete === true
-			|| value.verdict === 'ad' && value.contentVerified === true && isReliableAdImageContentSignature(value.signature));
+			|| value.verdict === 'ad' && value.contentVerified === true
+				&& (value.pornContentVerified === true || isReliableAdImageContentSignature(value.signature)));
 	let saved = await read();
 	if (finished(saved)) return saved;
 	// 失败冷却：上次识别失败距现在不满 AD_IMAGE_RETRY_DELAY_SEC，把已存进度原样
@@ -37680,18 +37689,22 @@ async function inspectAdDynamicContent(env, media) {
 		if (!signature) return pending('dynamic_no_content');
 		const visible = [signature.ocr_text, signature.caption].join(' ');
 		const ad = isReliableAdImageContentSignature(signature);
-		const clean = !ad && signature.confidence >= 0.85 && (signature.ad === false
+		// 动态轨同静态口径：画面描述出现色情词、签名又高置信时按广告收口，
+		// 不再要求招揽证据 —— 纯色情动画/视频本来就一个字都不会有。
+		const pornAd = !ad && Number(signature.confidence) >= 0.85
+			&& /色情|裸露|裸体|裸照|全裸|半裸|淫|性暗示|性行为|性交|生殖器|下体|私处|约炮|成人视频/i.test(String(visible || ''));
+		const clean = !ad && !pornAd && signature.confidence >= 0.85 && (signature.ad === false
 			|| hasAdProtectedTechnicalContext(visible) && !hasAdIndependentHarmfulContent(visible));
-		if (!ad && !clean) return pending('no_reliable_ad_evidence', { signature });
+		if (!ad && !pornAd && !clean) return pending('no_reliable_ad_evidence', { signature });
 		for (const frame of fresh) seen.add(frame.hash);
 		// 【2026-11-14】没有新帧 = 帧集合已经穷尽，不该再报 frames_remaining。
 		// 此前只认 batch.complete：渲染器持续给 complete=false 时，这条记录会每 30 秒重跑一次，
 		// 每次都从头下载整份动画、重新送模型，永远学不完（线上 8838860132 的 DogeEmoji 会员标
 		// 就是这样空转 10 轮）。fresh 为空说明这一轮没有任何没看过的画面，再跑也是同一批。
 		const complete = !batch || batch.complete || fresh.length === 0;
-		const result = { version: 1, format, verdict: ad ? 'ad' : complete ? 'clean' : 'pending', contentVerified: ad,
-			signature, complete, nextFrame: batch?.nextFrame || 0, totalFrames: batch?.frameCount || 0, seenHashes: [...seen],
-			reason: ad ? 'visible_ad_evidence' : complete ? 'dynamic_checked' : 'frames_remaining' };
+		const result = { version: 1, format, verdict: ad || pornAd ? 'ad' : complete ? 'clean' : 'pending', contentVerified: ad || pornAd,
+			pornContentVerified: pornAd, signature, complete, nextFrame: batch?.nextFrame || 0, totalFrames: batch?.frameCount || 0, seenHashes: [...seen],
+			reason: ad ? 'visible_ad_evidence' : pornAd ? 'porn_content_verified' : complete ? 'dynamic_checked' : 'frames_remaining' };
 		await writeAdScanState(env, key, JSON.stringify(result), Math.floor(Date.now() / 1000), { strict: true });
 		return result;
 	} catch (error) {
@@ -37712,6 +37725,7 @@ async function judgeAdDynamicMedia(env, media, userId, prior) {
 	if (current && ['owner', 'manual'].includes(current.source) && current.verdict==='clean') return current;
 	return { ...(prior || {}), file_unique_id: media.fileUniqueId, kind: media.kind, verdict: result.verdict,
 		source: result.contentVerified ? AD_IMAGE_VERIFIED_SOURCE : 'dynamic_content_v1', contentVerified: result.contentVerified,
+		pornContentVerified: result.pornContentVerified === true,
 		contentSignature: result.signature, contentInspection: result.format === 'video' ? 'video_body' : 'tgs_frames',
 		contentComplete: result.complete === true, checkedFrames: result.nextFrame || 0, totalFrames: result.totalFrames || 0,
 		dynamicProgress: result.reason === 'frames_remaining', missReason: result.verdict === 'pending' ? result.reason : '' };
@@ -38203,6 +38217,7 @@ const AD_IMAGE_HUMAN_LABEL_SOURCES = new Set(['owner', 'manual', 'spam', 'ban', 
 const AD_IMAGE_VERIFIED_SOURCE = 'vision_content_v4';
 function isReliableAdImageSource(image) {
 	if(image?.verdict!=='ad')return false;
+	if(image.pornContentVerified===true)return true;
 	if(image.drillOwnerVerified===true)return true;
 	if(image?.verdict==='ad'&&image.source==='local_review'&&image.localReviewVerified)return true;
 	const signature=adImageContentSignature(image.contentSignature);
@@ -39385,12 +39400,22 @@ function adImageContentVerdict(signature, judge = null) {
 	// 【2026-11-18】图上一个字都没读到、初筛又判了非广告时，画面描述再像广告也只能待核：
 	// 没有文字可核对，就不能用模型的转述去推翻模型自己的初筛结论。
 	const noOcrConflict = Boolean(judge) && judge.ad === false && !String(signature.ocr_text || '').trim();
+	// 【2026-12-13 色情图】初筛判 porn 且类别概率过线、画面描述出现色情词时，
+	// 即使图上一个招揽字都没有也按广告内容定罪 —— 旧口径要求招揽证据，
+	// 纯色情图（模型只描述裸露、签名 ad:false）全部落 pending，永远等不到封。
+	// 豁免词命中的照旧留给待核，不抢既有豁免口径。
+	const scopedVisible = scoped.hits.length ? scoped.residual : visible;
+	const pornAd = Boolean(judge) && judge.ad === true && judge.category === 'porn'
+		&& Number(judge.categoryProb) >= 0.6 && !scoped.exempt
+		&& /色情|裸露|裸体|裸照|全裸|半裸|淫|性暗示|性行为|性交|生殖器|下体|私处|约炮|成人视频/i.test(String(scopedVisible || ''));
+	if (pornAd) return { verdict: 'ad', contentVerified: true, pornContentVerified: true, signature,
+		category: signature.category || '', reason: 'porn_content_verified' };
 	// 模型明确判非广告、且没有豁免词挡路时才判干净；豁免词命中的一律留给待核。
 	const reliable = !scoped.exempt && !noOcrConflict && isReliableAdImageContentSignature(scopedSignature);
 	const verdict = reliable ? 'ad'
 		: signature.confidence >= 0.85 && signature.ad === false && !scoped.exempt ? 'clean'
 		: 'pending';
-	return { verdict, contentVerified: reliable, signature, category: signature.category || '',
+	return { verdict, contentVerified: reliable, pornContentVerified: false, signature, category: signature.category || '',
 		reason: reliable ? 'visible_ad_evidence' : scoped.exempt ? 'technical_content_exempt_pending' : noOcrConflict ? 'screening_conflict_pending' : 'no_reliable_ad_evidence' };
 }
 
@@ -40682,8 +40707,10 @@ async function judgeAdMediaRealtime(env, media, userId, options = {}) {
 	}
 	const withContent=(value,content=savedContent)=>{
 		const signature=adImageContentSignature(content?.signature);
-		if(signature && value && content?.verdict==='ad' && content.contentVerified===true && isReliableAdImageContentSignature(signature)) {
-			value={...value,verdict:'ad',source:AD_IMAGE_VERIFIED_SOURCE,contentVerified:true};
+		if(signature && value && content?.verdict==='ad' && content.contentVerified===true
+			&& (content.pornContentVerified===true || isReliableAdImageContentSignature(signature))) {
+			value={...value,verdict:'ad',source:AD_IMAGE_VERIFIED_SOURCE,contentVerified:true,
+				...(content.pornContentVerified===true?{pornContentVerified:true}:{})};
 		}
 		if(signature&&value&&content?.verdict==='clean')value={...value,verdict:'clean',source:AD_IMAGE_VERIFIED_SOURCE,contentVerified:false};
 		return signature&&value?{...value,contentSignature:signature,contentInspection:staticContent?'bitmap_body':'thumbnail'}:value;
@@ -45856,7 +45883,7 @@ async function detectAdOnMessage(message, env, ctx) {
 			const savedContent = JSON.parse(await readAdScanState(env, 'image_content_v4:' + visualImageKey, 'null'));
 			const visualSignature = adImageContentSignature(savedContent?.signature);
 			if (savedContent?.verdict === 'ad' && savedContent.contentVerified === true
-				&& isReliableAdImageContentSignature(visualSignature)) {
+				&& (savedContent.pornContentVerified === true || isReliableAdImageContentSignature(visualSignature))) {
 				evaluation.verdict = 'ban';
 				evaluation.positionHardBan = true;
 				evaluation.layer = 'visual';
