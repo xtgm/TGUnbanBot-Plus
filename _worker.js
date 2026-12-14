@@ -547,6 +547,7 @@ export default {
 				// 以前等 50 秒：Telegram 串行投递同一 webhook 的下一条 update，这里一等，
 				// 后面的消息全排在它屁股后面 —— 抢广告、抢入群申请都慢人一步。
 				// 现在先确认收到，再在后台把活干完；各慢路径仍有自己的针对性上限。
+				const dispatchStartedAt = Date.now();
 				const dispatchTask = (async () => {
 					// bot 自己被拉进群 / 频道 → 私聊通知第一主人，由主人点按钮决定是否纳入动态群。
 					// 必须放在 handleMessage 之前：handleMessage 里的 handleNewChatMemberBots
@@ -571,7 +572,10 @@ export default {
 					} else {
 						console.log('[Telegram更新] 跳过：当前代码仅处理 message/edited_message/chat_member/my_chat_member/chat_join_request/callback_query。');
 					}
-				})();
+				})().finally(() => {
+					const cost = Date.now() - dispatchStartedAt;
+					if (cost > 5000) console.log('[分发耗时] update=' + update.update_id + ' 耗时=' + cost + 'ms');
+				});
 				if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(dispatchTask.catch(() => {}));
 				try {
 					await raceWithTimeout(dispatchTask, 1500, undefined);
@@ -23947,7 +23951,8 @@ function isTransientNetworkError(error) {
 async function autoDropWebhookBacklog(env) {
 	if (!env?.DB || !runtime().BOT_TOKEN) return false;
 	try {
-		const infoResponse = await fetch('https://api.telegram.org/bot' + runtime().BOT_TOKEN + '/getWebhookInfo', { signal: AbortSignal.timeout(5000) });
+		// 巡检在 10 分钟一次的 cron 里跑，不是热路径；5 秒在晚高峰会被 abort 误伤，给足 10 秒。
+		const infoResponse = await fetch('https://api.telegram.org/bot' + runtime().BOT_TOKEN + '/getWebhookInfo', { signal: AbortSignal.timeout(10000) });
 		const info = await infoResponse.json();
 		const result = info?.result || {};
 		const pending = Number(result.pending_update_count) || 0;
@@ -25543,7 +25548,7 @@ async function getGroupInfo() {
 		} else {
 			// 【2026-11-22】Telegram 侧拒绝（群已解散 / bot 被踢 / 参数错误）是外部状态，
 			// 不是本 worker 崩溃；上层已有中性默认值兜底，降 warn 即可。
-			console.warn('获取群组信息失败:', result);
+			console.warn('获取群组信息失败 group=' + runtime().GROUP_ID + ':', JSON.stringify(result));
 			// 失败时返回中性默认值
 			return {
 				title: '当前群组',
@@ -26007,7 +26012,7 @@ async function getChatInfoFromId(chatId) {
 		} else {
 			// 【2026-11-22】Telegram 侧拒绝（群已解散 / bot 被踢 / 参数错误）是外部状态，
 			// 不是本 worker 崩溃；上层已有中性默认值兜底，降 warn 即可。
-			console.warn('获取群组信息失败:', result);
+			console.warn('获取群组信息失败 group=' + chatId + ':', JSON.stringify(result));
 			return null;
 		}
 	} catch (error) {
