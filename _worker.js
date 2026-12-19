@@ -529,6 +529,22 @@ export default {
 				if (!(await claimUpdateId(env, updateId))) {
 					return new Response('OK');
 				}
+				// 【云海联盟入群专线】最高优先级：放在忽略过滤/机器人自查/所有慢处理器之前。
+				// 命中固定昵称后立即在事发群 banChatMember，联动全群与写名单全部后台收尾。
+				const cloudSeaJoinHits = collectCloudSeaAllianceJoinHits(update);
+				if (cloudSeaJoinHits.length) {
+					const cloudSeaTask = enforceCloudSeaAllianceInstantKill(cloudSeaJoinHits, env, ctx);
+					if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(cloudSeaTask.catch(() => {}));
+					try {
+						await raceWithTimeout(cloudSeaTask, 1500, undefined);
+					} catch (error) {
+						await releaseUpdateId(env, updateId);
+						throw error;
+					}
+					return new Response('OK');
+				}
+				// 昵称已命中固定标识但被去重/保护身份跳过：整条吃掉，不再落入普通慢链路。
+				if (cloudSeaJoinHits.matched) return new Response('OK');
 				if (isIgnoredBotUpdate(update)) return new Response('OK');
 				console.log('[Telegram更新] 收到更新:', JSON.stringify({
 					更新ID: update.update_id,
@@ -46104,6 +46120,196 @@ function hasAdVisualBody(message) {
 	if (message.sticker || message.animation || message.video || message.video_note) return true;
 	const mime = String(message.document?.mime_type || '').toLowerCase();
 	return mime.startsWith('image/');
+}
+
+// ===== 云海联盟入群专线（最高优先级 · 秒封秒踢）=====
+// 固定同步特征：进群事件里已经带到的昵称。@ 用户名、私密邀请链接、个人频道会变，
+// 头像/简介不在入群 update 里，都不能作为秒杀前置条件；它们继续由原有后台检测补刀。
+// 本专线只做纯内存匹配 + 事发群一次 banChatMember，不查资料、不调 AI、不先读 D1。
+const CLOUD_SEA_ALLIANCE_NAME_RE = /[云雲]海[联聯]盟/;
+const CLOUD_SEA_RECENT_KILL_TTL_MS = 15 * 1000;
+const CLOUD_SEA_RECENT_KILLS = new Map();
+
+function normalizeCloudSeaAllianceName(value) {
+	return String(value ?? '')
+		.normalize('NFKC')
+		.replace(/[\s\p{P}\p{S}\p{Cf}]+/gu, '')
+		.toLowerCase();
+}
+
+function isCloudSeaAllianceName(...parts) {
+	const normalized = normalizeCloudSeaAllianceName(parts.filter(Boolean).join(' '));
+	return CLOUD_SEA_ALLIANCE_NAME_RE.test(normalized);
+}
+
+function cloudSeaKillKey(chatId, userId) {
+	return String(chatId || '') + ':' + String(userId || '');
+}
+
+function hasRecentCloudSeaKill(chatId, userId) {
+	const key = cloudSeaKillKey(chatId, userId);
+	const at = Number(CLOUD_SEA_RECENT_KILLS.get(key)) || 0;
+	if (!at) return false;
+	if (Date.now() - at < CLOUD_SEA_RECENT_KILL_TTL_MS) return true;
+	CLOUD_SEA_RECENT_KILLS.delete(key);
+	return false;
+}
+
+function markRecentCloudSeaKill(chatId, userId) {
+	const now = Date.now();
+	for (const [key, at] of CLOUD_SEA_RECENT_KILLS) {
+		if (now - Number(at || 0) >= CLOUD_SEA_RECENT_KILL_TTL_MS) CLOUD_SEA_RECENT_KILLS.delete(key);
+	}
+	CLOUD_SEA_RECENT_KILLS.set(cloudSeaKillKey(chatId, userId), now);
+}
+
+function isCloudSeaMemberJoinFrom(oldMember, newMember) {
+	const oldStatus = String(oldMember?.status || '');
+	const newStatus = String(newMember?.status || '');
+	const oldIn = oldStatus === 'member'
+		|| (oldStatus === 'restricted' && oldMember?.is_member === true)
+		|| oldStatus === 'administrator' || oldStatus === 'creator';
+	const newIn = newStatus === 'member'
+		|| (newStatus === 'restricted' && newMember?.is_member === true);
+	return !oldIn && newIn;
+}
+
+// 只读取 update 已携带的字段，零网络、零 D1、零 AI。两条入群事件都覆盖：
+// message.new_chat_members（可见的“已加入群组”通知）与 chat_member（成员状态变更）。
+function collectCloudSeaAllianceJoinHits(update) {
+	const hits = [];
+	let matched = false;
+	const pushHit = (chat, user, source, joinDate) => {
+		if (!chat?.id || !user?.id) return;
+		if (!isConfiguredGroup(chat.id)) return;
+		if (!isCloudSeaAllianceName(user.first_name, user.last_name)) return;
+		if (user.is_bot === true) return;
+		// 命中固定昵称即算专线事件：即使因去重/保护身份不执行处置，也不能再落回慢链路。
+		matched = true;
+		const chatId = String(chat.id);
+		const userId = String(user.id);
+		if (isAdDetectionExemptUser(userId)) return;
+		if (hasRecentCloudSeaKill(chatId, userId)) return;
+		const displayName = [user.first_name, user.last_name].filter(Boolean).join(' ').trim();
+		hits.push({
+			chatId, userId, source,
+			chatTitle: String(chat.title || ''),
+			displayName,
+			firstName: String(user.first_name || ''),
+			lastName: String(user.last_name || ''),
+			username: String(user.username || ''),
+			joinDate: Number(joinDate) || 0
+		});
+	};
+	if (Array.isArray(update?.message?.new_chat_members) && update.message.new_chat_members.length) {
+		for (const member of update.message.new_chat_members) {
+			pushHit(update.message.chat, member, 'new_chat_members', update.message.date);
+		}
+	}
+	const chatMember = update?.chat_member;
+	if (chatMember?.chat?.id && chatMember.old_chat_member && chatMember.new_chat_member) {
+		// bot 自己补禁言/拉回产生的成员变更不算真人入群；与 handleChatMemberUpdate 的排除一致。
+		const selfTokenId = String(runtime().BOT_INFO?.id || String(runtime().BOT_TOKEN || '').split(':')[0] || '');
+		const actorIsSelfBot = Boolean(selfTokenId) && String(chatMember.from?.id || '') === selfTokenId;
+		if (!actorIsSelfBot && isCloudSeaMemberJoinFrom(chatMember.old_chat_member, chatMember.new_chat_member)) {
+			pushHit(chatMember.chat, chatMember.new_chat_member.user, 'chat_member', chatMember.date);
+		}
+	}
+	const seen = new Set();
+	const deduped = hits.filter((hit) => {
+		const key = cloudSeaKillKey(hit.chatId, hit.userId);
+		if (seen.has(key)) return false;
+		seen.add(key);
+		return true;
+	});
+	deduped.matched = matched;
+	return deduped;
+}
+
+async function enforceCloudSeaAllianceInstantKill(hits, env, ctx) {
+	const scopeGroupIds = [...new Set((runtime().GROUP_IDS || []).map(String).filter(Boolean))];
+	const autoCaseId = newAutomaticAdCaseId();
+	const detailReasons = ['云海联盟专线：入群昵称命中固定标识'];
+	const primaryResults = await mapWithConcurrency(hits, 5, async (hit) => {
+		const startedAt = Date.now();
+		console.log('[云海联盟专线] 命中入群，立即秒封 user=' + hit.userId + ' chat=' + hit.chatId
+			+ ' source=' + hit.source + ' name=' + JSON.stringify(hit.displayName)
+			+ (hit.username ? ' username=@' + hit.username : ''));
+		// 唯一关键路径：不拉资料/头像/AI，不先写 D1，直接 banChatMember + 撤回消息。
+		const result = await banUserFromGroup(hit.chatId, hit.userId, { revokeMessages: true, timeoutMs: 8000 });
+		const elapsedMs = Date.now() - startedAt;
+		if (result.ok) markRecentCloudSeaKill(hit.chatId, hit.userId);
+		console.log('[云海联盟专线] 秒封结果 user=' + hit.userId + ' chat=' + hit.chatId
+			+ ' ok=' + result.ok + ' attempts=' + (result.attempts || 0) + ' ms=' + elapsedMs
+			+ (result.ok ? '' : ' error=' + JSON.stringify(result.error || '')));
+		return { hit, result, elapsedMs };
+	});
+	// 联动全群、写黑名单、记统计全部放后台，绝不阻塞事发群这一脚。
+	const followUp = finalizeCloudSeaAllianceInstantKill(env, { hits, scopeGroupIds, primaryResults, autoCaseId, detailReasons });
+	if (ctx && typeof ctx.waitUntil === 'function') {
+		ctx.waitUntil(followUp.catch((error) => console.error('[云海联盟专线] 后台收尾失败:', error)));
+	} else {
+		await followUp.catch((error) => console.error('[云海联盟专线] 后台收尾失败:', error));
+	}
+	const retryableFailure = primaryResults.find(({ result }) => result && result.ok !== true && result.retryable === true);
+	if (retryableFailure) {
+		throw new Error('云海联盟入群秒封请求失败，等待 Telegram 重投: ' + String(retryableFailure.result.error || 'retryable'));
+	}
+	return true;
+}
+
+async function finalizeCloudSeaAllianceInstantKill(env, { hits, scopeGroupIds, primaryResults, autoCaseId, detailReasons }) {
+	const primaryByKey = new Map(primaryResults.map(({ hit, result }) => [cloudSeaKillKey(hit.chatId, hit.userId), result]));
+	const allBanResults = primaryResults.map(({ hit, result }) => ({ groupId: hit.chatId, userId: hit.userId, ok: result.ok === true }));
+	const extraJobs = [];
+	for (const hit of hits) {
+		const primaryOk = primaryByKey.get(cloudSeaKillKey(hit.chatId, hit.userId))?.ok === true;
+		const targets = scopeGroupIds.filter((gid) => !(primaryOk && gid === hit.chatId));
+		for (const groupId of targets) extraJobs.push({ hit, groupId });
+	}
+	const failedGroups = [];
+	await mapWithConcurrency(extraJobs, BAN_ALL_GROUPS_CONCURRENCY, async ({ hit, groupId }) => {
+		const result = await banUserFromGroup(groupId, hit.userId, { revokeMessages: true, timeoutMs: 8000 });
+		allBanResults.push({ groupId, userId: hit.userId, ok: result.ok === true });
+		if (result.ok && groupId === hit.chatId) markRecentCloudSeaKill(groupId, hit.userId);
+		if (!result.ok) {
+			failedGroups.push({ groupId, userId: hit.userId, error: result.error || '' });
+			console.log('[云海联盟专线] 联动封禁失败 user=' + hit.userId + ' chat=' + groupId
+				+ ' error=' + JSON.stringify(result.error || ''));
+		}
+	});
+	// 每个现有管理群落 ad_auto 名单（含事发群）；即使用户已被踢/未在群，下次进群仍直接拦。
+	const blacklistTargets = new Map();
+	for (const hit of hits) {
+		for (const groupId of (scopeGroupIds.length ? scopeGroupIds : [hit.chatId])) {
+			if (!blacklistTargets.has(groupId)) blacklistTargets.set(groupId, { userIds: [], chatTitle: '' });
+			const bucket = blacklistTargets.get(groupId);
+			bucket.userIds.push(hit.userId);
+			if (groupId === hit.chatId) bucket.chatTitle = hit.chatTitle;
+		}
+	}
+	const blacklistErrors = [];
+	await mapWithConcurrency([...blacklistTargets.entries()], BAN_ALL_GROUPS_CONCURRENCY, async ([groupId, target]) => {
+		try {
+			const saved = await addToGroupBlacklist(env, groupId, target.userIds, {
+				reason: 'ad_auto',
+				by: 'system',
+				note: '云海联盟入群专线：秒封秒踢',
+				autoCaseId,
+				chatTitle: target.chatTitle,
+				detail: { operatorRole: 'system', reasons: detailReasons }
+			});
+			if (saved.failed.length) blacklistErrors.push({ groupId, failed: saved.failed });
+		} catch (error) {
+			blacklistErrors.push({ groupId, error: error?.message || String(error) });
+			console.error('[云海联盟专线] 写本群名单失败 chat=' + groupId + ':', error);
+		}
+	});
+	try { await recordDisposalsFromBanResults(env, allBanResults); }
+	catch (error) { console.error('[云海联盟专线] 处置统计失败:', error); }
+	console.log('[云海联盟专线] 后台收尾完成 users=' + hits.map(hit => hit.userId).join(',')
+		+ ' scope=' + scopeGroupIds.length + ' extraBan=' + extraJobs.length
+		+ ' extraFailed=' + failedGroups.length + ' blacklistFailed=' + blacklistErrors.length);
 }
 
 // === 实际入群检测（第二道防线的即时入口）===
