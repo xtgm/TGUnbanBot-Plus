@@ -6274,6 +6274,31 @@ function isPrivilegedManager(userId) {
 	return isOwner(idStr);
 }
 
+// 已核实的 Telegram 群主 / 指定副群主名单（2026-12-19 主人确认，13 个受管群）。
+// 仅用于 /unban：名单内群主只在本人名下群生效；第一主人原有权限与范围不变。
+const VERIFIED_GROUP_OWNERS = {
+	'-1003989877895': ['1397983659'], // 杀神专用黑名
+	'-1001883549197': ['5792338953', '5914032685'], // 程序员技术交流社区
+	'-1002067219984': ['2537760'], // Tg里的欢乐时光
+	'-1001986910988': ['6436359468'], // yifang 交流群
+	'-1003947457928': ['5291840179'], // OTC交流群-HTTP-HTTPS-SOCKS5-TURN-PROXYIP
+	'-1003438950487': ['753317572'], // 哄哄公益交流群
+	'-1003904078173': ['7034095368'], // 600不是佬交流群
+	'-1002810155258': ['1983110362'], // 海湖庄园二号
+	'-1003984998452': ['5167275873'], // Senflare Link
+	'-1003966441857': ['7569985880'], // huzhu.cc.cd 助力群
+	'-1001948409434': ['1858955787'], // YouTube@数字派粉丝交流群
+	'-1002577279592': ['1740210281'], // LC科技福利群
+	'-1002393742140': ['1740210281'], // LC技术交流群
+};
+function isVerifiedGroupOwner(chatId, userId) {
+	const chat = String(chatId || '');
+	const uid = String(userId || '');
+	if (!chat || !uid || (!isConfiguredGroup(chat) && !isKillerModeGroup(chat))) return false;
+	const owners = VERIFIED_GROUP_OWNERS[chat];
+	return Array.isArray(owners) && owners.includes(uid);
+}
+
 // 广告【自动】检测的身份豁免：主人、副主人、超级管理员发任何内容都不判定。
 // 只用于自动检测四个入口（发言 / 入群 / 定时复扫 / /rescreen），不参与命令鉴权，
 // /ban /spam 对这些人的执行口径保持原样。
@@ -7267,6 +7292,8 @@ function createBulkJobPayload(action, ids, invalid, note, message, options = {})
 			: null,
 		// 解封即清学习：第一主人或本群群主发起时为 true；超管 / 普通群管理员保持 false。
 		purgeLearning: options.purgeLearning === true,
+		// 名单内 TG 群主在杀手群本群解封：只清本群并移出杀手黑名单，不解其他杀手群。
+		removeKillerBlacklist: options.removeKillerBlacklist === true,
 		createdBy: getMessageActorId(message),
 		unbanAllowD1Removal: isUnban && (options.allowD1Removal === true || isPrivilegedManager(getMessageActorId(message))),
 		operator,
@@ -7619,7 +7646,10 @@ async function performBulkJobD1Mutation(job, env, ids) {
 				reasons: ['/' + job.action + ' 本群处置', job.note].filter(Boolean)
 			};
 			lastResults = job.action === 'unban'
-				? await checkLocalUnbanEligibility(env, job.sourceChatId, ids, job.createdBy, { purgeLearning: job.purgeLearning === true })
+				? await checkLocalUnbanEligibility(env, job.sourceChatId, ids, job.createdBy, {
+					purgeLearning: job.purgeLearning === true,
+					removeKillerBlacklist: job.removeKillerBlacklist === true
+				})
 				: await addToGroupBlacklist(env, job.sourceChatId, ids, {
 					reason: job.reason || 'local', by: job.createdBy, note: job.note,
 					chatTitle: job.sourceChatTitle || '', detail: localDetail
@@ -8286,6 +8316,7 @@ async function startBulkModerationJobFromCommand(message, env, ctx, options) {
 		replyDetail: options.replyDetail || null,
 		allowD1Removal: action === 'unban' && options.allowD1Removal === true,
 		purgeLearning: action === 'unban' && options.purgeLearning === true,
+		removeKillerBlacklist: action === 'unban' && options.removeKillerBlacklist === true,
 		mode: options.mode || null,
 		reason: options.reason || null,
 		groupIds: scopeGroupIds,
@@ -13157,7 +13188,7 @@ const PRIMARY_LOCKED_UNBAN_TEXT = '此人由第一主人封杀';
 // 本群黑名单的解封资格：历史全局记录不再挡路；只有第一主人 /sban 的全群记录
 // 需要第一主人本人解除。本群记录直接移除。返回形状与 checkManyUnbanEligibility 一致。
 async function checkLocalUnbanEligibility(env, chatId, ids, operatorId, options = {}) {
-	const results = { eligible: [], blacklisted: [], failed: [], d1Removed: [], d1RemovalFailed: [], primaryLocked: [], globalSbanRemoved: [], fedExempted: [] };
+	const results = { eligible: [], blacklisted: [], failed: [], d1Removed: [], d1RemovalFailed: [], primaryLocked: [], globalSbanRemoved: [], fedExempted: [], killerBlacklistRemoved: [] };
 	// 【2026-11-26 主人口径】第一主人与本群群主解封时清学习；超管 / 普通群管理员不清。
 	const purgeLearning = options.purgeLearning === true || isPrimaryOwner(operatorId);
 	const uniqueIds = normalizeBatchMutationIds(ids);
@@ -13205,6 +13236,14 @@ async function checkLocalUnbanEligibility(env, chatId, ids, operatorId, options 
 			}
 		}
 		results.eligible = stillEligible;
+	}
+	// 已核实 TG 群主在杀手群内解封：只移出杀手黑名单并解除本群封禁，不触碰其他杀手群的 Telegram 解封。
+	if (options.removeKillerBlacklist === true && results.eligible.length) {
+		const killerRemoval = await removeFromKillerBlacklist(env, results.eligible);
+		results.killerBlacklistRemoved = [...killerRemoval.removed];
+		for (const failure of killerRemoval.failed) results.failed.push({ id: String(failure.id), msg: failure.msg });
+		const killerFailed = new Set(killerRemoval.failed.map((failure) => String(failure.id)));
+		results.eligible = results.eligible.filter((id) => !killerFailed.has(id));
 	}
 	// 【2026-11-26 主人口径】第一主人在本群（独立群）解封同样清学习内容 ——
 	// 与全局 /unban 同一口径。其他管理员解封不动判据库。
@@ -13799,6 +13838,11 @@ function resolveModerationRoute(message, operatorId, cmd) {
 	// 副主人、超管、群主、群管理员都没有这个分支。
 	if (cmd === 'sban' && isPrimaryOwner(operatorId)) {
 		return { kind: 'global_sban', groupIds: runtime().GROUP_IDS.map(String), notice: '' };
+	}
+	// 已核实 TG 群主 / 指定副群主执行 /unban：仅限本人名下群、本群范围，
+	// 不落入杀手群全范围分支，也不跨群清理。第一主人不在此分支（原样保留）。
+	if (isUnban && inGroup && !isPrimaryOwner(operatorId) && isVerifiedGroupOwner(chatId, operatorId)) {
+		return { kind: 'local', groupIds: [chatId], notice: isIndependentGroup(chatId) ? INDEPENDENT_LOCAL_NOTICE : '' };
 	}
 	// 独立群：/ban /spam /unban 只作用于本群。
 	if (inGroup && isIndependentGroup(chatId)) {
@@ -23287,8 +23331,10 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 		if (rest.trim() || unbanReplyTarget) {
 			const isInGroup = message.chat.type !== 'private';
 
-			// 权限统一，原有 D1 检查、移除及 Telegram 解封流程保持原样。
-			const isAdmin = await checkMessageOperatorCanModerate(message, userId);
+			// 权限统一，原有 D1 检查、移除及 Telegram 解封流程保持原样；
+			// 已核实 TG 群主 / 指定副群主只在其名下群放行 /unban（不影响 /ban /spam /check）。
+			const verifiedGroupOwner = isInGroup && !isBotOperator(message?.from) && isVerifiedGroupOwner(chatId, operatorId);
+			const isAdmin = verifiedGroupOwner || await checkMessageOperatorCanModerate(message, userId);
 			if (!isAdmin) {
 				if (!isInGroup) {
 					await sendTelegramMessage(chatId, '❌ <b>权限不足</b>\n\n/unban 仅限配置群的 Telegram 管理员、主人或副主人使用。');
@@ -23311,9 +23357,11 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 			markModerationScope(message, unbanRoute);
 			const unbanLocal = unbanRoute.kind === 'local';
 			// 【2026-11-26 主人口径】解封即清学习：第一主人或本群群主可清；超管 / 普通群管理员不清。
-			const canPurgeLearning = isPrimaryOwner(operatorId) || message.__operatorIsCreator === true;
+			// 【2026-12-19】已核实 TG 群主 / 指定副群主同样按本群群主口径清学习。
+			const canPurgeLearning = isPrimaryOwner(operatorId) || message.__operatorIsCreator === true || verifiedGroupOwner;
+			const removeKillerBlacklist = isInGroup && isKillerModeGroup(chatId) && isVerifiedGroupOwner(chatId, operatorId);
 			const checkUnbanTargets = (ids) => (unbanLocal
-				? checkLocalUnbanEligibility(env, chatId, ids, operatorId, { purgeLearning: canPurgeLearning })
+				? checkLocalUnbanEligibility(env, chatId, ids, operatorId, { purgeLearning: canPurgeLearning, removeKillerBlacklist })
 				: checkManyUnbanEligibility(ids, env, { allowD1Removal: isAdmin, operatorId, groupIds: unbanRoute.groupIds, purgeLearning: canPurgeLearning }));
 
 			if (unbanReplyTarget?.unrecognized) {
@@ -23352,7 +23400,8 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 				requestUrl,
 				groupIds: unbanRoute.groupIds,
 				local: unbanLocal,
-				purgeLearning: canPurgeLearning
+				purgeLearning: canPurgeLearning,
+				removeKillerBlacklist
 			})) {
 				return;
 			}
@@ -23440,6 +23489,7 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 				const unbanResults = await unbanUserFromAllGroups(targetId, unbanGroupIds);
 				if (fedExempted) lines.push(`🌐 <b>${FED_EXEMPT_NOTICE}</b>`);
 				if (globalSbanRemoved) lines.push('✅ <b>已解除第一主人 /sban 全群封禁记录</b>');
+				if ((eligibility.killerBlacklistRemoved || []).includes(targetId)) lines.push('✅ <b>已移出杀手黑名单</b>');
 				lines.push(
 					d1RecordRemoved
 						? (unbanLocal ? '✅ <b>目标原在本群黑名单，已移除记录并允许解封</b>' : '✅ <b>目标原在 D1 黑名单，已由管理层移除记录并允许解封</b>')
