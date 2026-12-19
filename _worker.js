@@ -763,6 +763,10 @@ export default {
 				const cases = await resumeAutomaticAdCaseTargets(env);
 				if (cases.checked) console.log('[补杀] 本轮检查 ' + cases.checked + ' 条，补处置 ' + cases.resolved + ' 条');
 			} catch (error) { console.error('[补杀] 本轮失败：' + formatD1SchemaError(error)); }
+			try {
+				const remediation = await processAdMissedRemediation(env);
+				if (remediation.checked) console.log('[漏检补处置] 本轮检查 ' + remediation.checked + ' 条，完成 ' + remediation.resolved + ' 条');
+			} catch (error) { console.error('[漏检补处置] 本轮失败：' + formatD1SchemaError(error)); }
 			return;
 		}
 		if (controller?.cron === FED_SYNC_CRON) {
@@ -13048,7 +13052,14 @@ async function resumeAdPendingDetections(env) {
 				}), AD_RESUME_DETECT_BUDGET_MS, 'timeout') === 'banned';
 			} else if (row.kind === 'body') {
 				// 正文 AI 重判：整段现场都在 payload 里，直接重跑同一入口。
-				handled = await raceWithTimeout((async () => { await applyAdBodyJudge(env, payload.bodyText || '', payload.input || {}); return true; })(), AD_RESUME_DETECT_BUDGET_MS, 'timeout') === true;
+				// 确定性规则命中时直接作为第二证据送入（不再空耗模型额度）；否则重调模型。
+				const bodyText = String(payload.bodyText || '');
+				const rule = detectStrongAdRule(bodyText);
+				const judged = rule.hit ? {
+					ok: true, isAd: true, type: rule.type, why: '确定性规则命中：' + rule.reason,
+					confidence: 0.95, ms: 0
+				} : undefined;
+				handled = await raceWithTimeout((async () => { await applyAdBodyJudge(env, bodyText, payload.input || {}, judged); return true; })(), AD_RESUME_DETECT_BUDGET_MS, 'timeout') === true;
 			} else {
 				handled = await raceWithTimeout(detectAdOnMessage(payload, env, null), AD_RESUME_DETECT_BUDGET_MS, false) === true;
 			}
@@ -13073,6 +13084,146 @@ async function resumeAdPendingDetections(env) {
 
 // 账本补杀：只推进「已经写了黑名单、但逐群处置没跑到」的目标。
 // 全部动作幂等：已封返回 already_banned，人不在群只收口账本（禁言会把人拉回来）。
+// ===== 历史漏检补处置（2026-12-19 主人口径：114 条近期 + 38 条旧时段真广告必封）=====
+// 一次性清单由 D1 表 ad_missed_remediation 驱动，cron 每分钟幂等推进：
+//   · 已在 group_blacklist 的只补禁言；未被列入的先写本群自动广告黑名单（by=system, reason=ad_auto）；
+//   · 在群内 → 永久禁言；已原生封禁/不在群 → 补记黑名单并收口（不清除，防止重新进群）；
+//   · 白名单/管理员/非配置群一律跳过；网络或权限失败保留 pending 重试，绝不算成功。
+const AD_MISSED_REMEDIATION_BATCH = 8;
+const AD_MISSED_REMEDIATION_MAX_ATTEMPTS = 5;
+const D1_AD_MISSED_REMEDIATION_INIT = new WeakMap();
+
+async function ensureAdMissedRemediationTable(env) {
+	if (!env?.DB) return false;
+	const cached = D1_AD_MISSED_REMEDIATION_INIT.get(env.DB);
+	if (cached) return cached;
+	const init = (async () => {
+		try {
+			await runD1SchemaStatement(env, 'ad_missed_remediation',
+				'CREATE TABLE IF NOT EXISTS ad_missed_remediation (chat_id TEXT NOT NULL, user_id TEXT NOT NULL, chat_title TEXT NOT NULL DEFAULT \'\', mids TEXT NOT NULL DEFAULT \'\', note TEXT NOT NULL DEFAULT \'\', status TEXT NOT NULL DEFAULT \'pending\', attempts INTEGER NOT NULL DEFAULT 0, result TEXT NOT NULL DEFAULT \'\', last_error TEXT NOT NULL DEFAULT \'\', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (chat_id, user_id))');
+			return true;
+		} catch (error) {
+			console.error('[漏检补处置] 建表失败:', formatD1SchemaError(error));
+			return false;
+		}
+	})();
+	return rememberD1Initialization(D1_AD_MISSED_REMEDIATION_INIT, env.DB, init);
+}
+
+async function processAdMissedRemediation(env) {
+	if (!env?.DB) return { checked: 0, resolved: 0 };
+	if (!(await ensureAdMissedRemediationTable(env))) return { checked: 0, resolved: 0 };
+	let rows = [];
+	try {
+		rows = (await env.DB.prepare("SELECT chat_id, user_id, chat_title, mids, note, attempts FROM ad_missed_remediation WHERE status='pending' ORDER BY created_at, user_id LIMIT " + AD_MISSED_REMEDIATION_BATCH).all())?.results || [];
+	} catch (error) {
+		console.warn('[漏检补处置] 读取待办失败:', formatD1SchemaError(error));
+		return { checked: 0, resolved: 0 };
+	}
+	if (!rows.length) return { checked: 0, resolved: 0 };
+	await ensureAutomaticAdTargetTable(env);
+	const outcomes = await Promise.all(rows.map(async (row) => {
+		const gid = String(row.chat_id || ''), uid = String(row.user_id || '');
+		const chatTitle = String(row.chat_title || ''), mids = String(row.mids || ''), note = String(row.note || '');
+		const attempts = Number(row.attempts) || 0;
+		const mark = async (status, { countAttempt = false, result = '', lastError = '' } = {}) => {
+			try {
+				await env.DB.prepare('UPDATE ad_missed_remediation SET status=?, attempts=?, result=?, last_error=?, updated_at=? WHERE chat_id=? AND user_id=?')
+					.bind(status, attempts + (countAttempt ? 1 : 0), String(result).slice(0, 200), String(lastError).slice(0, 300), Math.floor(Date.now() / 1000), gid, uid).run();
+			} catch (error) {
+				console.warn('[漏检补处置] 记账失败 ' + gid + '/' + uid + ': ' + formatD1SchemaError(error));
+			}
+		};
+		try {
+			if (!isConfiguredGroup(gid) || !/^\d+$/.test(uid)) {
+				await mark('skipped', { result: 'invalid_or_out_of_scope' });
+				return true;
+			}
+			if (isAdDetectionExemptUser(uid) || await isAdUserWhitelisted(env, uid) || await isProtectedFromAutoModeration(uid, gid)) {
+				await mark('skipped', { result: 'whitelisted_or_protected' });
+				return true;
+			}
+			const probe = await probeTargetMemberBeforeBan(gid, uid, { timeoutMs: 5000 });
+			if (probe.state === 'admin') {
+				await mark('skipped', { result: 'group_admin' });
+				return true;
+			}
+			if (probe.state === 'unknown' || probe.state === 'invalid' || probe.state === 'unresolvable') {
+				const errText = 'probe_' + probe.state + ':' + String(probe.error || probe.label || '').slice(0, 180);
+				if (attempts + 1 >= AD_MISSED_REMEDIATION_MAX_ATTEMPTS) await mark('failed', { countAttempt: true, result: 'probe_' + probe.state, lastError: errText });
+				else await mark('pending', { countAttempt: true, result: 'probe_retry', lastError: errText });
+				return false;
+			}
+			// 第一步：确保本群自动广告黑名单（已有记录不覆盖，避免破坏既有账本）。
+			const caseId = 'histfix_20261219_' + uid;
+			const existingEntry = await readGroupBlacklistEntry(env, gid, uid);
+			let listed = Boolean(existingEntry);
+			let owned = Boolean(existingEntry && String(existingEntry.autoCaseId || '') === caseId);
+			let targetCreated = false;
+			if (!listed) {
+				// 先以 owned=0 占位：补处置未成功前，不让每分钟补杀队列与这里并发重复执行。
+				await saveAutomaticAdTarget(env, caseId, gid, uid, gid, 'local', { owned: 0, state: 'pending', result: { reason: 'historical_missed_ad_remediation' } });
+				targetCreated = true;
+				const added = await addToGroupBlacklist(env, gid, [uid], {
+					reason: 'ad_auto', by: 'system', autoCaseId: caseId, chatTitle,
+					note: '历史漏检广告补处置 | ' + (note || '2026-12-19 复核确认'),
+					detail: { operatorRole: 'system', msgId: 0, text: '', reasons: ['历史漏检广告补处置（' + (note || '2026-12-19 复核确认') + '）', '原消息：' + mids.slice(0, 180)] }
+				});
+				if (added?.failed?.length) throw new Error('blacklist_write_failed:' + String(added.failed[0]?.msg || '').slice(0, 160));
+				const current = await readGroupBlacklistEntry(env, gid, uid);
+				listed = Boolean(current);
+				owned = Boolean(current && String(current.autoCaseId || '') === caseId);
+			}
+			if (!listed) throw new Error('blacklist_not_verified');
+			// 第二步：在群内永久禁言；已原生封禁/不在群的收口，但保留刚写的黑名单阻止复入。
+			let status = 'done', result = 'blacklisted', lastError = '';
+			if (probe.state === 'in_group') {
+				const moderation = await applyGroupModeration(gid, uid, 'mute', {
+					probeMembership: false, precheckedMemberProbe: probe, requireMember: true, timeoutMs: 8000, deferRetry: true
+				});
+				if (moderation?.ok === true) {
+					result = listed && !owned ? 'already_blacklisted_muted' : 'muted';
+					try { await recordDisposalsFromBanResults(env, [{ groupId: gid, ok: true }]); } catch (_) { /* 统计失败不影响补处置 */ }
+				} else {
+					const err = String(moderation?.error || 'mute_failed').slice(0, 240);
+					if (attempts + 1 >= AD_MISSED_REMEDIATION_MAX_ATTEMPTS) { status = 'failed'; result = 'mute_failed'; lastError = err; }
+					else { status = 'pending'; result = 'mute_retry'; lastError = err; }
+				}
+			} else if (probe.state === 'already_banned') {
+				result = listed && !owned ? 'already_blacklisted_and_banned' : 'already_banned_blacklisted';
+			} else if (probe.state === 'not_in_group') {
+				result = listed && !owned ? 'already_blacklisted_not_in_group' : 'not_in_group_blacklisted';
+			} else {
+				status = 'pending'; result = 'probe_retry'; lastError = 'probe_' + probe.state;
+			}
+			if (owned) {
+				try {
+					await saveAutomaticAdTarget(env, caseId, gid, uid, gid, 'local', {
+						owned: status === 'done' ? 1 : 0,
+						state: status === 'done' ? 'done' : status === 'failed' ? 'failed' : 'pending',
+						result: { ok: status === 'done', skipped: probe.state === 'not_in_group' ? 'not_in_group_blacklisted' : probe.state === 'already_banned' ? 'preexisting_native_ban' : '', error: lastError, mode: 'mute', pendingMute: status === 'pending', attempted: probe.state === 'in_group', priorState: probe.state }
+					});
+				} catch (error) { console.warn('[漏检补处置] 自动账本记账失败 ' + gid + '/' + uid + ': ' + formatD1SchemaError(error)); }
+			} else if (targetCreated) {
+				try {
+					await saveAutomaticAdTarget(env, caseId, gid, uid, gid, 'local', {
+						owned: 0, state: 'skipped', result: { reason: 'manual_punishment_retained' }
+					});
+				} catch (error) { console.warn('[漏检补处置] 自动账本收口失败 ' + gid + '/' + uid + ': ' + formatD1SchemaError(error)); }
+			}
+			await mark(status, { countAttempt: status !== 'done', result, lastError });
+			console.log('[漏检补处置] ' + gid + '/' + uid + ' probe=' + probe.state + ' result=' + result + ' owned=' + owned + (lastError ? ' error=' + lastError : ''));
+			return status === 'done';
+		} catch (error) {
+			const errText = formatD1SchemaError(error);
+			if (attempts + 1 >= AD_MISSED_REMEDIATION_MAX_ATTEMPTS) await mark('failed', { countAttempt: true, result: 'error', lastError: errText });
+			else await mark('pending', { countAttempt: true, result: 'retry', lastError: errText });
+			return false;
+		}
+	}));
+	return { checked: rows.length, resolved: outcomes.filter(Boolean).length };
+}
+
 async function resumeAutomaticAdCaseTargets(env) {
 	if (!env?.DB) return { checked: 0, resolved: 0 };
 	await ensureAutomaticAdTargetTable(env);
@@ -16738,6 +16889,8 @@ async function runAdContentReviewSingle(env,id,options={}) {
 		evaluation=result.evaluation;
 		if(original.reviewRouting)evaluation.reviewRouting={...original.reviewRouting};
 		if(original.reviewDuplicate?.automatic)evaluation.reviewDuplicate=original.reviewDuplicate;
+		// 重判会拿到一份全新的 evaluation；送审事实必须从原记录带过来，否则收口回查不到正文 AI 结果。
+		if(original.bodyJudgeGate){evaluation.bodyJudgeGate=true;if(original.bodyJudgeKey)evaluation.bodyJudgeKey=original.bodyJudgeKey;if(original.bodyJudgeText)evaluation.bodyJudgeText=original.bodyJudgeText;}
 		if(options.reviewExecution)evaluation.reviewActionGroup={key:options.reviewExecution.key,runId:options.reviewExecution.token,automatic:true};
 		if(options.batchId)evaluation.reviewBatch={id:options.batchId,representativeSeq:row.seq,caseId:'content:'+id};
 		if(evaluation.verdict==='ban'){
@@ -16775,12 +16928,27 @@ async function runAdContentReviewSingle(env,id,options={}) {
 		// 由 cron 的 exhausted 归档兜底，避免把未核验的人当成 clean。
 		const profileIncomplete = Array.isArray(evaluation.contentReviewIncomplete)
 			&& evaluation.contentReviewIncomplete.some(item => /资料.*(?:查询|读取).*(?:未完成|失败)|资料读取失败|资料关联频道或群组查询未完成/.test(String(item)));
-		if(row.source!=='operator'&&evaluation.verdict==='pass'&&Number(row.attempts)>=2&&!profileIncomplete){
+		// 正文 AI 送审过的记录：收口前必须回查它的真实结果。AI 还没跑完、调用失败、
+		// 判广告（含被扣留）时不能按 pass 静默 clean —— 这正是 49 条 review-clean 漏放的根因。
+		let bodyJudgeBlocked = false;
+		if (evaluation.bodyJudgeGate) {
+			const judgeKey = String(evaluation.bodyJudgeKey || '').trim();
+			const judgeRecord = judgeKey
+				? await readAdBodyJudgeRecordByKey(env, judgeKey)
+				: await readAdBodyJudgeRecordForText(env, String(evaluation.bodyJudgeText || getAdOwnBodyText(message) || getAdDetectionBodyText(message) || '').trim());
+			bodyJudgeBlocked = !judgeRecord || judgeRecord.ok !== true || judgeRecord.is_ad === true;
+			if (bodyJudgeBlocked) {
+				evaluation.bodyJudgeWithheld = judgeRecord?.withheld || (judgeRecord ? '正文 AI 未判定/调用失败' : '正文 AI 尚未完成');
+				evaluation.bodyJudgeType = judgeRecord?.type || '';
+				evaluation.bodyJudgePending = !judgeRecord || judgeRecord.ok !== true;
+			}
+		}
+		if(row.source!=='operator'&&evaluation.verdict==='pass'&&Number(row.attempts)>=2&&!profileIncomplete&&!bodyJudgeBlocked){
 			await save('clean');
 			return {complete:true,clean:true,settled:true};
 		}
 		const assessment=classifyAdContentReview(evaluation,result.llmMemo);
-		if(assessment.kind==='decided'){
+		if(assessment.kind==='decided'&&!bodyJudgeBlocked){
 			const partial=Boolean(evaluation.drillIncomplete?.length);
 			await save(partial?'partial':'clean');return {complete:true,...partial?{partial:true}:{clean:true}};
 		}
@@ -16828,10 +16996,10 @@ async function archiveExhaustedAdReviews(env, now = Math.floor(Date.now() / 1000
 		// 却因为「资料查询未完成 / 头像待核实 / 位置待复核」这类 Telegram 侧不可修复的
 		// 缺项被 classifyAdContentReview 判成继续核验，一直挂在待办里空转。
 		// 这里每次 cron 批量收 500 条，既清历史积压，也兜住以后任何漏网。
-		const settled = await env.DB.prepare("UPDATE ad_content_reviews SET status='clean',updated_at=? WHERE seq IN (SELECT seq FROM ad_content_reviews WHERE status IN ('waiting','pending') AND source<>'operator' AND decision='' AND lease_until<=? AND json_valid(evaluation) AND json_extract(evaluation,'$.verdict')='pass' ORDER BY seq LIMIT 500)").bind(now, now).run();
+		const settled = await env.DB.prepare("UPDATE ad_content_reviews SET status='clean',updated_at=? WHERE seq IN (SELECT seq FROM ad_content_reviews WHERE status IN ('waiting','pending') AND source<>'operator' AND decision='' AND lease_until<=? AND json_valid(evaluation) AND json_extract(evaluation,'$.verdict')='pass' AND COALESCE(json_extract(evaluation,'$.bodyJudgeGate'),0)<>1 ORDER BY seq LIMIT 500)").bind(now, now).run();
 		// 非 pass 的记录也不再等 attempts>=8：3 次仍无结论就归档为 exhausted，
 		// 记录、失败原因、evaluation 全部保留，只是不再算作「还在核验」。
-		const result = await env.DB.prepare("UPDATE ad_content_reviews SET status='exhausted',updated_at=? WHERE seq IN (SELECT seq FROM ad_content_reviews WHERE status='waiting' AND source<>'operator' AND decision='' AND attempts>=3 AND lease_until<=? AND (NOT json_valid(evaluation) OR COALESCE(json_extract(evaluation,'$.verdict'),'')<>'pass') ORDER BY seq LIMIT 500)").bind(now, now).run();
+		const result = await env.DB.prepare("UPDATE ad_content_reviews SET status='exhausted',updated_at=? WHERE seq IN (SELECT seq FROM ad_content_reviews WHERE status='waiting' AND source<>'operator' AND decision='' AND attempts>=3 AND lease_until<=? AND (NOT json_valid(evaluation) OR COALESCE(json_extract(evaluation,'$.verdict'),'')<>'pass' OR COALESCE(json_extract(evaluation,'$.bodyJudgeGate'),0)=1) ORDER BY seq LIMIT 500)").bind(now, now).run();
 		return Number(settled?.meta?.changes || 0) + Number(result?.meta?.changes || 0);
 	} catch (error) {
 		console.warn('[内容待核] 归档超限记录失败:', error?.message || error);
@@ -17714,6 +17882,94 @@ async function ensureAdSpamTextsTable(env) {
 	})();
 	const ok = await rememberD1Initialization(D1_AD_SPAM_TEXTS_INIT, env.DB, init);
 	return ok;
+}
+
+// ===== 同文案重复刷屏 / 账号级联动（2026-12-19 主人口径：最需要的功能）=====
+// 记录「正文本身有广告证据」的 (账号, 文案哈希) 指纹：
+//   · 同账号第 2 次发同文案 → 升级定罪（即使第一次被 AI 扣留/未过线）；
+//   · 跨账号出现同文案 + 确定性规则命中 → 升级，后续由既有同款连带扩散到其他号；
+//   · 只做观察与升级，不替代正文 AI；品牌名单独出现、KYC/接码/报价单独出现不入表。
+const AD_REPEAT_FP_LOOKBACK_SECONDS = 7 * 24 * 60 * 60;
+const D1_AD_REPEAT_FP_INIT = new WeakMap();
+
+async function ensureAdRepeatFingerprintTable(env) {
+	if (!env?.DB) return false;
+	const cached = D1_AD_REPEAT_FP_INIT.get(env.DB);
+	if (cached) return cached;
+	const init = (async () => {
+		try {
+			await runD1SchemaStatement(env, 'ad_repeat_fingerprints',
+				'CREATE TABLE IF NOT EXISTS ad_repeat_fingerprints (user_id TEXT NOT NULL, text_hash TEXT NOT NULL, text_norm TEXT NOT NULL DEFAULT \'\', chat_id TEXT NOT NULL DEFAULT \'\', last_mid INTEGER NOT NULL DEFAULT 0, first_at INTEGER NOT NULL, last_at INTEGER NOT NULL, count INTEGER NOT NULL DEFAULT 1, verdict TEXT NOT NULL DEFAULT \'\', type TEXT NOT NULL DEFAULT \'\', reason TEXT NOT NULL DEFAULT \'\', PRIMARY KEY (user_id, text_hash))');
+			await runD1SchemaStatement(env, 'idx_ad_repeat_fp_hash',
+				'CREATE INDEX IF NOT EXISTS idx_ad_repeat_fp_hash ON ad_repeat_fingerprints(text_hash, last_at)');
+			return true;
+		} catch (error) {
+			console.error('[同文案复读] 建表失败:', formatD1SchemaError(error));
+			return false;
+		}
+	})();
+	return rememberD1Initialization(D1_AD_REPEAT_FP_INIT, env.DB, init);
+}
+
+async function recordAdRepeatFingerprint(env, { userId, chatId, messageId, text, verdict = '', type = '', reason = '' } = {}) {
+	if (!env?.DB || !userId || !text) return { ok: false, count: 0, crossUsers: [], escalate: false };
+	const uid = String(userId), cid = String(chatId || ''), mid = Number(messageId) || 0;
+	const key = buildModerationTextKey({ text });
+	if (!key || String(key.norm || '').length < 4) return { ok: false, count: 0, crossUsers: [], escalate: false };
+	if (!(await ensureAdRepeatFingerprintTable(env))) return { ok: false, count: 0, crossUsers: [], escalate: false };
+	const now = Math.floor(Date.now() / 1000);
+	const since = now - AD_REPEAT_FP_LOOKBACK_SECONDS;
+	let row = null;
+	try {
+		row = await env.DB.prepare('SELECT user_id, text_hash, text_norm, chat_id, last_mid, first_at, last_at, count, verdict, type, reason FROM ad_repeat_fingerprints WHERE user_id=? AND text_hash=?').bind(uid, key.hash).first();
+	} catch (error) {
+		console.warn('[同文案复读] 读取指纹失败:', formatD1SchemaError(error));
+		return { ok: false, count: 0, crossUsers: [], escalate: false };
+	}
+	if (row && String(row.text_norm || '') !== String(key.norm)) {
+		// 32 位哈希碰撞：不能把不同正文的计数混在一起。
+		return { ok: false, count: 0, crossUsers: [], escalate: false };
+	}
+	const sameMessage = Boolean(row && mid > 0 && Number(row.last_mid) === mid && String(row.chat_id) === cid);
+	let count = Number(row?.count || 0);
+	try {
+		if (sameMessage) {
+			// 同一消息重试不重复计数。
+		} else if (row) {
+			count += 1;
+			await env.DB.prepare('UPDATE ad_repeat_fingerprints SET count=?, last_at=?, chat_id=?, last_mid=?, verdict=?, type=?, reason=?, text_norm=? WHERE user_id=? AND text_hash=?')
+				.bind(count, now, cid, mid, verdict || row.verdict || '', type || row.type || '', reason || row.reason || '', key.norm, uid, key.hash).run();
+		} else {
+			count = 1;
+			await env.DB.prepare('INSERT INTO ad_repeat_fingerprints (user_id, text_hash, text_norm, chat_id, last_mid, first_at, last_at, count, verdict, type, reason) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+				.bind(uid, key.hash, key.norm, cid, mid, now, now, 1, verdict, type, reason).run();
+		}
+	} catch (error) {
+		console.warn('[同文案复读] 写入指纹失败:', formatD1SchemaError(error));
+		return { ok: false, count, crossUsers: [], escalate: false };
+	}
+	let cross = [];
+	try {
+		const res = await env.DB.prepare('SELECT user_id, chat_id, count, last_at FROM ad_repeat_fingerprints WHERE text_hash=? AND text_norm=? AND last_at>=? AND user_id<>? ORDER BY last_at DESC LIMIT 20')
+			.bind(key.hash, key.norm, since, uid).all();
+		cross = (res?.results || []).map(r => ({ userId: String(r.user_id), chatId: String(r.chat_id), count: Number(r.count) || 0, lastAt: Number(r.last_at) || 0 }));
+	} catch (_) { cross = []; }
+	// 同账号第 2 次起升级；跨账号重复只在确定性规则命中时升级（避免品牌/普通词跨号误伤）。
+	const escalate = count >= 2 || (cross.length >= 1 && verdict === 'strong_rule');
+	return { ok: true, count, crossUsers: cross, escalate, hash: key.hash, norm: key.norm };
+}
+
+async function pruneAdRepeatFingerprints(env) {
+	if (!env?.DB) return 0;
+	try {
+		if (!(await ensureAdRepeatFingerprintTable(env))) return 0;
+		const cutoff = Math.floor(Date.now() / 1000) - 30 * 24 * 60 * 60;
+		const res = await env.DB.prepare('DELETE FROM ad_repeat_fingerprints WHERE last_at < ?').bind(cutoff).run();
+		return Number(res?.meta?.changes || 0);
+	} catch (error) {
+		console.warn('[同文案复读] 剪枝失败:', formatD1SchemaError(error));
+		return 0;
+	}
 }
 
 // 第一主人回复广告 /spam 时调用：把被举报消息的正文写进同款直封名单。
@@ -32934,12 +33190,13 @@ const AD_BODY_JUDGE_STRONG_PATTERNS = [
 	/\+?\d[\d\s\-]{6,}\d/,
 	/(?:t\.me|telegram\.me|wa\.me)\//i,
 	/一单|一天[赚挣入到]|日入|月入|包赚|稳赚|日结|刷单|返利/,
-	/跑分|洗钱|代收|代付|下注|带单|博彩/,
-	/裸聊|约炮|包夜|上门服务/,
-	/解封|开盒|查档|代实名|接码|卡密/,
+	/跑分|洗钱|代收|代付|下注|带单|博彩|盘口|六合|百家乐|狗庄|上岸|黑分|负号|输钱|水房/,
+	/裸聊|约炮|包夜|上门服务|探花|操逼|會操|会操|招嫖|色粉|色量|收色量/,
+	/解封|开盒|查档|代实名|接码|卡密|开卡|KYC|3DS|API\s*Key/i,
 	/USDT|泰达币|虚拟币|跑U/i,
-	/私聊我|加我|进群|引流|招商|招代理|招人|兼职/,
-	/出售|收购|批发|货源|低价出/
+	/私聊我|私聊|加我|进群|引流|招商|招代理|招人|兼职|招聘|招收|急需|诚招|群管理员|客服|助理/,
+	/出售|收购|批发|货源|低价出|正品|全新|仅需|免税|水果机|苹果手机|摄像头|偷拍/,
+	/拍违停|拍挪车|拍车牌|刷礼物|押金|一张|一组/
 ];
 const AD_BODY_JUDGE_WEAK_PATTERNS = [
 	/https?:\/\/|www\./i,
@@ -33007,9 +33264,201 @@ function stripAdBodyJudgeTypeWords(text) {
 	return rest.trim();
 }
 
+// ===== 确定性广告规则（2026-12-19 漏检修复）=====
+// 用途：① 正文送审的宽进信号；② 正文 AI 的第二证据；③ 同账号/跨账号同文案复读升级。
+// 只覆盖写法稳定、语义明确的广告族，不替代模型，也不是万能词表。
+// 主人口径：
+//   · Claude / Gemini / OpenAI / Codex 等官方 AI 名称单独出现，绝不定罪；
+//   · KYC / 接码 / 报价 单独出现是正常讨论，只有与交易/报酬/联系方式同现才命中；
+//   · 灰区（渗透/开发/合作/求职长文）不命中。
+const AD_STRONG_RULE_PRICE_RE = /(?:\d+(?:\.\d+)?\s*(?:元|块|刀|u|usdt|万|千|k|w|油|折)|[一二三四五六七八九十百千万两]+\s*(?:元|块|刀|万|千|油|折|k|w)|一单|一部|日结|日薪|时薪|包夜|价格|报价|低至|折扣|优惠|押金)/i;
+const AD_STRONG_RULE_CONTACT_RE = /(?:@[A-Za-z][A-Za-z0-9_]{3,}|t\.me\/|telegram\.me\/|私聊|私信|加我|加V|加微|联系我|联系|咨询|详聊|找我)/i;
+const AD_STRONG_RULE_BRAND_RE = /(?:claude|anthropic|openai|chatgpt|gpt-?[45]|gemini|codex|grok|perplexity|midjourney|cursor|copilot|deepseek)/i;
+// 交易词只收明确买卖/渠道/报价动作；api key / 账号 这类名词不算，避免「OpenAI API Key 怎么申请」误伤。
+// 注意：接码 / KYC / 开卡 / 报价单独都不命中，交给组合规则判断（主人口径 2026-12-19）。
+const AD_STRONG_RULE_COMMERCE_RE = /(?:收购|出售|转售|回收|出租|低价|低至|渠道|货源|批发|代充|充值|共享|合租|拼车|注册机|大量|库存|中转|号池|官渠)/i;
+const AD_STRONG_RULE_JOB_RE = /(?:招聘|招收|急招|急需|诚招|招人|群管理员|客服|助理|员工|水房|刷单|刷礼物|就能干|来就干|兼职|副业)/i;
+const AD_STRONG_RULE_PAY_RE = /(?:八十油|80油|\d+\s*(?:油|u|usdt)|油一天|日结|日薪|时薪|工资|待遇|日赚|日入|月入|一天\s*\d+\s*[kKwW万千]|每天.{0,4}\d+\s*[kKwW万]|\d+\s*[kKwW]\s*(?:一天|每天)?|3000|5000|9千|9仟)/i;
+const AD_STRONG_RULE_GAMBLE_RE = /(?:跑分|洗钱|代收|代付|水房|车队|卡接|卡池|收码|收款码|黑分|负号|输钱|上岸|带单|下注|盘口|博彩|六合|百家乐|狗庄|上分|下分|大水平台|电子社区|pg之家|戒赌中心|算力彩票|彩票外挂|合彩|合菜|六合彩|新澳彩|澳彩|劫持量|U币担保|u币担保|找担保|公群担保|担保公群)/i;
+// 色情只收明确交易/招揽词；「色情内容危害」这类讨论不会仅凭「色情」命中。
+const AD_STRONG_RULE_PORN_RE = /(?:探花|操逼|會操|会操|招嫖|嫖娼|包夜|上门服务|裸聊|约炮|楼凤|外围|收色量|收色粉|色粉交流|金莱联盟)/i;
+const AD_STRONG_RULE_GOODS_STRONG_RE = /(?:水果机|水\s*果\s*机|水果\s*1[0-9]|1[0-9]\s*水\s*果|水\s*果\s*1[0-9]|偷拍|针孔摄像头|博彩源代码|注册机)/i;
+const AD_STRONG_RULE_GOODS_WEAK_RE = /(?:摄像头|苹果手机|iphone)/i;
+const AD_STRONG_RULE_GOODS_DESC_RE = /(?:正品|全新|未拆封|验机|一台|拿货|免税|货源|批发|低价出|最低.{0,2}折|七折|四K|五K|三K|五千|一千|一百|仅需|保真|拿下)/i;
+const AD_STRONG_RULE_TRAFFIC_RE = /(?:本群即将解散|加新群|总代|总代理|作者合作|打手交流|姿势交流|色粉交流|推广频道|引流|招商|招代理|渠道合作)/i;
+const AD_STRONG_RULE_BENCHMARK_RE = /(?:手机|电脑|处理器|芯片|cpu|gpu|安兔兔|geekbench|性能|评测|测评|散热|分数)/i;
+
+function buildStrongRuleProbes(text) {
+	const base = String(text || '').trim();
+	if (!base) return [];
+	const out = [];
+	const push = (s) => { if (s && !out.includes(s)) out.push(s); };
+	const normalizeChars = (s) => String(s || '')
+		.replace(/収/g, '收')
+		.replace(/囿/g, '有')
+		.replace(/槁/g, '搞')
+		.replace(/曰/g, '日')
+		.replace(/爭/g, '争')
+		.replace(/内\s*慕/g, '内幕')
+		.replace(/日争/g, '日赚')
+		.replace(/解決/g, '解决')
+		.replace(/封鎖/g, '封锁')
+		.replace(/凍結/g, '冻结')
+		.replace(/問題/g, '问题')
+		.replace(/頻道/g, '频道')
+		.replace(/賬號|帳號/g, '账号')
+		.replace(/聯繫/g, '联系');
+	push(base);
+	push(normalizeChars(base));
+	try {
+		const variant = normalizeAdVariantText(base);
+		if (variant) { push(variant); push(normalizeChars(variant)); }
+	} catch (_) { /* 变体还原失败仍用原文 */ }
+	try {
+		const deob = deobfuscateAdCharSplit(base);
+		if (deob && deob !== base) { push(deob); push(normalizeChars(deob)); }
+	} catch (_) { /* 去混淆失败仍用原文 */ }
+	for (const item of [...out]) {
+		const compact = normalizeChars(String(item || '').replace(/[\s\p{P}\p{S}\p{Cf}]+/gu, ''));
+		if (compact) push(compact);
+		try {
+			const compactVariant = normalizeAdVariantText(compact);
+			if (compactVariant) { push(compactVariant); push(normalizeChars(compactVariant)); }
+		} catch (_) { /* 合并变体失败仍用 compact */ }
+	}
+	return out;
+}
+
+function detectStrongAdRule(text) {
+	const source = String(text || '').trim();
+	if (!source) return { hit: false };
+	const probes = buildStrongRuleProbes(source);
+	const joined = probes.join('\n');
+	const compact = probes
+		.map((p) => String(p || '').replace(/[\s\p{P}\p{S}\p{Cf}]+/gu, ''))
+		.filter(Boolean)
+		.join('\n');
+	if (compact.length < 4) return { hit: false };
+	const has = (re) => probes.some((p) => re.test(p));
+	const price = has(AD_STRONG_RULE_PRICE_RE);
+	const money = has(/(?:\d+(?:\.\d+)?\s*(?:元|块|刀|万|千|k|w|油|折|u|usdt)|[一二三四五六七八九十百千万两]+\s*(?:元|块|刀|万|千|油|折|k|w)|一单|一部|日结|日薪|时薪|包夜|押金)|(?:日入|日赚|一天|一小时|一个月|每天|每天稳定)\s*\d+(?:\.\d+)?\s*(?:k|w|千|万|元|块)?/i);
+	const contact = has(AD_STRONG_RULE_CONTACT_RE);
+	const brand = has(AD_STRONG_RULE_BRAND_RE);
+	const job = has(AD_STRONG_RULE_JOB_RE);
+	const pay = has(AD_STRONG_RULE_PAY_RE);
+	const benchmarkContext = has(AD_STRONG_RULE_BENCHMARK_RE) && !/(?:洗钱|代收|代付|水房|黑分|负号|输钱|上岸|带单|下注|盘口|博彩|六合|百家乐|收码|收款码|车队|卡池|u币|usdt|担保|彩票|劫持)/i.test(joined);
+	const gambleCore = /(?:洗钱|代收|代付|水房|车队|卡接|卡池|收码|收款码|黑分|负号|输钱|上岸|带单|下注|盘口|博彩|六合|百家乐|狗庄|上分|下分|大水平台|电子社区|pg之家|戒赌中心|算力彩票|彩票外挂|合彩|合菜|六合彩|新澳彩|澳彩|劫持量|U币担保|u币担保|找担保|公群担保|担保公群)/i.test(joined);
+	const gamble = gambleCore || (!benchmarkContext && has(/跑分/));
+	const gambleResidue = compact.replace(new RegExp(AD_STRONG_RULE_GAMBLE_RE.source, 'gi'), ' ');
+	const gambleCtx = money || contact || /(?:招|招聘|招募|合作|长期|大量|结算|返点|点位|佣金|搭建|开发|制作|源码|程序|系统|接单|定制|来|找|出|卖|收|频道|群|福利|扶持|流量|首页|导航|点击|主页|上岸|回血|翻身)/i.test(gambleResidue);
+	const porn = has(AD_STRONG_RULE_PORN_RE);
+	const goodsStrong = has(AD_STRONG_RULE_GOODS_STRONG_RE);
+	const goodsWeak = has(AD_STRONG_RULE_GOODS_WEAK_RE);
+	const goodsDesc = has(AD_STRONG_RULE_GOODS_DESC_RE);
+	const traffic = has(AD_STRONG_RULE_TRAFFIC_RE);
+
+	// 0) 招聘/引流骗局固定话术（不依赖词表泛化；第二判据不得拿触发词自身凑数）
+	if (/(?:空闲时间就能做|每天有收益|新搞.{0,4}方法|稳字当头|每天稳定\s*\d+\s*[wWkK万]|带人操作|带你上岸|输钱的来)/i.test(compact)
+		&& (contact || money || /(?:就能做|外挂|彩票|算力|方法|加我|私聊|找我|带你|上岸|回血|翻身)/.test(compact))) {
+		if (/(?:输钱|上岸|回血|翻身)/.test(compact)) return { hit: true, type: '赌博跑分洗钱', reason: '赌博输钱招揽上岸' };
+		if (/(?:算力彩票|彩票外挂|外挂|稳字当头|每天稳定)/.test(compact)) return { hit: true, type: '赌博跑分洗钱', reason: '算力/彩票外挂收益招揽' };
+		return { hit: true, type: '诈骗跑分洗钱', reason: '收益承诺与招揽话术同现' };
+	}
+	// 0b) 担保导航/福利流量（含逐字点号混淆，compact 已去分隔符）
+	if (/(?:找|去|上|用)?担保.{0,10}(?:点击|主页|导航|直达|福利|扶持|流量)|(?:点击|主页|导航|直达).{0,10}担保/i.test(compact)) {
+		return { hit: true, type: '赌博跑分洗钱', reason: '担保平台/导航招揽' };
+	}
+	// 0c) 劫持量/暗链/流量买卖
+	if (/(?:劫持量|劫持流量|暗链|寄生虫|弹窗量)/i.test(compact)
+		&& /(?:收|出|来|结算|量|产品|股票|ip|cpa|访问)/i.test(compact)) {
+		return { hit: true, type: '引流推广', reason: '劫持流量/暗链交易' };
+	}
+	// 0d) TRX 能量/会员/星星代充
+	if (/(?:转账能量|租能量|能量租赁|能量代理|trx\s*能量|trx\s*[笔一]|一键?能量)/i.test(compact)
+		|| (/(?:trx|波场)/i.test(compact) && /(?:会员\s*\d+|星星\s*\d+|\d+\s*星星|能量)/.test(compact))) {
+		if (price || contact || /(?:会员|星星|能量|一笔|@|私聊)/.test(compact)) {
+			return { hit: true, type: '账号服务', reason: 'TRX能量/会员代充服务' };
+		}
+	}
+	// 0e) Telegram 解封/账号冻结服务广告（正常提问不带联系方式/可靠承诺不命中）
+	if (/(?:telegram|tg|电报)/i.test(joined) && /(?:封锁|封禁|冻结|解封|band|ban|解除限制)/i.test(joined)) {
+		if (contact || /(?:非常可靠|专业|靠谱|请联系|私聊|代解封|接单|收费|解决方案)/.test(joined)) {
+			if (/(?:封锁|封禁|冻结|band|ban).{0,8}(?:问题|解决|方案)|(?:解决|处理).{0,8}(?:封锁|封禁|冻结|band|ban)/i.test(joined)) {
+				return { hit: true, type: '账号服务', reason: 'Telegram 封锁/解封服务招揽' };
+			}
+		}
+	}
+	// 1) 赌博/跑分/洗钱/担保/盘口：行业词 + 交易/金额/联系方式/招揽（去掉行业词自身后再看语境）
+	if (gamble && gambleCtx) {
+		return { hit: true, type: '赌博跑分洗钱', reason: '行业词与交易/联系方式同现' };
+	}
+	// 2) 色情/招嫖/色量：明确交易词 + 价格/联系方式/招揽（同样不拿色情词自身当第二证据）
+	if (porn && (/(?:收色量|收色粉)/.test(compact) || money || contact || /(?:兄弟|来|能做|服务|安排|介绍|资源|视频|直播|收|接单|私聊|@)/.test(compact.replace(new RegExp(AD_STRONG_RULE_PORN_RE.source, 'gi'), ' ')))) {
+		return { hit: true, type: '色情招嫖', reason: '色情交易词与价格/联系方式同现' };
+	}
+	// 3) 水果机/手机/摄像头等违禁品：强商品词直接判；摄像头/手机要描述或交易语境，避免技术讨论误伤
+	if ((goodsStrong && (goodsDesc || price || contact || /(出|卖|拿|购|批|联系|私聊|@|担保|验机|未拆封)/.test(joined)))
+		|| (goodsWeak && goodsDesc && (/(?:出|卖|拿|购|批|联系|私聊|@|担保|验机|未拆封|一台|正品|全新|免税|货源|批发)/.test(joined) || price))) {
+		return { hit: true, type: '违禁品交易', reason: '商品词与价格/交易同现' };
+	}
+	// 4) 虚假招聘/兼职：招聘词 + 报酬 + 招揽
+	if (job && pay && (contact || /(来|联系|私聊|报名|认真|踏实|干|做|靠谱|就能干)/.test(joined))) {
+		return { hit: true, type: '虚假招聘', reason: '招聘词与报酬/招揽同现' };
+	}
+	// 4b) 拍违停/挪车/车牌、刷礼物：只认明确短语，不拿「拍照」「拍卖」泛匹配
+	if (/(?:拍违停|拍挪车|拍车牌|帮拍|代拍)(?:电话)?/i.test(compact)
+		&& (price || /(?:一张|一组|押金|日\s*\d|3000|500|手机像素高|像素高)/i.test(compact) || contact)) {
+		return { hit: true, type: '虚假招聘', reason: '拍违停/拍车牌计价招揽' };
+	}
+	if (/(?:刷礼物|刷礼|直播间刷|帮刷).{0,12}(?:日\s*\d|3000|返利|兼职|招|结算|佣金)|(?:兼职|招|日入|日结|帮我).{0,12}(?:刷礼物|刷礼)/i.test(compact)
+		&& (price || /(?:日\s*\d|3000|返利|佣金|日结|兼职)/i.test(compact) || contact)) {
+		return { hit: true, type: '虚假招聘', reason: '刷礼物返利/兼职招揽' };
+	}
+	// 5) AI 账号/API Key/账号服务：品牌或商品词 + 明确交易/服务动作 + 联系方式/报价/有需要
+	//    品牌名单独出现绝不命中（Claude / Gemini / OpenAI / Codex 等）。
+	const aiGoods = brand || /(?:api\s*key|api\s*密钥|成品号|账号|帐号|注册机)/i.test(joined);
+	const aiDeal = /(?:收购|出售|转售|回收|出租|代充|充值|共享|合租|拼车|低价|低至|折扣|优惠|批发|库存|渠道|货源|官渠|中转|号池|独享|成品|稳定)/i.test(joined);
+	const aiContext = contact || price || /(?:收购|出售|转售|回收|出租|代充|共享|合租|拼车|批发|库存|渠道|货源|有需要|需要|提供|低至|低价)/.test(joined);
+	if (aiGoods && aiDeal && aiContext) {
+		return { hit: true, type: '账号服务', reason: '品牌/账号服务与交易动作同现' };
+	}
+	// 5b) 开卡/接码/KYC/3DS：单独出现绝不命中；组合或带明确服务/联系方式才命中
+	const accountWords = ['开卡', '接码', 'kyc', '3ds'].filter((w) => new RegExp(w, 'i').test(joined)).length;
+	const accountOffer = /(?:0开卡|开卡费|免\s*kyc|无限开卡|代开卡|接码平台|大量开卡|支持3ds|接码服务)/i.test(joined);
+	if ((accountWords >= 2 && (contact || price || /(?:提供|出售|收购|代开|接码平台|渠道|联系|大量|库存|批发|出租|服务|支持)/i.test(joined)))
+		|| (accountWords >= 1 && accountOffer && (contact || price || /(?:渠道|联系|大量|库存|批发|提供|出售|服务|支持|@)/i.test(joined)))) {
+		return { hit: true, type: '账号服务', reason: '开卡/接码/KYC 组合服务' };
+	}
+	// 6) 站内邀请/推广链接：t.me + 明确推广参数或促销
+	if (/(?:t\.me|telegram\.me)\/[A-Za-z0-9_+\-/]+/i.test(source)
+		&& /(?:ref_|start=|invite|promo|领|福利|上车|报名|空投|名额|限时|优惠|折扣|兑换码|抢)/i.test(joined)) {
+		return { hit: true, type: '引流推广', reason: '邀请链接带推广/促销参数' };
+	}
+	// 6b) 单独的「领388」类口令/红包招揽
+	if (/^(?:领|领取|抢|送|白嫖)\s*\d{2,6}\s*(?:u|油|元|块)?\s*$/i.test(source)) {
+		return { hit: true, type: '引流推广', reason: '领取口令/红包招揽' };
+	}
+	// 7) 解散群/加新群/总代/作者合作等明确引流
+	if (traffic && (contact || /(群|频道|@|t\.me|来|合作|加入|断层|国外|返点|分成|扶持|流量)/i.test(joined))) {
+		return { hit: true, type: '引流推广', reason: '引流话术与联系方式/合作同现' };
+	}
+	if (/(?:来|招|找|寻).{0,12}(?:技术|开发|程序|技术人员).{0,8}合作|技术开发合作|开发合作/i.test(compact)
+		&& /(?:国外|断层|分成|返点|来|联系|私聊|@|高薪|待遇)/i.test(compact)) {
+		return { hit: true, type: '引流推广', reason: '技术开发合作/境外招募' };
+	}
+	// 8) 刷单/收益承诺 + 联系方式/金额/招揽（不允许单个词自证）
+	if (/(?:刷单|返利|包赚|稳赚|日入|月入|日结|日赚|每天有收益|带你上岸|带人操作)/.test(joined)
+		&& (contact || money || /(?:来做|就能做|招人|带人|带你|加我|私聊|兼职赚|副业|佣金|返点|点位|回报|每天.{0,4}\d+)/.test(joined))) {
+		return { hit: true, type: '诈骗跑分洗钱', reason: '收益承诺与招揽同现' };
+	}
+	return { hit: false };
+}
+
 function shouldSendBodyToAdJudge(evaluation, bodyText) {
 	const text = String(bodyText || '').trim();
 	if (text.length < 4) return false;
+	// 确定性广告规则先行：命中即送 AI 复核，不被词表门挡在外面。
+	if (detectStrongAdRule(text).hit) return true;
 	const score = Number(evaluation?.score) || 0;
 	const threshold = Number(evaluation?.threshold) || DEFAULT_AD_SCORE_THRESHOLD;
 	if (score >= Math.max(3, Math.ceil(threshold * 0.45))) return true;
@@ -33158,7 +33607,10 @@ function adInviteWhitelistHit(text) {
 // 单条正文不足以定罪（线上实测：`mu se 邀请码 4QXX70 D6H2Z/` 被判 0.85 直接封）。
 function isBareInviteBody(text) {
 	const source = String(text || '').trim();
-	if (!source || !AD_BARE_INVITE_HAS_CODE_RE.test(source)) return false;
+	if (!source) return false;
+	// @用户名 是提及/联系账号，不是邀请码本体；先剔除再判断是否真有码。
+	const withoutHandles = source.replace(/@[A-Za-z][A-Za-z0-9_]{3,}/g, ' ');
+	if (!AD_BARE_INVITE_HAS_CODE_RE.test(withoutHandles)) return false;
 	const rest = source
 		.replace(/https?:\/\/\S+/gi, ' ')
 		.replace(/t\.me\/\S+/gi, ' ')
@@ -33246,6 +33698,10 @@ async function adBodyHardMarker(env, text, evaluation) {
 	if (hasLink && /进群|入群|加群|私聊|私我|点我|联系|咨询|领取|上车|报名|了解详情/i.test(probe)) {
 		return { ok: true, reason: 'link_with_cta' };
 	}
+	// 8) 确定性广告规则：独立于模型 why 的第二证据，覆盖漏检的明确广告族。
+	// 放在既有硬证据之后，保持既有命中的 reason 口径不变，只在旧判据全漏时兜底。
+	const strongRule = detectStrongAdRule(source);
+	if (strongRule.hit) return { ok: true, reason: 'strong_rule:' + strongRule.type };
 	return { ok: false, reason: 'no_hard_marker' };
 }
 
@@ -33369,6 +33825,21 @@ function adBodyJudgeKey(text) {
 	return 'glm_body_' + adTextHash(String(text || '').slice(0, 4000));
 }
 
+async function readAdBodyJudgeRecordByKey(env, key) {
+	if (!env?.DB || !key) return null;
+	try {
+		const raw = await readAdScanState(env, String(key), '');
+		if (!raw) return null;
+		return JSON.parse(raw);
+	} catch (_) { return null; }
+}
+
+async function readAdBodyJudgeRecordForText(env, text) {
+	const source = String(text || '').trim();
+	if (!env?.DB || !source) return null;
+	return readAdBodyJudgeRecordByKey(env, adBodyJudgeKey(source));
+}
+
 // 【2026-11-23】正文判定通知上「定位违规痕迹」按钮的现场键。
 // 正文判定不写 ad_content_reviews（那是 /review 待核队列，只收未决案例），
 // 所以完整正文与命中位置另存一份，点击按钮时按群号+消息号取回。
@@ -33451,17 +33922,24 @@ async function applyAdBodyJudge(env, bodyText, input, judged) {
 	const convictedRaw = record.ok && record.is_ad && record.confidence !== null && record.confidence >= AD_BODY_BAN_LINE;
 	let convicted = convictedRaw;
 	let profileBodyAi = null;
+	const strongRule = detectStrongAdRule(bodyText);
+	record.strongRule = strongRule.hit ? strongRule.type : '';
+	let repeatEligible = false;
+	let repeatBlocked = false;
 	if (convictedRaw) {
 		// 【邀请码白名单】只挡「正常分享」，不挡「借名投放」：
-		// 命中白名单服务、且没有催促/引导私聊，才压下来；带了催促照常封。
+		// 命中白名单服务、没有催促/引导私聊、也没有交易/报价/渠道/账号买卖信号，才压下来；
+		// 品牌名单独出现（如「Claude 真好用」）仍受保护；真实广告提品牌照常判。
 		const whitelist = adInviteWhitelistHit(bodyText);
 		record.whitelist = whitelist;
-		if (whitelist && !AD_INVITE_PRESSURE_RE.test(bodyText)) {
+		const inviteCommerce = AD_STRONG_RULE_COMMERCE_RE.test(bodyText)
+			|| /(收购|出售|转售|回收|出租|低价|低至|渠道|货源|批发|代充|充值|共享|合租|拼车|注册机|大量|库存|中转|号池|官渠)/i.test(bodyText);
+		if (whitelist && !AD_INVITE_PRESSURE_RE.test(bodyText) && !inviteCommerce && !strongRule.hit) {
 			convicted = false;
 			record.withheld = '邀请码服务白名单（' + whitelist + '）';
-		} else if (!AD_INVITE_PRESSURE_RE.test(bodyText) && isBareInviteBody(bodyText) && !hasAdSecondEvidence(input?.evaluation)) {
+		} else if (!AD_INVITE_PRESSURE_RE.test(bodyText) && isBareInviteBody(bodyText) && !hasAdSecondEvidence(input?.evaluation) && !strongRule.hit) {
 			// 【纯码短句】模型只看到一行码，信息不足；单条正文不足以定罪。
-			// 第二证据只认正分判据 / 已定罪层 —— 与头像复用档同一口径。
+			// 第二证据只认正分判据 / 已定罪层 / 确定性广告规则 —— 与头像复用档同一口径。
 			// 带催促的不算：催促本身就是「围绕这个码在做什么」的答案，模型结论与它互相印证。
 			convicted = false;
 			record.withheld = '纯邀请码短句，缺第二证据';
@@ -33469,19 +33947,24 @@ async function applyAdBodyJudge(env, bodyText, input, judged) {
 			// 【2026-11-26 误封修复】送审的是被引用内容，作者不是发送者。
 			// 模型看到的「广告」属于被引用者，不能按 from.id 封回复者。
 			convicted = false;
+			repeatBlocked = true;
 			record.withheld = '引用的是别人的消息，不归责发送者';
 		} else if (input?.forwardedFromOther === true) {
 			convicted = false;
+			repeatBlocked = true;
 			record.withheld = '转发别人的消息，不归责转发者';
 		} else if (input?.evaluation?.normalTextFeedback === true) {
 			// 主人确认过的完整正常反例：正文和简介都被否证，模型再判广告也不采信。
 			convicted = false;
+			repeatBlocked = true;
 			record.withheld = '完整正常反例已否证';
 		} else if (input?.evaluation?.proxyShareExempt === true) {
 			convicted = false;
+			repeatBlocked = true;
 			record.withheld = '代理订阅分享白名单';
 		} else if (input?.userId && await isAdUserWhitelisted(env, String(input.userId))) {
 			convicted = false;
+			repeatBlocked = true;
 			record.withheld = '用户白名单';
 		} else {
 			// 【2026-11-26 误封修复】正文 AI 只提供线索，必须有一条代码能独立复核的硬标记。
@@ -33502,6 +33985,34 @@ async function applyAdBodyJudge(env, bodyText, input, judged) {
 			}
 		}
 	}
+	// 同文案重复刷屏 / 账号级联动：只记录有广告证据的正文（确定性规则命中或 AI 已定罪）。
+	// 被扣留/白名单/转发/引用别人的内容不进指纹，避免正常品牌邀请码分享重复几次就被升级封号。
+	repeatEligible = !repeatBlocked && (strongRule.hit || convicted);
+	let repeat = null;
+	if (repeatEligible && input?.userId && bodyText) {
+		try {
+			if (!(await isAdUserWhitelisted(env, String(input.userId)))) {
+				repeat = await recordAdRepeatFingerprint(env, {
+					userId: input.userId, chatId: input.chatId, messageId: input?.message?.message_id,
+					text: bodyText,
+					verdict: strongRule.hit ? 'strong_rule' : (convicted ? 'ad' : (record.withheld ? 'withheld' : 'suspect')),
+					type: strongRule.type || record.type || '',
+					reason: strongRule.hit ? 'strong_rule' : ''
+				});
+				if (repeat?.ok) {
+					record.repeatCount = repeat.count;
+					record.repeatCrossUsers = repeat.crossUsers.length;
+					record.repeatEscalated = false;
+					if (repeat.escalate && !convicted && !input?.evaluation?.proxyShareExempt) {
+						convicted = true;
+						record.withheld = '';
+						record.repeatEscalated = true;
+						record.secondEvidence = record.secondEvidence || 'repeat_fingerprint';
+					}
+				}
+			}
+		} catch (_) { /* 观察/升级失败不阻断原判定 */ }
+	}
 	// 判正常的、调用失败的也写一条：主人事后能看出「这条模型看过了、判的是正常」，
 	// 而不是只剩「没封」这个结果，分不清是放行还是根本没跑。
 	await writeAdScanState(env, adBodyJudgeKey(bodyText), JSON.stringify(record), record.at);
@@ -33511,6 +34022,18 @@ async function applyAdBodyJudge(env, bodyText, input, judged) {
 		await enqueueAdPendingDetection(env, 'body', { bodyText, input }, 'body_judge_' + String(record.error || 'failed').slice(0, 40));
 	}
 	if (!convicted) {
+		// 观察态也写审计痕迹：AI 判广告但被扣留/同文案首次出现，都能在 adbody_trace 查到。
+		if (record.is_ad === true || strongRule.hit) {
+			try {
+				await saveAdCaseTrace(env, {
+					chatId: String(input?.chatId || ''), chatTitle: input?.chatTitle || '',
+					messageId: input?.message?.message_id, userId: input?.userId, message: input?.message,
+					evaluation: input?.evaluation || {}, text: bodyText, at: record.at,
+					type: record.type || strongRule.type || '', why: record.why || strongRule.reason || '',
+					confidence: record.confidence, action: '未处置（' + (record.withheld || '观察') + '）'
+				});
+			} catch (_) { /* 审计痕迹失败不影响放行 */ }
+		}
 		// 【2026-11-22 主人口径】通知只发「正文 AI 判定：广告」这一种。
 		// 判正常的、调用失败的、被代码压下来的都不再打扰，D1 记录照写，事后可查。
 		return false;
@@ -33546,6 +34069,14 @@ async function applyAdBodyJudge(env, bodyText, input, judged) {
 			+ profileBodyAi.profileDetail + '；正文确认：正文 AI 判定：' + profileBodyAi.type
 			+ '（置信度 ' + (record.confidence === null ? '-' : record.confidence) + '））'
 		]), '行为画像');
+	} else if (record.repeatEscalated) {
+		evaluation.layer = 'repeat_fingerprint';
+		markAdConvictedBy(evaluation, 'repeat_fingerprint');
+		evaluation.reasons = markAdConvictLayer((evaluation.reasons || []).concat([
+			'同文案重复刷屏升级（同账号第 ' + record.repeatCount + ' 次'
+			+ (record.repeatCrossUsers ? '；跨账号 ' + record.repeatCrossUsers + ' 个' : '')
+			+ '；定性：' + (record.strongRule || record.type || '广告') + '）'
+		]), '同文案复读');
 	} else {
 		evaluation.layer = 'ai_body';
 		markAdConvictedBy(evaluation, 'body_ai');
@@ -33566,6 +34097,15 @@ async function applyAdBodyJudge(env, bodyText, input, judged) {
 		action = '处置失败：' + String(error?.message || error).slice(0, 100);
 		console.log('[glm-body] 定罪后处置失败: ' + action);
 	}
+	// 处置后补写审计痕迹：自动/异步正文 AI 定罪也必须有 adbody_trace，不能只靠封禁回执。
+	try {
+		await saveAdCaseTrace(env, {
+			chatId: String(input?.chatId || ''), chatTitle: input?.chatTitle || '',
+			messageId: input?.message?.message_id, userId: input?.userId, message: input?.message,
+			evaluation, text: bodyText, at: record.at, type: record.type || strongRule.type || '',
+			why: record.why || '', confidence: record.confidence, action
+		});
+	} catch (_) { /* 痕迹失败不影响回执 */ }
 	await notifyAdBodyJudgeResult(env, bodyText, record, input, action, { seq: enforced?.seq || null, banned });
 	return banned;
 }
@@ -42256,6 +42796,8 @@ async function pruneAdDetectionData(env, nowSeconds = Math.floor(Date.now() / 10
 	}
 	// 复核队列单独一段：它是最大的一张表，删失败不能拖垮前面的剪枝。
 	try { await pruneAdContentReviews(env, nowSeconds); } catch (_) { /* 已在函数内记日志 */ }
+	// 同文案重复刷屏指纹：保留 30 天，仅清过期观察记录。
+	try { await pruneAdRepeatFingerprints(env); } catch (_) { /* 已在函数内记日志 */ }
 	// 【2026-11-25 D1 瘦身】以下四张表此前完全没有保留期剪枝，是 D1 从 200 MB
 	// 涨到 731 MB 的主要增量。各自独立 try，任何一张失败都不影响其余剪枝。
 	try {
@@ -42739,7 +43281,10 @@ function scoreAdMoneySolicit(text) {
 	const amount = variants.some((v) => AD_MONEY_AMOUNT_RE.test(v));
 	if (!amount) return null;
 	const gain = variants.some((v) => AD_MONEY_GAIN_RE.test(v));
-	const solicit = variants.some((v) => AD_MONEY_SOLICIT_RE.test(v));
+	// 安兔兔/手机性能跑分不是收钱跑分：只在跑分语境成立时剔除「跑分」这一词，
+	// 避免「安兔兔跑分 200万」被金额+跑分当成招揽硬标记。
+	const benchmark = /安兔兔|鲁大师|geekbench|3dmark|跑分(?:成绩|测试|软件|排行榜)|(?:手机|性能|处理器|芯片|骁龙|天玑|gpu|cpu)[^\n。]{0,8}跑分/i.test(source);
+	const solicit = variants.some((v) => AD_MONEY_SOLICIT_RE.test(benchmark ? v.replace(/跑分/g, ' ') : v));
 	// 金额 + 任一动作即成立（两类同现的下限）。两个都没有就只是在报数，不算招揽。
 	if (!gain && !solicit) return null;
 	const labels = [gain ? '收益动作' : '', solicit ? '招人/收钱动作' : ''].filter(Boolean).join(' × ');
@@ -46352,6 +46897,10 @@ const CHANNEL_PORN_BODY_RE = /(?:轮奸|輪姦|轮坚|輪堅|强奸|強姦|迷�
 // 还必须同时出现「免费观看完整版 / 点击下方按钮」这类视频引流 CTA，且频道来源已核验为 channel。
 const CHANNEL_PORN_BODY_CTA_RE = /(?:免费观看完整版|完整版免费观看|点击下方按钮|在线观看完整版|观看完整版)/;
 const CHANNEL_PORN_BODY_CONTEXT_RE = /(?:少妇|少婦|人妻|学生妹|學生妹|空姐|护士|護士|偷拍|流出|床戏|床戲|淫|裸|性爱|性愛|做爱|做愛|内射|內射|口交|乱伦|亂倫|迷奸|迷姦|强奸|強姦|轮奸|輪姦|轮坚|輪堅|女友被轮|女友被輪|被轮|被輪)/;
+// 2026-12-19 漏检补：频道帖直接写「探花/操逼/会操」并标价（9000 一部/一单、兄弟来）也是招嫖广告。
+// 旧正则刻意排除这两个词（当时怕误伤引用夹具），线上结果是把整类频道招嫖帖放走；
+// 这里限定必须与「价格/一单/一部/兄弟来/服务」同现，普通讨论不会命中。
+const CHANNEL_PORN_RECRUIT_RE = /(?:(?:探花|操逼|會操|会操|招嫖|包夜|上门|裸聊|约炮).{0,16}(?:9000|9千|一单|一部|兄弟|来|服务|安排|介绍|价格|多少钱|包夜|上门)|(?:9000|9千|一单|一部|兄弟来|能做).{0,16}(?:探花|操逼|會操|会操|招嫖|包夜|上门|裸聊|约炮))/;
 
 function normalizeChannelPornMatchText(value) {
 	return String(value ?? '')
@@ -46467,8 +47016,9 @@ function detectChannelPornQuoteMatch(title, quotedText) {
 	const bodyFallbackHit = !bodyStrongHit && Boolean(normBody)
 		&& CHANNEL_PORN_BODY_CTA_RE.test(normBody)
 		&& CHANNEL_PORN_BODY_CONTEXT_RE.test(normBody);
-	const bodyHit = bodyStrongHit || bodyFallbackHit;
-	return { matched: titleHit || bodyHit, titleHit, bodyHit, bodyStrongHit, bodyFallbackHit };
+	const bodyRecruitHit = !bodyStrongHit && Boolean(normBody) && CHANNEL_PORN_RECRUIT_RE.test(normBody);
+	const bodyHit = bodyStrongHit || bodyFallbackHit || bodyRecruitHit;
+	return { matched: titleHit || bodyHit, titleHit, bodyHit, bodyStrongHit, bodyFallbackHit, bodyRecruitHit };
 }
 
 // 只读 update 已带字段；零网络、零 D1、零 AI。
@@ -46501,7 +47051,9 @@ function collectChannelPornQuoteHits(update) {
 	if (hasRecentChannelPornKill(chatId, userId)) return hits;
 	const reasons = ['频道色情广告专线：引用已核验频道帖，命中频道色情广告特征'];
 	if (match.titleHit) reasons.push('命中频道标题：' + String(quote.title || '').slice(0, 80));
-	if (match.bodyHit) reasons.push(match.bodyStrongHit ? '命中引用正文明确色情/性暴力词' : '命中引用正文色情语境+视频引流话术');
+	if (match.bodyHit) reasons.push(match.bodyStrongHit
+		? '命中引用正文明确色情/性暴力词'
+		: match.bodyRecruitHit ? '命中引用正文招嫖/色情交易话术（探花/操逼+价格）' : '命中引用正文色情语境+视频引流话术');
 	hits.push({
 		chatId,
 		chatTitle: String(message.chat.title || ''),
@@ -46732,6 +47284,10 @@ async function detectAdOnMessage(message, env, ctx) {
 			&& !forwardedFromOther
 			&& !isIndependentGroup(chat.id)
 			&& !(await isIndependentGroupCurrent(env, chat.id))) {
+			// 记录送审事实：待核队列收口前会回查正文 AI 结果，不能把「AI 还没判/扣留」静默 clean。
+			evaluation.bodyJudgeGate = true;
+			evaluation.bodyJudgeKey = adBodyJudgeKey(bodyTextForJudge);
+			evaluation.bodyJudgeText = String(bodyTextForJudge).slice(0, 2000);
 			// 浅拷贝一份再交给异步：模型要跑十几秒，主流程不能等它，也不能共用同一个
 			// evaluation 对象 —— 否则异步改 verdict 与主流程读 verdict 会互相踩。
 			const judgeInput = {
