@@ -30714,8 +30714,11 @@ async function readPrewarmStats(env, chatId, userId) {
 		).first();
 		return {
 			msgCount: Number(row?.cnt) || 0,
-			// at 以毫秒存（recordMemberEventDetail 传的是 Date.now()），统一换算成秒。
-			joinedAt: Number(row?.joinedAt) > 0 ? Math.floor(Number(row.joinedAt) / 1000) : 0,
+			// recordMemberEventDetail 写入时已把毫秒换算成 Unix 秒（Math.floor(atMs / 1000)），
+			// 这里不能再除一次；仅对历史上可能写成毫秒的旧值（> 1e11）做兼容换算。
+			joinedAt: Number(row?.joinedAt) > 0
+				? (Number(row.joinedAt) > 1e11 ? Math.floor(Number(row.joinedAt) / 1000) : Number(row.joinedAt))
+				: 0,
 			firstSeen: Number(row?.firstSeen) || 0,
 			seenMsgs: Number(row?.seenMsgs) || 0,
 			adMsgs: Number(row?.adMsgs) || 0,
@@ -30730,17 +30733,268 @@ async function readPrewarmStats(env, chatId, userId) {
 	}
 }
 
-// ===== 行为画像加权（2026-11-25 主人口径）=====
+// ===== 行为画像 ① 严格双确认（2026-12-19 主人口径）=====
+// 12·18 误封根因：资料卡改过 + AI 综合相似度 0.62（综合 name+bio+text 的弱证据）就直接硬封。
+// 主人口径：① 必须保留，但资料卡侧与正文侧都要各自明确确认是广告，才算真广告：
+//   · 资料卡侧：广告分类闸门 / 资料卡位置强证据 / 结构查杀（card·identity）/ 指纹库 /
+//     AI 相似样本逐字锚定 / 第⑥层深度 AI 特征锚定；
+//   · 正文侧：正文 AI 类别 / 分类硬词 / 指纹库 / 招揽词+行业词 / 金额招揽 / 逐字混淆 /
+//     AI 相似样本锚定 / 第⑥层深度 AI 特征锚定。
+// 只有综合评分或弱相似（未锚定到任一侧文本）的，不算任何一侧确认。
+const AD_BEHAVIOR_OLD_MEMBER_MIN_MESSAGES = 10;
+
+function adBehaviorNormalizeText(value) {
+	return String(value ?? '').replace(AD_MATCH_STRIP_RE, '').replace(/\s+/g, '').toLowerCase();
+}
+
+// 把 AI 样本 / 深度 AI 特征落回具体文本：必须逐字出现（长样本允许 8 字连续片段）。
+// 只看 embedding 余弦相似度不做锚定，就是 12·18 误封的来源。
+function adBehaviorAnchored(needleValue, targetValue) {
+	const target = adBehaviorNormalizeText(targetValue);
+	const needle = adBehaviorNormalizeText(needleValue);
+	if (!target || !needle) return '';
+	if (needle.length >= 3 && target.includes(needle)) return needle;
+	if (target.length >= 6 && needle.includes(target)) return target;
+	if (needle.length > 12) {
+		const win = 8;
+		for (let i = 0; i + win <= needle.length; i++) {
+			const part = needle.slice(i, i + win);
+			if (target.includes(part)) return part;
+		}
+	}
+	return '';
+}
+
+function adBehaviorProfileParts(evaluation) {
+	const snap = evaluation?.snapshot || {};
+	const payload = evaluation?.payload || {};
+	const orig = snap.originalProfile || payload.originalProfile || {};
+	const personalChat = orig.personalChat || payload.personalChat || snap.personalChat || null;
+	const links = Array.isArray(payload.profileLinks) && payload.profileLinks.length
+		? payload.profileLinks
+		: (Array.isArray(snap.profileLinks) && snap.profileLinks.length
+			? snap.profileLinks
+			: (Array.isArray(payload.adLinks) ? payload.adLinks : (Array.isArray(snap.adLinks) ? snap.adLinks : [])));
+	const names = [orig.firstName, orig.lastName, payload.name, snap.name, orig.username, payload.username, snap.username];
+	const core = [
+		orig.bio, payload.bio, snap.bio,
+		payload.avatarText, snap.avatarText,
+		payload.badgeText, snap.badgeText,
+		payload.customEmojiText, snap.customEmojiText,
+		personalChat?.title, personalChat?.about,
+		...links.flatMap((link) => [link?.title, link?.about, link?.handle, link?.username, link?.kind])
+	];
+	const clean = (list) => list.filter((item) => item != null && String(item).trim() !== '').map(String);
+	const nameList = clean(names);
+	const coreList = clean(core);
+	return {
+		text: [...nameList, ...coreList].join('\n'),
+		profile: {
+			firstName: orig.firstName || snap.firstName || '',
+			lastName: orig.lastName || snap.lastName || '',
+			username: orig.username || payload.username || snap.username || '',
+			bio: orig.bio || payload.bio || snap.bio || '',
+			avatarText: payload.avatarText || snap.avatarText || '',
+			badgeText: payload.badgeText || snap.badgeText || '',
+			personalChat,
+			adLinks: links
+		}
+	};
+}
+
+function adBehaviorAiSampleText(evaluation) {
+	const sample = evaluation?.aiSample;
+	if (typeof sample === 'string') return sample;
+	if (sample && typeof sample === 'object') return String(sample.text || sample.sample || sample.value || '');
+	return '';
+}
+
+function adBehaviorDeepAiAnswer(evaluation) {
+	const answer = evaluation?._adLlmMemo?.answer;
+	return answer && typeof answer === 'object' ? answer : null;
+}
+
+// 资料卡侧明确确认广告。返回 { code, detail }；弱证据返回 null。
+function adBehaviorProfileConfirmation(evaluation) {
+	if (!evaluation || evaluation.proxyShareExempt === true || evaluation.normalTextFeedback === true
+		|| evaluation.profileOkActive === true) return null;
+	const parts = adBehaviorProfileParts(evaluation);
+	const profileText = parts.text;
+	// 1) 广告分类闸门：新判定用落库的 taxonomy.ban（尊重 taxonomyKill=observe/off）；
+	//    旧快照没有该字段时才按资料卡七槽重算。
+	if (evaluation.taxonomy && typeof evaluation.taxonomy.ban === 'boolean') {
+		if (evaluation.taxonomy.ban === true) {
+			const labels = Array.isArray(evaluation.taxonomy.labels) ? evaluation.taxonomy.labels.slice(0, 2).join('/') : '';
+			return { code: 'taxonomy', detail: '广告分类闸门' + (labels ? '（' + labels + '）' : '') };
+		}
+	} else if (profileText) {
+		const gate = judgeAdTaxonomyGate(classifyAdProfileSlots(parts.profile));
+		if (gate.ban) {
+			const labels = Array.isArray(gate.labels) ? gate.labels.slice(0, 2).join('/') : '';
+			return { code: 'taxonomy', detail: '广告分类闸门' + (labels ? '（' + labels + '）' : '') };
+		}
+	}
+	// 2) 位置证据：资料卡 / 昵称 / 头像 / 会员标强档（>= 6 分且未豁免）。
+	const positions = evaluation.positionEvidence || {};
+	for (const key of ['bio', 'name', 'avatar', 'badge']) {
+		const slot = positions[key];
+		if (slot && !slot.exempt && Number(slot.grade) >= AD_POSITION_STRONG_GRADE) {
+			return { code: 'position_' + key, detail: (slot.label || AD_POSITION_LABELS[key] || key) + '位置证据强命中（' + Number(slot.grade) + ' 分）' };
+		}
+	}
+	// 3) 结构查杀只看资料卡通道（card/identity）；body/quoted 不属于资料卡。
+	if (evaluation.structure?.guilty === true && ['card', 'identity'].includes(String(evaluation.structure.channel || ''))) {
+		return { code: 'structure', detail: '资料卡结构查杀（' + String(evaluation.structure.channel) + '）' };
+	}
+	if (!profileText) return null;
+	// 4) 指纹库：非单词强指纹，落在 name/bio 或值逐字锚定在资料卡文本。
+	const hits = Array.isArray(evaluation.fingerprintHits) ? evaluation.fingerprintHits : [];
+	for (const hit of hits) {
+		if (!hit || hit.singleWord === true || Number(hit.weight) < AD_FINGERPRINT_BAN_WEIGHT) continue;
+		const type = String(hit.type || '');
+		const pos = Array.isArray(hit.positions) ? hit.positions : [];
+		if (pos.includes('name') || pos.includes('bio') || type === 'username' || type === 'bio'
+			|| adBehaviorAnchored(hit.value, profileText)) {
+			return { code: 'fingerprint', detail: '指纹库命中（' + String(hit.value || type || '强指纹').slice(0, 40) + '）' };
+		}
+	}
+	// 5) AI 样本库：相似度过线 + 样本原文锚定资料卡（只认实际写在资料卡上的字）。
+	const sampleText = adBehaviorAiSampleText(evaluation);
+	if (sampleText && Number(evaluation.aiSimilarity) >= 0.6) {
+		const anchor = adBehaviorAnchored(sampleText, profileText);
+		if (anchor) {
+			return { code: 'ai_sample', detail: 'AI 广告样本库命中并锚定资料卡（相似度 ' + Number(evaluation.aiSimilarity).toFixed(3) + '）' };
+		}
+	}
+	// 6) 第⑥层深度 AI：采信线以上 + 抽出的特征逐字锚定资料卡。
+	const answer = adBehaviorDeepAiAnswer(evaluation);
+	if (answer && answer.ad === true && answer.skipped !== true && answer.confidenceGiven !== false
+		&& Number(answer.confidence) >= AD_LLM_CONF) {
+		const features = Array.isArray(answer.features) ? answer.features : [];
+		for (const feature of features) {
+			const value = typeof feature === 'string' ? feature : (feature?.value || '');
+			if (value && adBehaviorAnchored(value, profileText)) {
+				return { code: 'deep_ai', detail: '第⑥层深度 AI 特征锚定资料卡（' + String(value).slice(0, 24) + '）' };
+			}
+		}
+	}
+	return null;
+}
+
+// 正文 AI 类别是否具体（拒绝空、正常、普通聊天等非广告类型）。
+function adBehaviorBodyJudgeType(judge) {
+	if (!judge || judge.ok === false) return '';
+	if (judge.isAd !== true && judge.is_ad !== true) return '';
+	const confidence = Number(judge.confidence);
+	if (!Number.isFinite(confidence) || confidence < AD_BODY_BAN_LINE) return '';
+	const type = String(judge.type || '').trim().slice(0, 16);
+	const normal = /^(正常|非广告|正常聊天|普通聊天|闲聊|无|none|null|normal|not[_\s-]?ad)$/i;
+	if (!type || normal.test(type)) return '';
+	return type;
+}
+
+// 正文侧明确确认广告。返回 { code, detail }；弱证据或豁免语境返回 null。
+function adBehaviorBodyConfirmation(evaluation, bodyText) {
+	if (!evaluation || evaluation.proxyShareExempt === true || evaluation.normalTextFeedback === true
+		|| evaluation.profileOkActive === true) return null;
+	const body = String(bodyText ?? '').trim();
+	if (!body) return null;
+	const scoped = adExemptScopedText(body);
+	if (scoped?.exempt === true) return null;
+	const probe = scoped?.text ?? body;
+	// 1) 正文 AI 已给出具体广告类型（异步回填的 bodyJudge）。
+	const judgeType = adBehaviorBodyJudgeType(evaluation.bodyJudge);
+	if (judgeType) {
+		return { code: 'body_ai', detail: '正文 AI 判定：' + judgeType + '（置信度 ' + Number(evaluation.bodyJudge.confidence).toFixed(2) + '）' };
+	}
+	// 2) 广告分类硬词：命中 hard 且 severity>=4 或至少 2 个 hard 词。
+	const tx = classifyAdTaxonomy(body);
+	if (tx.hard && (Number(tx.severity) >= AD_TAXONOMY_HARD_SEVERITY || Number(tx.hardCount) >= 2)) {
+		const labels = (tx.labels && tx.labels.length ? tx.labels : tx.categories || []).slice(0, 2).join('/');
+		return { code: 'taxonomy', detail: '正文广告分类硬词' + (labels ? '（' + labels + '）' : '') };
+	}
+	// 3) 剥离豁免词后的正文：招揽词+行业词同现、金额招揽、逐字分隔混淆。
+	const trade = countAdKeywordHits(probe, AD_TRADE_VERBS);
+	const business = countAdKeywordHits(probe, AD_BUSINESS_KEYWORDS);
+	if (trade.length && business.length) {
+		return { code: 'trade_business', detail: '正文招揽词「' + trade[0] + '」与行业词「' + business[0] + '」同现' };
+	}
+	const solicit = scoreAdMoneySolicit(probe);
+	if (solicit) return { code: 'money_solicit', detail: '正文' + String(solicit.reason || '金额招揽') };
+	if (hasAdCharSplitObfuscation(probe)) return { code: 'obfuscated', detail: '正文逐字分隔混淆' };
+	// 4) 指纹库：非单词强指纹落在 text 位置或值逐字锚定正文。
+	const hits = Array.isArray(evaluation.fingerprintHits) ? evaluation.fingerprintHits : [];
+	for (const hit of hits) {
+		if (!hit || hit.singleWord === true || Number(hit.weight) < AD_FINGERPRINT_BAN_WEIGHT) continue;
+		const pos = Array.isArray(hit.positions) ? hit.positions : [];
+		if (pos.includes('text') || adBehaviorAnchored(hit.value, body)) {
+			return { code: 'fingerprint', detail: '正文指纹库命中（' + String(hit.value || hit.type || '强指纹').slice(0, 40) + '）' };
+		}
+	}
+	// 5) AI 样本库：相似度过线 + 样本原文锚定正文。
+	const sampleText = adBehaviorAiSampleText(evaluation);
+	if (sampleText && Number(evaluation.aiSimilarity) >= 0.6) {
+		if (adBehaviorAnchored(sampleText, body)) {
+			return { code: 'ai_sample', detail: 'AI 广告样本库命中并锚定正文（相似度 ' + Number(evaluation.aiSimilarity).toFixed(3) + '）' };
+		}
+	}
+	// 6) 第⑥层深度 AI：采信线以上 + 特征逐字锚定正文。
+	const answer = adBehaviorDeepAiAnswer(evaluation);
+	if (answer && answer.ad === true && answer.skipped !== true && answer.confidenceGiven !== false
+		&& Number(answer.confidence) >= AD_LLM_CONF) {
+		const features = Array.isArray(answer.features) ? answer.features : [];
+		for (const feature of features) {
+			const value = typeof feature === 'string' ? feature : (feature?.value || '');
+			if (value && adBehaviorAnchored(value, body)) {
+				return { code: 'deep_ai', detail: '第⑥层深度 AI 特征锚定正文（' + String(value).slice(0, 24) + '）' };
+			}
+		}
+	}
+	return null;
+}
+
+// 异步正文 AI 的 ① 分支：资料卡在 30 天内改过 + 资料卡已明确确认广告
+// + 正文 AI 给出了具体广告类型。用于 adBodyHardMarker 不成立、但两侧都已确认的情况。
+function adBehaviorProfileChangeBodyAiMatch(input, record, bodyText) {
+	const evaluation = input?.evaluation;
+	if (!evaluation || evaluation.verdict === 'ban') return null;
+	if (evaluation.proxyShareExempt === true || evaluation.normalTextFeedback === true
+		|| evaluation.profileOkActive === true) return null;
+	if (input?.quotedOnly === true || input?.quotedFromOther === true || input?.forwardedFromOther === true) return null;
+	const body = String(bodyText ?? '').trim();
+	if (!body) return null;
+	const rawBody = String(input?.originalBodyText || '');
+	if (rawBody && adExemptScopedText(rawBody)?.exempt === true) return null;
+	const bp = evaluation.behaviorProfile;
+	const changedAt = Number(bp?.profileChangedAt) || 0;
+	if (!bp || changedAt <= 0) return null;
+	const now = Math.floor(Date.now() / 1000);
+	const elapsed = now - changedAt;
+	if (elapsed < 0 || elapsed > 30 * 86400) return null;
+	const type = adBehaviorBodyJudgeType(record);
+	if (!type) return null;
+	const profileConfirm = adBehaviorProfileConfirmation(evaluation);
+	if (!profileConfirm) return null;
+	return {
+		type, confidence: Number(record.confidence),
+		profileConfirm: profileConfirm.code, profileDetail: profileConfirm.detail,
+		changedAt, days: Math.max(1, Math.floor(elapsed / 86400))
+	};
+}
+
+// ===== 行为画像加权（2026-11-25 主人口径；2026-12-19 误封修复加强）=====
 // 广告号有两种：进群就喊的，和装正常潜伏几周、改了资料卡再开喊的。
 // 只看一条正文，第二种永远像正常发言；把「入群时长 / 发言次数 / 资料卡是否改过」拉进来才有区分度。
 // 口径：
-//   ① 资料卡改过 + 本条有广告证据 → 直接定罪（主人原话：必跑不掉）；
-//   ② 老成员（入群久、发言多）→ 只撤「观察」，不撤硬命中、不撤封禁；
+//   ① 资料卡改过 + 资料卡侧明确确认广告 + 正文侧明确确认广告 → 才硬封；
+//      任一侧只有评分/弱相似都不算（12·18 误封教训：禁止「改个资料卡+说一句」就封）。
+//   ② 老成员保护：入群 >= 30 天且发言 >= 10 条（覆盖 10–30 条区间，不设上限），
+//      没有明确广告内容 → 弱广告判定撤销、不再升观察；明确广告仍照常处置。
 //   ③ 新号（入群不足 24 小时且发言很少）→ 只加观察，不单独定罪；
 //   ④ 词表加权平均：本条正文命中明确广告词的比例，按密度给 0~6 分；
 //   ⑤ 历史广告案底（ad_msg_count / 总发言）比例高 → 只升级观察。
 // 白名单（代理订阅分享）在这里整条不动：evaluation.proxyShareExempt 一置位就直接返回。
-function applyAdBehaviorWeight(evaluation, stats, text) {
+function applyAdBehaviorWeight(evaluation, stats, text, options = {}) {
 	if (!evaluation || !stats || evaluation.proxyShareExempt) return evaluation;
 	const now = Math.floor(Date.now() / 1000);
 	const joined = Number(stats.joinedAt) || Number(stats.firstSeen) || 0;
@@ -30749,19 +31003,40 @@ function applyAdBehaviorWeight(evaluation, stats, text) {
 	const adMsgs = Number(stats.adMsgs) || 0;
 	const changedAt = Number(stats.profileChangedAt) || 0;
 	const profileChanged = changedAt > 0 && (joined <= 0 || changedAt > joined + 60);
+	const profileChangeFresh = profileChanged && changedAt <= now && now - changedAt <= 30 * 86400;
+	const profileChangeDays = profileChangeFresh ? Math.max(1, Math.floor((now - changedAt) / 86400)) : 0;
 	const reasons = Array.isArray(evaluation.reasons) ? evaluation.reasons : (evaluation.reasons = []);
 	const positions = Object.values(evaluation.positionEvidence || {}).filter((slot) => slot && !slot.exempt);
 	const maxGrade = positions.reduce((max, slot) => Math.max(max, Number(slot.grade) || 0), 0);
 	const aiSimilarity = Number(evaluation.aiSimilarity) || 0;
 	const adEvidence = Number(evaluation.score) >= 3 || evaluation.structure?.guilty === true
 		|| maxGrade >= AD_POSITION_STRONG_GRADE || aiSimilarity >= 0.6;
-	// ① 资料卡改过 + 有广告证据 → 硬定罪。30 天窗口：改完潜伏太久再喊，就交回普通判定。
-	if (profileChanged && adEvidence && now - changedAt <= 30 * 86400) {
-		const days = Math.max(1, Math.floor((now - changedAt) / 86400));
+	// 正文确认只看发送者自己的正文（引用别人的内容不算）；options 未传时沿用 text（兼容旧调用/测试）。
+	const ownBodyText = String(options && options.ownBodyText != null ? options.ownBodyText : (text || ''));
+	const profileConfirm = adBehaviorProfileConfirmation(evaluation);
+	const bodyConfirm = adBehaviorBodyConfirmation(evaluation, ownBodyText);
+	const explicitAd = Boolean(profileConfirm || bodyConfirm || evaluation.structure?.guilty === true);
+	// 现场状态随 evaluation 浅拷贝带进异步正文 AI，用于 ① 的异步分支与审计。
+	evaluation.behaviorProfile = {
+		ageDays: ageSec >= 0 ? Math.floor(ageSec / 86400) : -1,
+		seenMsgs: seen,
+		profileChanged: Boolean(profileChangeFresh),
+		profileChangedAt: profileChangeFresh ? changedAt : 0,
+		profileConfirm: profileConfirm ? profileConfirm.code : '',
+		bodyConfirm: bodyConfirm ? bodyConfirm.code : '',
+		explicitAd
+	};
+	// ① 资料卡改过 + 两侧都明确确认广告 → 行为画像硬封。30 天窗口：改完潜伏太久再喊，交回普通判定。
+	// 只处理尚未 ban 的判定，避免覆盖评分/指纹/结构等已有定罪层。
+	if (profileChangeFresh && profileConfirm && bodyConfirm && evaluation.verdict !== 'ban') {
 		evaluation.verdict = 'ban';
 		evaluation.positionHardBan = true;
+		evaluation.layer = 'behavior_profile';
 		markAdConvictedBy(evaluation, 'behavior_profile');
-		evaluation.reasons = markAdConvictLayer(reasons.concat(['资料卡变更后发布广告内容（行为画像加权，' + days + ' 天内改过资料卡）']), '行为画像');
+		evaluation.reasons = markAdConvictLayer(reasons.concat([
+			'行为画像：资料卡变更后发布广告（' + profileChangeDays + ' 天内改过资料卡；资料卡确认：'
+			+ profileConfirm.detail + '；正文确认：' + bodyConfirm.detail + '）'
+		]), '行为画像');
 		return evaluation;
 	}
 	// ④ 词表加权平均：每 10 个字命中 1 个明确广告词记 1 分，封顶 6 分。
@@ -30778,7 +31053,7 @@ function applyAdBehaviorWeight(evaluation, stats, text) {
 	// 先跑豁免词剥离，只对剩余正文计数，避免「技术术语 + 广告」里豁免词把整条放过。
 	const demotedBody = adExemptScopedText(body).text;
 	const prevSeen = Math.max(0, seen - 1);
-	if (ageSec >= 7 * 86400 && prevSeen <= 1 && demotedBody) {
+	if (ageSec >= 7 * 86400 && prevSeen <= 1 && demotedBody && evaluation.verdict !== 'ban') {
 		const tradeHits = countAdKeywordHits(demotedBody, AD_TRADE_VERBS).length;
 		const bizHits = countAdKeywordHits(demotedBody, AD_BUSINESS_KEYWORDS).length;
 		const explicitAd = evaluation.structure?.guilty === true || (tradeHits > 0 && bizHits > 0) || aiSimilarity >= 0.75;
@@ -30791,10 +31066,38 @@ function applyAdBehaviorWeight(evaluation, stats, text) {
 			return evaluation;
 		}
 	}
-	// ② 老成员：只撤观察。
-	if (ageSec >= 30 * 86400 && seen >= 30 && evaluation.verdict === 'observe' && !evaluation.positionHardBan) {
-		evaluation.verdict = 'pass';
-		reasons.push('行为画像：老成员（入群 ' + Math.floor(ageSec / 86400) + ' 天 / 发言 ' + seen + ' 条），撤销观察');
+	// ② 老成员保护：入群 >= 30 天且发言 >= 10 条（覆盖 10–30 条区间，不设上限）。
+	//    没有明确广告内容（资料卡/正文双确认或结构查杀）时：
+	//      · observe → pass（撤销弱广告观察）；
+	//      · 仅靠评分/AI 弱证据的 ban → pass（撤销弱广告封禁；漏掉的由第一主人 /spam 人工判断并入学习）；
+	//      · pass → 直接返回，不再被 ④ 关键词密度 / ⑤ 历史占比升成观察。
+	//    有明确广告内容则不撤：ban/observe 照常走原通道。
+	if (ageSec >= 30 * 86400 && seen >= AD_BEHAVIOR_OLD_MEMBER_MIN_MESSAGES && !explicitAd) {
+		const oldLine = '行为画像：老成员保护（入群 ' + Math.floor(ageSec / 86400) + ' 天 / 发言 ' + seen + ' 条，未发现明确广告内容）';
+		if (evaluation.verdict === 'ban') {
+			// 只撤「弱封禁」：评分线封禁（positionHardBan=false）或位置组合封禁；
+			// 视觉素材 / 指纹 / 结构 / 分类 / 领导人姓名等硬通道封禁一律不动。
+			const weakBan = evaluation.positionHardBan !== true
+				&& evaluation.convictedBy !== 'position'
+				&& evaluation.structure?.guilty !== true
+				&& evaluation.taxonomy?.ban !== true
+				&& evaluation.layer !== 'leader';
+			if (weakBan) {
+				evaluation.verdict = 'pass';
+				evaluation.positionHardBan = false;
+				evaluation.positionHardBase = false;
+				if (evaluation.positionHardSources) evaluation.positionHardSources = {};
+				evaluation.layer = 'behavior_profile';
+				if ('convictedBy' in evaluation) evaluation.convictedBy = '';
+				if (evaluation.positionDecision) evaluation.positionDecision.verdict = 'pass';
+				const keptReasons = reasons.filter((line) => !String(line).startsWith(AD_CONVICT_MARK));
+				keptReasons.push(oldLine + '，撤销弱广告封禁');
+				evaluation.reasons = keptReasons;
+			}
+		} else if (evaluation.verdict === 'observe') {
+			evaluation.verdict = 'pass';
+			reasons.push(oldLine + '，撤销观察');
+		}
 		return evaluation;
 	}
 	if (evaluation.verdict === 'pass') {
@@ -33065,6 +33368,7 @@ async function applyAdBodyJudge(env, bodyText, input, judged) {
 	};
 	const convictedRaw = record.ok && record.is_ad && record.confidence !== null && record.confidence >= AD_BODY_BAN_LINE;
 	let convicted = convictedRaw;
+	let profileBodyAi = null;
 	if (convictedRaw) {
 		// 【邀请码白名单】只挡「正常分享」，不挡「借名投放」：
 		// 命中白名单服务、且没有催促/引导私聊，才压下来；带了催促照常封。
@@ -33103,8 +33407,16 @@ async function applyAdBodyJudge(env, bodyText, input, judged) {
 			const marker = await adBodyHardMarker(env, bodyText, input?.evaluation);
 			record.secondEvidence = marker.reason;
 			if (!marker.ok) {
-				convicted = false;
-				record.withheld = '正文 AI 缺第二证据（' + marker.reason + '）';
+				// 【2026-12-19 行为画像 ① 异步分支】资料卡在 30 天内改过 + 资料卡侧已明确确认广告
+				// + 正文 AI 给出了具体广告类型（非「正常」）→ 两侧都确认，按行为画像层硬封。
+				// env 无 D1 / 无行为画像状态时返回 null，仍走原有「缺第二证据不封」。
+				profileBodyAi = adBehaviorProfileChangeBodyAiMatch(input, record, bodyText);
+				if (profileBodyAi) {
+					record.secondEvidence = 'behavior_profile:' + profileBodyAi.profileConfirm + ':' + profileBodyAi.type;
+				} else {
+					convicted = false;
+					record.withheld = '正文 AI 缺第二证据（' + marker.reason + '）';
+				}
 			}
 		}
 	}
@@ -33132,14 +33444,32 @@ async function applyAdBodyJudge(env, bodyText, input, judged) {
 	}
 	evaluation.verdict = 'ban';
 	evaluation.positionHardBan = true;
-	evaluation.layer = 'ai_body';
-	markAdConvictedBy(evaluation, 'body_ai');
 	evaluation.bodyJudge = {
 		type: record.type || '', confidence: record.confidence,
 		why: record.why || '', secondEvidence: record.secondEvidence || ''
 	};
-	evaluation.reasons = markAdConvictLayer((evaluation.reasons || []).concat(['正文 AI 判定：'
-		+ (record.type || '广告') + '（置信度 ' + (record.confidence === null ? '-' : record.confidence) + '）']), '正文 AI 判定');
+	if (profileBodyAi) {
+		// ① 资料卡变更 + 资料卡确认 + 正文 AI 类型 → 归因到行为画像层，不写成 body_ai。
+		evaluation.layer = 'behavior_profile';
+		markAdConvictedBy(evaluation, 'behavior_profile');
+		evaluation.behaviorProfile = Object.assign({}, evaluation.behaviorProfile || {}, {
+			profileChanged: true,
+			profileChangedAt: profileBodyAi.changedAt,
+			profileConfirm: profileBodyAi.profileConfirm,
+			bodyConfirm: 'body_ai',
+			explicitAd: true
+		});
+		evaluation.reasons = markAdConvictLayer((evaluation.reasons || []).concat([
+			'行为画像：资料卡变更后发布广告（' + profileBodyAi.days + ' 天内改过资料卡；资料卡确认：'
+			+ profileBodyAi.profileDetail + '；正文确认：正文 AI 判定：' + profileBodyAi.type
+			+ '（置信度 ' + (record.confidence === null ? '-' : record.confidence) + '））'
+		]), '行为画像');
+	} else {
+		evaluation.layer = 'ai_body';
+		markAdConvictedBy(evaluation, 'body_ai');
+		evaluation.reasons = markAdConvictLayer((evaluation.reasons || []).concat(['正文 AI 判定：'
+			+ (record.type || '广告') + '（置信度 ' + (record.confidence === null ? '-' : record.confidence) + '）']), '正文 AI 判定');
+	}
 	let action = '处置中';
 	let banned = false;
 	let enforced = null;
@@ -43272,6 +43602,8 @@ async function evaluateAdSuspect(env, input, options = {}) {
 		normalTextFeedback: Boolean(normalTextFeedback),
 		// 代理订阅白名单命中：行为画像加权层读到它就直接返回，不把分享重新拉回观察/封禁。
 		proxyShareExempt: Boolean(proxyShare),
+		// 资料临时放行是否生效：行为画像的资料卡确认必须尊重它（放行=这份资料不再是证据）。
+		profileOkActive: Boolean(profileOkActive),
 		positionHardBan: hardHit && !proxyShare,
 		positionHardBase: hardHit && !proxyShare,
 		positionNeedsReview: Boolean(!proxyShare && structure.guilty && config.structureKill === 'observe'),
@@ -43282,9 +43614,12 @@ async function evaluateAdSuspect(env, input, options = {}) {
 		structure: proxyShare ? { guilty: false, channel: 'quoted', form: '', reasons: [] } : structure,
 		// 广告分类结果（2026-11-25）：线上演练靠它统计「命中了哪些大类/小类」「几票」。
 		// proxyShare 命中时整条判定已撤销，分类结论一并清空 —— 留着会被下游当证据学成指纹。
-		taxonomy: proxyShare ? { categories: [], labels: [], votes: 0, voteLabels: [], severity: 0 } : {
+		taxonomy: proxyShare ? { categories: [], labels: [], votes: 0, voteLabels: [], severity: 0, ban: false, reason: '' } : {
 			categories: taxonomy.categories, labels: taxonomy.labels,
-			votes: taxonomy.votes, voteLabels: taxonomy.voteLabels, severity: taxonomy.severity
+			votes: taxonomy.votes, voteLabels: taxonomy.voteLabels, severity: taxonomy.severity,
+			// ban 记录的是【按当前 taxonomyKill 配置实际生效】的分类闸门结论：
+			// 行为画像的资料卡确认只认它，避免 taxonomyKill=observe/off 时绕过配置硬封。
+			ban: Boolean(taxonomyBan), reason: taxonomy.reason || ''
 		},
 		behaviorScore,
 		// retainScore：写进 ad_user_screening.score 的值，【只含行为分，不含静态资料分】。
@@ -43380,7 +43715,9 @@ const AD_LAYER_LABELS = {
 	// 2026-11-10 拦门第四件套：三条零 AI 通道。
 	// 它们必须在这里登记 —— 定罪理由里那个「判定层」标记直接查这张表，
 	// 漏登记会让通知与 /pending 显示原始英文键（prewarm / leader）。
-	prewarm: '前置号复核（首条短招呼）', leader: '冒用国家领导人'
+	prewarm: '前置号复核（首条短招呼）', leader: '冒用国家领导人',
+	// 2026-12-19 误封修复：行为画像层（资料卡变更 + 双确认硬封 / 老成员保护）必须有中文层名。
+	behavior_profile: '行为画像'
 };
 
 // 渲染推送给第一主人的判定通知。序号是 /ignore 的唯一入口。
@@ -45810,7 +46147,10 @@ async function detectAdOnMessage(message, env, ctx) {
 	// 【行为画像加权】入群时长 / 发言次数 / 资料卡是否改过 / 关键词密度，四路加权。
 	// 放在这里：正文 AI 判定之前。已够定罪的直接 ban 掉，省一次模型推理；
 	// 未定罪的只可能被升到 observe，不影响下面的 AI 送审门。
-	applyAdBehaviorWeight(evaluation, prewarmStats, getAdDetectionBodyText(message) || message.text || message.caption || '');
+	// 行为画像 ① 的正文确认只看发送者自己写的正文（quoted 别人的内容不算）；
+	// ④ 关键词密度 / ①-b 潜水仍用完整检测正文（含引用），与原口径一致。
+	const ownBodyForJudge = getAdOwnBodyText(message);
+	applyAdBehaviorWeight(evaluation, prewarmStats, getAdDetectionBodyText(message) || message.text || message.caption || '', { ownBodyText: ownBodyForJudge });
 	// 【2026-11-15 正文 AI 判别】形态可疑、但词表/结构/样本都没定罪时，调一次原生 glm
 	// 直接判正文。这是「不靠补词表」的兜底：新写法、同义改写由模型泛化。
 	if (evaluation.verdict !== 'ban') {
@@ -45819,7 +46159,6 @@ async function detectAdOnMessage(message, env, ctx) {
 		// 【2026-11-26 误封修复】正文 AI 只判发送者自己写的正文。
 		// 引用体是别人的话，拼进来再按 from.id 定罪，就是把被引用者的广告算到回复者头上。
 		// 正文为空/过短时，只有「自己引用自己」或「作者不可见的频道引用」才把引用体送判。
-		const ownBodyForJudge = getAdOwnBodyText(message);
 		const quoteInfo = getAdQuoteAttribution(message);
 		const scopedBody = adExemptScopedText(ownBodyForJudge);
 		let bodyTextForJudge = scopedBody.text;
