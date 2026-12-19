@@ -13148,7 +13148,7 @@ async function processAdMissedRemediation(env) {
 				await mark('skipped', { result: 'group_admin' });
 				return true;
 			}
-			if (probe.state === 'unknown' || probe.state === 'invalid' || probe.state === 'unresolvable') {
+			if (probe.state === 'unknown' || probe.state === 'invalid') {
 				const errText = 'probe_' + probe.state + ':' + String(probe.error || probe.label || '').slice(0, 180);
 				if (attempts + 1 >= AD_MISSED_REMEDIATION_MAX_ATTEMPTS) await mark('failed', { countAttempt: true, result: 'probe_' + probe.state, lastError: errText });
 				else await mark('pending', { countAttempt: true, result: 'probe_retry', lastError: errText });
@@ -13191,8 +13191,14 @@ async function processAdMissedRemediation(env) {
 				}
 			} else if (probe.state === 'already_banned') {
 				result = listed && !owned ? 'already_blacklisted_and_banned' : 'already_banned_blacklisted';
-			} else if (probe.state === 'not_in_group') {
-				result = listed && !owned ? 'already_blacklisted_not_in_group' : 'not_in_group_blacklisted';
+			} else if (probe.state === 'not_in_group' || probe.state === 'unresolvable') {
+				// member not found / 无法识别：按不在群处理，仍写本地黑名单阻止后续复入，不再尝试禁言。
+				if (probe.state === 'unresolvable') {
+					result = listed && !owned ? 'already_blacklisted_unresolvable' : 'unresolvable_blacklisted';
+					lastError = 'probe_unresolvable:' + String(probe.error || probe.label || '').slice(0, 180);
+				} else {
+					result = listed && !owned ? 'already_blacklisted_not_in_group' : 'not_in_group_blacklisted';
+				}
 			} else {
 				status = 'pending'; result = 'probe_retry'; lastError = 'probe_' + probe.state;
 			}
@@ -13201,7 +13207,7 @@ async function processAdMissedRemediation(env) {
 					await saveAutomaticAdTarget(env, caseId, gid, uid, gid, 'local', {
 						owned: status === 'done' ? 1 : 0,
 						state: status === 'done' ? 'done' : status === 'failed' ? 'failed' : 'pending',
-						result: { ok: status === 'done', skipped: probe.state === 'not_in_group' ? 'not_in_group_blacklisted' : probe.state === 'already_banned' ? 'preexisting_native_ban' : '', error: lastError, mode: 'mute', pendingMute: status === 'pending', attempted: probe.state === 'in_group', priorState: probe.state }
+						result: { ok: status === 'done', skipped: probe.state === 'not_in_group' ? 'not_in_group_blacklisted' : probe.state === 'unresolvable' ? 'unresolvable_blacklisted' : probe.state === 'already_banned' ? 'preexisting_native_ban' : '', error: lastError, mode: 'mute', pendingMute: status === 'pending', attempted: probe.state === 'in_group', priorState: probe.state }
 					});
 				} catch (error) { console.warn('[漏检补处置] 自动账本记账失败 ' + gid + '/' + uid + ': ' + formatD1SchemaError(error)); }
 			} else if (targetCreated) {
