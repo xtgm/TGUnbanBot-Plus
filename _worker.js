@@ -545,6 +545,22 @@ export default {
 				}
 				// 昵称已命中固定标识但被去重/保护身份跳过：整条吃掉，不再落入普通慢链路。
 				if (cloudSeaJoinHits.matched) return new Response('OK');
+				// 【频道色情广告专线】放在忽略过滤/机器人自查/所有慢处理器之前：
+				// 只处理真人引用频道帖；命中后并发删频道帖 + 删引用消息 + 封禁引用人。
+				const channelPornQuoteHits = collectChannelPornQuoteHits(update);
+				if (channelPornQuoteHits.length) {
+					const channelPornTask = enforceChannelPornQuoteKill(channelPornQuoteHits, env, ctx);
+					if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(channelPornTask.catch(() => {}));
+					try {
+						await raceWithTimeout(channelPornTask, 1500, undefined);
+					} catch (error) {
+						await releaseUpdateId(env, updateId);
+						throw error;
+					}
+					return new Response('OK');
+				}
+				// 频道引用色情命中但因去重跳过：整条吃掉，不再落入普通慢链路。
+				if (channelPornQuoteHits.matched) return new Response('OK');
 				if (isIgnoredBotUpdate(update)) return new Response('OK');
 				console.log('[Telegram更新] 收到更新:', JSON.stringify({
 					更新ID: update.update_id,
@@ -46310,6 +46326,265 @@ async function finalizeCloudSeaAllianceInstantKill(env, { hits, scopeGroupIds, p
 	console.log('[云海联盟专线] 后台收尾完成 users=' + hits.map(hit => hit.userId).join(',')
 		+ ' scope=' + scopeGroupIds.length + ' extraBan=' + extraJobs.length
 		+ ' extraFailed=' + failedGroups.length + ' blacklistFailed=' + blacklistErrors.length);
+}
+
+// ===== 频道色情广告专线（真人引用频道色情帖 → 秒删秒封）=====
+// 线上形态（2026-12-19 主人截图 + D1 复盘 `operator:-1001883549197:585599:9221762914:spam`）：
+// 真人引用【色色影院免费观看】这类频道色情帖，自己的正文只有「真牛」两个字。旧链路有三重失明：
+//   ① 频道自动转发帖在 handleMessage 顶部直接放行；
+//   ② 引用人正文太短、不含广告判据，引用体在正文 AI/评分里又不归责给引用人；
+//   ③ /spam 只落了样本 embedding，没生成可确定性命中的指纹，且原帖本来就不进检测。
+// 本专线只做纯内存判断（不查资料、不调 AI、不先读 D1），命中后并发执行：
+//   ① 在事发群 banChatMember(revoke_messages=true) 封禁引用人；
+//   ② 删除引用人的引用消息；
+//   ③ 删除被引用频道帖在本群的记录；引用指向外部频道原帖时仅在能定位时尽力删原帖。
+// 不碰没有真人引用的频道自动转发帖；不封频道身份/Telegram 服务号；只处置事发群，不跨群联动。
+const CHANNEL_PORN_RECENT_KILL_TTL_MS = 15 * 1000;
+const CHANNEL_PORN_RECENT_KILLS = new Map();
+
+// 频道标题里的色情指向（标题本身就已明确是色情频道）。
+const CHANNEL_PORN_TITLE_RE = /(?:色色|色情|情色|黄片|黃片|毛片|a片|三级片|三級片|无码|無碼|有码|有碼|成人影院|成人视频|成人視頻|成人网站|成人網站|成人社区|成人社區|成人论坛|成人論壇|成人频道|成人頻道|成人直播|成人动漫|成人動漫|av女优|av女優|av片|av视频|av視頻|约炮|約炮|裸聊|楼凤|樓鳳|招嫖|嫖娼|福利姬|迷奸|迷姦|轮奸|輪姦|强奸|強姦|乱伦|亂倫|兽交|獸交|porn|hentai)/;
+
+// 引用正文里的明确色情/性暴力词。刻意不收「操逼」「探花」等正在被「引用体查杀」
+// 既有夹具（bxbd：操逼赚钱，招探花9000一单，提供设备）用来测试的弱词，避免把举报/吐槽也误杀。
+const CHANNEL_PORN_BODY_RE = /(?:轮奸|輪姦|轮坚|輪堅|强奸|強姦|迷奸|迷姦|诱奸|誘姦|乱伦|亂倫|兽交|獸交|性侵|口交|肛交|性交|做爱|做愛|性爱|性愛|内射|內射|颜射|顏射|潮吹|淫水|淫荡|淫蕩|淫秽|淫穢|猥亵|猥褻|毛片|黄片|黃片|a片|三级片|三級片|色情视频|色情視頻|色情片|色情网站|色情網站|成人视频|成人視頻|成人影院|av女优|av女優|av片|女优|女優|招嫖|嫖娼|楼凤|樓鳳|约炮|約炮|裸聊|福利姬|高清无码|高清無碼|无码流出|無碼流出|无码视频|無碼視頻|无码av|無碼av|有码视频|有碼視頻|有码av|有碼av)/;
+// 兜底：色情正文用了词表外的同义写法（如「少妇/偷拍/人妻」）时，
+// 还必须同时出现「免费观看完整版 / 点击下方按钮」这类视频引流 CTA，且频道来源已核验为 channel。
+const CHANNEL_PORN_BODY_CTA_RE = /(?:免费观看完整版|完整版免费观看|点击下方按钮|在线观看完整版|观看完整版)/;
+const CHANNEL_PORN_BODY_CONTEXT_RE = /(?:少妇|少婦|人妻|学生妹|學生妹|空姐|护士|護士|偷拍|流出|床戏|床戲|淫|裸|性爱|性愛|做爱|做愛|内射|內射|口交|乱伦|亂倫|迷奸|迷姦|强奸|強姦|轮奸|輪姦|轮坚|輪堅|女友被轮|女友被輪|被轮|被輪)/;
+
+function normalizeChannelPornMatchText(value) {
+	return String(value ?? '')
+		.normalize('NFKC')
+		.replace(/[\s\p{P}\p{S}\p{Cf}]+/gu, '')
+		.toLowerCase();
+}
+
+function channelPornKillKey(chatId, userId) {
+	return String(chatId || '') + ':' + String(userId || '');
+}
+
+function hasRecentChannelPornKill(chatId, userId) {
+	const key = channelPornKillKey(chatId, userId);
+	const at = Number(CHANNEL_PORN_RECENT_KILLS.get(key)) || 0;
+	if (!at) return false;
+	if (Date.now() - at < CHANNEL_PORN_RECENT_KILL_TTL_MS) return true;
+	CHANNEL_PORN_RECENT_KILLS.delete(key);
+	return false;
+}
+
+function markRecentChannelPornKill(chatId, userId) {
+	const now = Date.now();
+	for (const [key, at] of CHANNEL_PORN_RECENT_KILLS) {
+		if (now - Number(at || 0) >= CHANNEL_PORN_RECENT_KILL_TTL_MS) CHANNEL_PORN_RECENT_KILLS.delete(key);
+	}
+	CHANNEL_PORN_RECENT_KILLS.set(channelPornKillKey(chatId, userId), now);
+}
+
+// 只在已缓存时顺手认管理员（纯内存，避免为极少数命中去拉 Telegram 管理员列表）。
+function isWarmCachedAdAdmin(chatId, userId) {
+	const hit = AD_ADMIN_CACHE.get(String(chatId || ''));
+	return Boolean(hit && Date.now() <= hit.expiresAt && hit.ids?.has(String(userId || '')));
+}
+
+// 提取「被引用的是哪个频道帖」。Telegram 把频道来源分散在 reply_to_message / external_reply 两处：
+//   external_reply.chat（线上实际形态：chat.type=channel + message_id + title）
+//   external_reply.origin.chat（旧夹具形态）
+//   reply_to_message.sender_chat / forward_from_chat / forward_origin.chat
+// 必须至少有一个来源明确标成 type='channel'，普通群友消息没有这个字段，不会被误当频道帖。
+function getChannelPornQuoteInfo(message) {
+	const reply = message?.reply_to_message || null;
+	const ext = message?.external_reply || null;
+	if (!reply && !ext) return null;
+	const candidates = [];
+	const add = (chat, meta = {}) => {
+		if (!chat || typeof chat !== 'object') return;
+		const type = String(meta.type || chat.type || '');
+		if (type !== 'channel') return;
+		const id = String(chat.id ?? '');
+		if (!id) return;
+		const messageId = Number(meta.messageId);
+		candidates.push({
+			channelId: id,
+			title: String(chat.title || meta.title || '').trim(),
+			username: String(chat.username || meta.username || '').replace(/^@/, ''),
+			messageId: Number.isSafeInteger(messageId) && messageId > 0 ? messageId : 0,
+			via: meta.via || ''
+		});
+	};
+	if (reply) {
+		add(reply.sender_chat, { via: 'reply_to_message.sender_chat' });
+		add(reply.forward_from_chat, { messageId: reply.forward_from_message_id, via: 'reply_to_message.forward_from_chat' });
+		if (reply.forward_origin?.type === 'channel') {
+			add(reply.forward_origin.chat, { type: 'channel', messageId: reply.forward_origin.message_id, via: 'reply_to_message.forward_origin' });
+		}
+	}
+	if (ext) {
+		add(ext.chat, { messageId: ext.message_id, via: 'external_reply.chat' });
+		if (ext.origin?.type === 'channel') {
+			add(ext.origin.chat || ext.origin.sender_chat, { type: 'channel', messageId: ext.origin.message_id || ext.message_id, via: 'external_reply.origin' });
+		}
+		add(ext.sender_chat, { messageId: ext.message_id, via: 'external_reply.sender_chat' });
+		add(ext.forward_from_chat, { messageId: ext.forward_from_message_id || ext.message_id, via: 'external_reply.forward_from_chat' });
+		if (ext.forward_origin?.type === 'channel') {
+			add(ext.forward_origin.chat, { type: 'channel', messageId: ext.forward_origin.message_id || ext.message_id, via: 'external_reply.forward_origin' });
+		}
+	}
+	if (!candidates.length) return null;
+	const chatId = String(message?.chat?.id ?? '');
+	const title = (candidates.find(c => c.title) || {}).title || '';
+	const username = candidates.map(c => c.username).find(Boolean) || '';
+	const replyIsChannel = candidates.some(c => c.via.startsWith('reply_to_message.'));
+	const extIsChannel = candidates.some(c => c.via.startsWith('external_reply.'));
+	// 本群里的频道帖记录：优先同群回复目标；外部引用仅在指向本群时才算本群消息。
+	let quotedMessageId = 0;
+	if (replyIsChannel && Number.isSafeInteger(Number(reply?.message_id)) && Number(reply.message_id) > 0) {
+		quotedMessageId = Number(reply.message_id);
+	} else if (extIsChannel && ext?.chat && String(ext.chat.id ?? '') === chatId
+		&& Number.isSafeInteger(Number(ext.message_id)) && Number(ext.message_id) > 0) {
+		quotedMessageId = Number(ext.message_id);
+	}
+	// 外部频道原帖（引用其它聊天里的频道帖）：只在有明确原频道 ID + 原帖 message_id 时给出，
+	// 与当前群不同，仅作为尽力删除原帖的目标；失败不影响本群删帖/封禁。
+	let sourceChannelId = '';
+	let sourceMessageId = 0;
+	const source = candidates.find(c => c.channelId !== chatId && c.messageId > 0);
+	if (source) {
+		sourceChannelId = source.channelId;
+		sourceMessageId = source.messageId;
+	}
+	return {
+		candidates, title, username, quotedMessageId,
+		sourceChannelId, sourceMessageId, replyIsChannel, extIsChannel
+	};
+}
+
+function detectChannelPornQuoteMatch(title, quotedText) {
+	const normTitle = normalizeChannelPornMatchText(title);
+	const normBody = normalizeChannelPornMatchText(quotedText);
+	const titleHit = Boolean(normTitle) && CHANNEL_PORN_TITLE_RE.test(normTitle);
+	const bodyStrongHit = Boolean(normBody) && CHANNEL_PORN_BODY_RE.test(normBody);
+	const bodyFallbackHit = !bodyStrongHit && Boolean(normBody)
+		&& CHANNEL_PORN_BODY_CTA_RE.test(normBody)
+		&& CHANNEL_PORN_BODY_CONTEXT_RE.test(normBody);
+	const bodyHit = bodyStrongHit || bodyFallbackHit;
+	return { matched: titleHit || bodyHit, titleHit, bodyHit, bodyStrongHit, bodyFallbackHit };
+}
+
+// 只读 update 已带字段；零网络、零 D1、零 AI。
+// 触发条件：配置群（非杀手/独立群）里，真人发出的普通消息，不带自动转发标记，
+// 引用的来源明确是 channel，且频道标题或引用正文命中色情广告判据。
+function collectChannelPornQuoteHits(update) {
+	const hits = [];
+	hits.matched = false;
+	const message = update?.message;
+	if (!message || !message.chat || message.is_automatic_forward === true) return hits;
+	const chatId = String(message.chat.id ?? '');
+	if (!chatId || message.chat.type === 'private' || !isConfiguredGroup(chatId)) return hits;
+	// 独立群群主自治、杀手群只走杀手群口径，均不归这条全局专线。
+	if (isKillerModeGroup(chatId) || isIndependentGroup(chatId)) return hits;
+	const from = message.from;
+	if (!from || from.is_bot === true || message.sender_chat || !Number.isSafeInteger(Number(message.message_id)) || Number(message.message_id) <= 0) return hits;
+	const userId = String(from.id ?? '');
+	if (!/^\d+$/.test(userId) || Number(userId) <= 0) return hits;
+	// 频道帖自身、Telegram 服务号、匿名管理员代理都不是可封的引用真人。
+	if (userId === TELEGRAM_SERVICE_USER_ID || userId === String(ANON_ADMIN_BOT_ID)) return hits;
+	// 指令（主人/管理员引用色情帖发 /spam /rm 等）留给命令链路，不能被专线封掉。
+	if (isTelegramSlashCommand(message.text || message.caption || '')) return hits;
+	const quote = getChannelPornQuoteInfo(message);
+	if (!quote) return hits;
+	const match = detectChannelPornQuoteMatch(quote.title, getAdQuotedText(message));
+	if (!match.matched) return hits;
+	// 受保护身份（主人/副主人/超管/杀手权限/核实群主/已缓存管理员）不进专线。
+	if (isAdDetectionExemptUser(userId) || isVerifiedGroupOwner(chatId, userId) || isWarmCachedAdAdmin(chatId, userId)) return hits;
+	hits.matched = true;
+	if (hasRecentChannelPornKill(chatId, userId)) return hits;
+	const reasons = ['频道色情广告专线：引用已核验频道帖，命中频道色情广告特征'];
+	if (match.titleHit) reasons.push('命中频道标题：' + String(quote.title || '').slice(0, 80));
+	if (match.bodyHit) reasons.push(match.bodyStrongHit ? '命中引用正文明确色情/性暴力词' : '命中引用正文色情语境+视频引流话术');
+	hits.push({
+		chatId,
+		chatTitle: String(message.chat.title || ''),
+		userId,
+		displayName: [from.first_name, from.last_name].filter(Boolean).join(' ').trim(),
+		messageId: Number(message.message_id),
+		quotedMessageId: quote.quotedMessageId,
+		sourceChannelId: quote.sourceChannelId,
+		sourceMessageId: quote.sourceMessageId,
+		channelId: quote.candidates[0]?.channelId || '',
+		channelTitle: quote.title || '',
+		channelUsername: quote.username || '',
+		match,
+		reasons
+	});
+	return hits;
+}
+
+async function enforceChannelPornQuoteKill(hits, env, ctx) {
+	const autoCaseId = newAutomaticAdCaseId();
+	const primaryResults = await mapWithConcurrency(hits, 5, async (hit) => {
+		const startedAt = Date.now();
+		console.log('[频道色情广告专线] 命中引用，立即删帖并封禁引用人 user=' + hit.userId + ' chat=' + hit.chatId
+			+ ' quoteMsg=' + hit.messageId + ' channel=' + JSON.stringify(hit.channelTitle || hit.channelId || '')
+			+ ' quotedMsg=' + (hit.quotedMessageId || 0)
+			+ ' titleHit=' + hit.match.titleHit + ' bodyHit=' + hit.match.bodyHit);
+		const banPromise = banUserFromGroup(hit.chatId, hit.userId, { revokeMessages: true, timeoutMs: 8000 });
+		const quoteDeletePromise = deleteMessage(hit.chatId, hit.messageId);
+		const quotedDeletePromise = hit.quotedMessageId && hit.quotedMessageId !== hit.messageId
+			? deleteMessage(hit.chatId, hit.quotedMessageId) : Promise.resolve(null);
+		const sourceDeletePromise = hit.sourceChannelId && hit.sourceChannelId !== hit.chatId && hit.sourceMessageId
+			? deleteMessage(hit.sourceChannelId, hit.sourceMessageId) : Promise.resolve(null);
+		const [banResult, quoteDeleteResult, quotedDeleteResult, sourceDeleteResult] = await Promise.all([
+			banPromise, quoteDeletePromise, quotedDeletePromise, sourceDeletePromise
+		]);
+		if (banResult.ok) markRecentChannelPornKill(hit.chatId, hit.userId);
+		const elapsedMs = Date.now() - startedAt;
+		console.log('[频道色情广告专线] 处置结果 user=' + hit.userId + ' chat=' + hit.chatId
+			+ ' ban=' + banResult.ok + ' attempts=' + (banResult.attempts || 0)
+			+ ' quoteDelete=' + (quoteDeleteResult?.ok === true)
+			+ ' quotedDelete=' + (quotedDeleteResult?.ok === true)
+			+ ' sourceDelete=' + (sourceDeleteResult ? sourceDeleteResult.ok === true : 'skip')
+			+ ' ms=' + elapsedMs + (banResult.ok ? '' : ' error=' + JSON.stringify(banResult.error || '')));
+		return { hit, banResult, quoteDeleteResult, quotedDeleteResult, sourceDeleteResult, elapsedMs };
+	});
+	const followUp = finalizeChannelPornQuoteKill(env, { hits, primaryResults, autoCaseId });
+	if (ctx && typeof ctx.waitUntil === 'function') {
+		ctx.waitUntil(followUp.catch((error) => console.error('[频道色情广告专线] 后台收尾失败:', error)));
+	} else {
+		await followUp.catch((error) => console.error('[频道色情广告专线] 后台收尾失败:', error));
+	}
+	const retryableFailure = primaryResults.find(({ banResult }) => banResult && banResult.ok !== true && banResult.retryable === true);
+	if (retryableFailure) {
+		throw new Error('频道色情广告专线封禁请求失败，等待 Telegram 重投: ' + String(retryableFailure.banResult.error || 'retryable'));
+	}
+	return true;
+}
+
+async function finalizeChannelPornQuoteKill(env, { hits, primaryResults, autoCaseId }) {
+	const banResults = primaryResults.map(({ hit, banResult }) => ({
+		groupId: hit.chatId, userId: hit.userId, ok: banResult?.ok === true
+	}));
+	let blacklistFailed = 0;
+	await mapWithConcurrency(hits, 5, async (hit) => {
+		try {
+			const saved = await addToGroupBlacklist(env, hit.chatId, [hit.userId], {
+				reason: 'ad_auto',
+				by: 'system',
+				note: '频道色情广告专线：引用频道色情帖，删帖并封禁引用人',
+				autoCaseId,
+				chatTitle: hit.chatTitle,
+				detail: { msgId: hit.messageId, operatorRole: 'system', reasons: hit.reasons }
+			});
+			if (saved?.failed?.length) blacklistFailed += saved.failed.length;
+		} catch (error) {
+			blacklistFailed += 1;
+			console.error('[频道色情广告专线] 写本群名单失败 chat=' + hit.chatId + ':', error);
+		}
+	});
+	try { await recordDisposalsFromBanResults(env, banResults); }
+	catch (error) { console.error('[频道色情广告专线] 处置统计失败:', error); }
+	console.log('[频道色情广告专线] 后台收尾完成 users=' + hits.map(hit => hit.userId).join(',')
+		+ ' blacklistFailed=' + blacklistFailed);
 }
 
 // === 实际入群检测（第二道防线的即时入口）===
