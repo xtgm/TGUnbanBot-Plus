@@ -7696,15 +7696,28 @@ async function performBulkJobD1Mutation(job, env, ids) {
 				// 学习权限仍只限第一主人：本群批量 /ban /spam 也要把正文+资料卡学进去。
 				if (job.action !== 'unban' && isPrimaryOwner(String(job.createdBy || ''))) {
 					const learnIds = [...(lastResults.success || []), ...(lastResults.exists || [])].slice(0, 20);
+					const textLists = new Map();
+					for (const uid of learnIds) textLists.set(String(uid), await loadRecentUserAdTextList(env, uid));
+					const templateCounts = collectCrossUserTemplateCounts(textLists);
+					const jobInvocation = Number(job.sourceMessageId) > 0 ? {
+						message_id: Number(job.sourceMessageId),
+						date: Math.floor(Date.now() / 1000),
+						chat: { id: Number(job.sourceChatId), type: job.sourceChatType || 'supergroup' },
+						from: { id: Number(job.createdBy), is_bot: false },
+						text: String(job.command || ('/' + job.action))
+					} : null;
+					const learnSource = job.action === 'spam' ? 'spam' : (job.mode === 'kick' ? 'sban' : 'manual');
 					for (const uid of learnIds) {
 						try {
-							const cached = await loadRecentUserAdTextList(env, uid);
-							// 同款名单照旧写入（学习权限仍只限第一主人）；只是不再跨人连带执行。
-							await learnSpamTextsFromCache(env, uid, { cached, trusted: true });
-							await learnAdFromOperatorAction(env, uid, null, {
-								source: job.action, createdBy: job.createdBy,
-								text: cached.join('\n').slice(0, 1000)
+							const cached = textLists.get(String(uid)) || [];
+							const crossUserCounts = crossUserCountsForTexts(templateCounts, cached);
+							// 先完成指纹/资料学习拿到已确认的广告正文段，再写同款名单（正常聊天不收录）。
+							const learned = await learnAdFromOperatorAction(env, uid, null, {
+								source: learnSource, createdBy: job.createdBy, invocationMessage: jobInvocation,
+								text: cached.join('\n').slice(0, 1000), crossUserCounts
 							});
+							await learnSpamTextsFromCache(env, uid, { cached, templateCounts, trusted: true,
+								confirmedTexts: learned?.confirmedBodyLines || [] });
 						} catch (error) { console.error('[本群批量学习] user=' + uid + ':', error?.message || error); }
 					}
 				}
@@ -7821,7 +7834,8 @@ async function performBulkJobD1Mutation(job, env, ids) {
 					createdBy: String(job.createdBy || ''),
 					// 【2026-10-15 乙】批量路径同样从缓存捞正文（与 /spam 单条同一个来源）。
 					// 改之前传空串，批量封一批广告号却只学得到资料卡。
-					text: textList.join('\n').slice(0, 1000)
+					text: textList.join('\n').slice(0, 1000),
+					crossUserCounts: crossUserCountsForTexts(templateCounts, textList)
 				});
 				learnedTotal += Number(r.learned || 0);
 				sampleTotal += Number(r.sampleAdded || 0);
@@ -7829,7 +7843,8 @@ async function performBulkJobD1Mutation(job, env, ids) {
 				badgeTotal += Number(r.badges || 0);
 				shapeTotal += Number(r.shapes || 0);
 				if (learnSpamTexts) {
-					const one = await learnSpamTextsFromCache(env, uid, { cached: textList, templateCounts, trusted: true });
+					const one = await learnSpamTextsFromCache(env, uid, { cached: textList, templateCounts, trusted: true,
+						confirmedTexts: r?.confirmedBodyLines || [] });
 					spamTextTotal += Number(one.added) || 0;
 				}
 				return r;
@@ -14144,17 +14159,33 @@ async function executeScopedModeration(message, env, ctx, opts) {
 	if ((local || action === 'sban') && isPrimaryOwner(by) && ['ban', 'spam', 'sban'].includes(action) && idsToKick.length) {
 		const learnTargets = idsToKick.slice(0, 20);
 		const learnTexts = new Map();
+		const learnLists = new Map();
 		const spamLearnAgg = { added: 0, rejected: [], total: 0 };
 		const replyText = String(replyTarget?.text || '').trim();
 		for (const id of learnTargets) {
 			const cachedList = replyText ? [] : await loadRecentUserAdTextList(env, id);
-			const text = replyText || cachedList.join('\n').slice(0, 1000);
-			learnTexts.set(String(id), text);
+			learnLists.set(String(id), cachedList);
+			learnTexts.set(String(id), replyText || cachedList.join('\n').slice(0, 1000));
+		}
+		// 跨目标重复计数同时服务正文模板门槛与同款名单模板旁路。
+		const templateCounts = collectCrossUserTemplateCounts(new Map(learnTargets.map((id) => {
+			const list = learnLists.get(String(id)) || [];
+			return [String(id), replyText ? [replyText] : list];
+		})));
+		for (const id of learnTargets) {
+			const cachedList = learnLists.get(String(id)) || [];
+			const crossUserCounts = crossUserCountsForTexts(templateCounts, replyText ? [replyText] : cachedList);
+			const gate = await adLearningConfirmedText(env, null, learnTexts.get(String(id)) || '', { crossUserCounts });
+			const confirmedTexts = gate?.confirmed
+				? [...new Set(String(gate.text || '').split(/\n+/).map((line) => normalizeAdFingerprintValue(line)).filter(Boolean))]
+				: [];
 			try {
 				const learned = await learnSpamTextsFromCache(env, id, {
 					seeds: replyText ? [replyText] : [],
 					cached: cachedList,
-					trusted: true
+					templateCounts,
+					trusted: true,
+					confirmedTexts
 				});
 				spamLearnAgg.added += Number(learned?.added || 0);
 				spamLearnAgg.total += Number(learned?.total || 0);
@@ -14167,10 +14198,24 @@ async function executeScopedModeration(message, env, ctx, opts) {
 		learnTask = (async () => {
 			for (const id of learnTargets) {
 				try {
-					await learnAdFromOperatorAction(env, id, message, {
+					const cachedList = learnLists.get(String(id)) || [];
+					const learned = await learnAdFromOperatorAction(env, id, message, {
 						source: action, createdBy: by, invocationMessage: message,
-						text: learnTexts.get(String(id)) || ''
+						text: learnTexts.get(String(id)) || '',
+						crossUserCounts: crossUserCountsForTexts(templateCounts, replyText ? [replyText] : cachedList)
 					});
+					// 同步写名单时没有判定链 evaluation，只靠词库可能漏掉需要位置/AI 证据的正文；
+					// 学习链确认出广告正文段后补写一次同款名单（正常聊天段不会被带进去）。
+					const confirmedTexts = Array.isArray(learned?.confirmedBodyLines) ? learned.confirmedBodyLines : [];
+					if (confirmedTexts.length) {
+						await learnSpamTextsFromCache(env, id, {
+							seeds: replyText ? [replyText] : [],
+							cached: cachedList,
+							templateCounts,
+							trusted: true,
+							confirmedTexts
+						});
+					}
 				} catch (error) {
 					console.error('[本群学习] 目标特征学习失败 user=' + id + ':', error?.message || error);
 				}
@@ -15505,7 +15550,9 @@ async function collectGlobalDryRunEvaluation(env, message, prior = null, options
 		firstName: String(message?.from?.first_name || ''), lastName: String(message?.from?.last_name || ''),
 		username: String(message?.from?.username || ''), bio: '' };
 	// 演练采集的价值就是完整现场：闸一为省成本跳过资料获取，但演练必须拿到 bio / 头像 / 会员标。
-	if (!joinScreen && !options.profile && options.drillCollection !== true) {
+	// 第一主人手动学习同理：正文再明显也要拿全资料卡（昵称/简介/个人频道/头像/会员标），
+	// 否则引用 /spam 遇到词库秒判的广告时，账号资料一个字段都学不到。
+	if (!joinScreen && !options.profile && options.drillCollection !== true && options.source !== 'operator') {
 		const candidate = await evaluateAdSuspect(env, {
 			profile: updateProfile, text, quotedText: getAdQuotedText(message),
 			forwardChat: message?.forward_from_chat || message?.forward_origin?.chat || null,
@@ -15798,7 +15845,8 @@ async function collectGlobalDryRunEvaluation(env, message, prior = null, options
 	evaluation.payload = { ...(evaluation.payload || {}), avatarId: String(profile.avatarId || ''), badgeId,
 		name:[profile.firstName,profile.lastName].filter(Boolean).join(' ').trim(),username:String(profile.username||''),bio:String(profile.bio||''),text,
 		avatarText,badgeText,customEmojiText,contactHints:evaluation.contactHints||[],
-		profileLinks:(evaluationProfile.adLinks||[]).map(link=>({handle:String(link.handle||''),kind:String(link.kind||''),title:String(link.title||''),about:String(link.about||'')})),
+		profileLinks:(evaluationProfile.adLinks||[]).map(link=>({handle:String(link.handle||''),kind:String(link.kind||''),title:String(link.title||''),about:String(link.about||''),
+			adKnown:link.adKnown===true,adConfirmed:link.adConfirmed===true,adContent:Array.isArray(link.adContent)?link.adContent.slice(0,4):[],lookupFailed:link.lookupFailed===true})),
 		customEmojiIds: emojiIds, verifiedCustomEmojiIds: verifiedEmojiIds, quotedText: getAdQuotedText(message),
 		imageId: String(media?.fileUniqueId || evaluation.payload?.imageId || ''),
 		imageVerifiedAd: isVerifiedAdMediaRow(image),
@@ -15934,31 +15982,224 @@ async function notifyAdContentReviewPending(env,id) {
 	}finally{if(!sent?.ok)await env.DB.prepare('UPDATE ad_scan_state SET updated_at=0 WHERE key=? AND value=?').bind(noticeKey,noticeToken).run();}
 }
 
-// 第一主人手动指令的学习正文：只保留有广告证据的段落。
+// 人工学习正文的硬门槛：只有能确认是广告内容的正文才学习。
+// 第一主人手动判定的是「这个账号是广告号」，但缓存里可能混着正常聊天；正文一旦学错，
+// 会进指纹 / 语义样本 / 同款直封名单，导致后续误封正常用户，所以正文必须独立确认。
+const AD_LEARNING_BODY_QUESTION_RE = /(?:怎么|如何|请问|求助|怎么办|为什么|什么|哪里|可以吗|能不能|是否|教程|客服|售后|投诉|举报|反诈|被骗|骗局|新闻|官方|官网)/i;
+// 只匹配真正在提问的句式；「官方 / 客服」这类词本身常出现在广告里，不能单独当拒绝理由。
+const AD_LEARNING_BODY_INTERROGATIVE_RE = /(?:怎么|如何|请问|求助|怎么办|为什么|什么|哪里|哪个|哪些|多少|可以吗|能不能|是否|教程|[吗呢][？?]?$|[？?])/i;
+const AD_LEARNING_BODY_NORMAL_LIFE_RE = /(?:快递|包裹|外卖|驿站|跑腿|取件|寄件|收货|退换货|保修|维修)/i;
+const AD_LEARNING_BODY_AMOUNT_RE = /(?:\d+(?:\.\d+)?\s*(?:元|块|刀|万|千|k|w|u|usdt|rmb|r|q|折|油)|[一二三四五六七八九十百千万两]+\s*(?:元|块|刀|万|千)|日结|日薪|时薪|日入|日赚|月入|一天\s*\d|每天\s*\d|一单|一轮给|报酬|佣金|返点|工资)/i;
+const AD_LEARNING_BODY_CUE_RE = /(?:加群|加我|私聊|私信|详情|咨询|飞机|电报|兼职|招聘|招人|招代理|刷单|返利|返佣|赚钱|收益|福利|上岸|回血|洗白|代收|代付|出售|收购|收号|收资|收量|收粉|下款|放款|刷水|外挂|博彩|赌博|色情|招嫖|账号|老号|直播间|当托|暗号|专属|惊喜|领取|红包|空投|USDT|usdt)/i;
+const AD_LEARNING_BODY_STRONG_CUE_RE = /(?:加群|加我|私聊|私信|飞机|电报|刷单|返利|返佣|上岸|回血|洗白|代收|代付|收购|收号|收资|收量|收粉|下款|放款|刷水|外挂|博彩|赌博|色情|招嫖|当托|暗号|空投|USDT|usdt|招代理|招募代理)/i;
+
+// 明确广告话术的兜底判据：只在不是提问/生活服务语境时使用。
+// 覆盖线上已确认、但词库/强规则认不出的真实投放句；不给单独普通词放行。
+function adLearningHardPattern(text) {
+	const source = String(text || '').trim();
+	if (!source) return '';
+	const amount = AD_LEARNING_BODY_AMOUNT_RE.test(source);
+	const strongWords = new Set((source.match(new RegExp(AD_LEARNING_BODY_STRONG_CUE_RE.source, 'gi')) || []).map((word) => word.toLowerCase()));
+	if (amount && strongWords.size >= 1) return '金额与强招揽词同现';
+	if (strongWords.size >= 2) return '多个强招揽词同现';
+	if (/(?:招代理|招募代理|代理招商|代理加盟)/.test(source)
+		&& (/(?:专属|文案|一条龙|加我|联系|详情|高佣|佣金|日结|兼职|赚钱)/.test(source))) return '招代理招揽话术';
+	if (/(?:下款|放款)/.test(source) && /(?:出|接|做|办理|提供|渠道|实时|秒|包)/.test(source)) return '下款/放款招揽';
+	if (/(?:解除|解封|解开|接除)/.test(source) && /(?:屏蔽|封禁|限制)/.test(source)
+		&& /(?:频道|群组|群|账号)/.test(source)) return '解封频道/群组服务';
+	if (/(?:暗号|口令)/.test(source) && /(?:专属|惊喜|福利|红包|领取|每天送|每天|送)/.test(source)) return '暗号/专属投放话术';
+	if (/当托/.test(source) && /(?:直播间|直播|一轮|一场|给\s*\d)/.test(source)) return '直播间当托招揽';
+	if (/(?:收资|收号|收量|收粉|收卡)/.test(source)
+		&& /(?:高价|大量|长期|秒结|日结|一天|每天|上号|联系|私聊|详情|\d+\s*[千万元块])/.test(source)) return '收号/收资招揽';
+	const businessHits = countAdKeywordHits(source, AD_BUSINESS_KEYWORDS);
+	if (businessHits.length && /(?:专业|承接|办理|提供|长期|大量|高价|低价|出售|收购|接单|业务|服务)/.test(source)) return '业务招揽与行业词同现';
+	return '';
+}
+
+function adLearningTemplateConfirmed(norm, crossUsers) {
+	const text = String(norm || '').trim();
+	if (text.length < 6) return false;
+	const botCount = countMentionedBots(text);
+	if (botCount >= 2) return true;
+	if (botCount === 1) return false;
+	const mentions = (text.match(/@[A-Za-z0-9_]{4,}/g) || []).map((item) => item.toLowerCase());
+	const distinctMentions = new Set(mentions).size;
+	const hasMention = distinctMentions > 0;
+	const amount = AD_LEARNING_BODY_AMOUNT_RE.test(text);
+	const cue = AD_LEARNING_BODY_CUE_RE.test(text);
+	const strongCue = AD_LEARNING_BODY_STRONG_CUE_RE.test(text);
+	const symmetric = AD_SYMMETRIC_EMOJI_RE.test(text);
+	const emojiBurst = (text.match(/\p{Extended_Pictographic}/gu) || []).length >= 4;
+	const question = AD_LEARNING_BODY_QUESTION_RE.test(text);
+	const normalLife = AD_LEARNING_BODY_NORMAL_LIFE_RE.test(text);
+	const cueWords = new Set((text.match(new RegExp(AD_LEARNING_BODY_CUE_RE.source, 'gi')) || []).map((word) => word.toLowerCase()));
+	// 跨目标重复只做加强项，不能单独把「今天天气不错」这类普通短句当模板；
+	// 正常提问 / 生活服务语境即使多人重复也不学。
+	if (Number(crossUsers) >= 2) {
+		if (question || normalLife) return false;
+		return text.length >= 8 && (amount || strongCue || cueWords.size >= 2 || symmetric || emojiBurst || distinctMentions >= 2);
+	}
+	if ((symmetric || emojiBurst) && hasMention) return true;
+	if (symmetric && text.length >= 12) return true;
+	if (distinctMentions >= 2 && (amount || cue)) return true;
+	// 多个不同招揽词同现（如「暗号 + 专属 + 惊喜」）已具备明显投放话术特征；
+	// 提问 / 生活服务语境不走这一条，避免把普通聊天当模板学习。
+	if (!question && !normalLife && cueWords.size >= 3 && text.length >= 8) return true;
+	return text.length >= 12 && hasMention && amount && cue;
+}
+
+// 返回 { code, detail } 或 null；纯同步，供正文学习与同款名单共用。
+function adLearningBodySignal(evaluation, rawText, options = {}) {
+	const source = String(rawText ?? '').trim();
+	if (!source) return null;
+	const norm = normalizeAdFingerprintValue(source);
+	if (!norm) return null;
+	const scoped = adExemptScopedText(source);
+	const contextExempt = scoped?.exempt === true;
+	const probe = contextExempt ? source : (scoped?.text ?? source);
+	const question = AD_LEARNING_BODY_QUESTION_RE.test(source);
+	const interrogative = AD_LEARNING_BODY_INTERROGATIVE_RE.test(source);
+	const normalLife = AD_LEARNING_BODY_NORMAL_LIFE_RE.test(source);
+	const hardPattern = adLearningHardPattern(source);
+	// 技术语境豁免不能把「招代理 / 下款 / 解封频道」这类明确投放话术一起放过：
+	// 只允许硬话术兜底命中；普通技术讨论（节点订阅、代理配置）仍在这里直接拒绝。
+	if (contextExempt) {
+		if (hardPattern && !interrogative && !normalLife) return { code: 'hard_pattern', detail: '正文' + hardPattern };
+		return null;
+	}
+	const view = { ...(evaluation || {}), profileOkActive: false };
+	// 1) 正文 AI 已给出具体广告类型（异步回填的 bodyJudge）。
+	const judgeType = adBehaviorBodyJudgeType(view.bodyJudge);
+	if (judgeType) {
+		return { code: 'body_ai', detail: '正文 AI 判定：' + judgeType + '（置信度 ' + Number(view.bodyJudge.confidence).toFixed(2) + '）' };
+	}
+	// 1b) 明确投放话术兜底（金额+强招揽词、多个强招揽词、招代理/下款/解封/暗号/当托/收号等）。
+	// 提问 / 生活服务语境不走这一条，避免把普通聊天当广告正文学习。
+	if (hardPattern && !interrogative && !normalLife) {
+		return { code: 'hard_pattern', detail: '正文' + hardPattern };
+	}
+	// 2) 广告分类硬词：命中 hard 且 (severity>=4 或 >=2 个 hard 词)，同时必须有招揽/交易
+	// 或至少两个硬分类命中；单纯讨论「贷款下款」「博彩害人」属于正常聊天，不能学成广告。
+	const tx = classifyAdTaxonomy(probe);
+	if (tx.hard && (Number(tx.severity) >= AD_TAXONOMY_HARD_SEVERITY || Number(tx.hardCount) >= 2)
+		&& !interrogative && !normalLife
+		&& (hasAdExplicitPromotion(probe) || Number(tx.hardCount) >= 2 || countAdKeywordHits(probe, AD_TRADE_VERBS).length > 0)) {
+		const labels = (tx.labels && tx.labels.length ? tx.labels : tx.categories || []).slice(0, 2).join('/');
+		return { code: 'taxonomy', detail: '正文广告分类硬词' + (labels ? '（' + labels + '）' : '') };
+	}
+	// 3) 招揽词 + 行业词同现。同一个词同时出现在两张表（如「代收」）不算两类证据。
+	const trade = countAdKeywordHits(probe, AD_TRADE_VERBS);
+	const business = countAdKeywordHits(probe, AD_BUSINESS_KEYWORDS);
+	const sameWordOnly = trade.length && business.length
+		&& (trade.every((word) => business.includes(word)) || business.every((word) => trade.includes(word)));
+	const solicit = scoreAdMoneySolicit(probe);
+	if (trade.length && business.length && !sameWordOnly && !(normalLife && !tx.hard && !solicit) && !interrogative) {
+		return { code: 'trade_business', detail: '正文招揽词「' + trade[0] + '」与行业词「' + business[0] + '」同现' };
+	}
+	if (solicit && !interrogative && !normalLife) return { code: 'money_solicit', detail: '正文' + String(solicit.reason || '金额招揽') };
+	if (hasAdCharSplitObfuscation(probe)) return { code: 'obfuscated', detail: '正文逐字分隔混淆' };
+	// 4) 宽进强规则必须排除正常提问/生活服务语境（模型复核之前不能直接当学习证据）。
+	const strong = detectStrongAdRule(source);
+	if (strong?.hit) {
+		const lifeGuard = normalLife && !tx.hard && !solicit && !AD_LEARNING_BODY_AMOUNT_RE.test(source);
+		if (!question && !lifeGuard) return { code: 'strong_rule', detail: '强广告规则：' + String(strong.reason || strong.type || '命中') };
+	}
+	// 5) 指纹库：非单词强指纹落在 text 位置或值逐字锚定正文。
+	const hits = Array.isArray(view.fingerprintHits) ? view.fingerprintHits : [];
+	for (const hit of hits) {
+		if (!hit || hit.singleWord === true || Number(hit.weight) < AD_FINGERPRINT_BAN_WEIGHT) continue;
+		const pos = Array.isArray(hit.positions) ? hit.positions : [];
+		if (pos.includes('text') || adBehaviorAnchored(hit.value, source)) {
+			return { code: 'fingerprint', detail: '正文指纹库命中（' + String(hit.value || hit.type || '强指纹').slice(0, 40) + '）' };
+		}
+	}
+	// 6) AI 样本库：相似度过线 + 样本原文锚定正文。
+	const sampleText = adBehaviorAiSampleText(view);
+	if (sampleText && Number(view.aiSimilarity) >= 0.6 && adBehaviorAnchored(sampleText, source)) {
+		return { code: 'ai_sample', detail: 'AI 广告样本库命中并锚定正文（相似度 ' + Number(view.aiSimilarity).toFixed(3) + '）' };
+	}
+	// 7) 第⑥层深度 AI：采信线以上 + 特征逐字锚定正文。
+	const answer = adBehaviorDeepAiAnswer(view);
+	if (answer && answer.ad === true && answer.skipped !== true && answer.confidenceGiven !== false
+		&& Number(answer.confidence) >= AD_LLM_CONF) {
+		const features = Array.isArray(answer.features) ? answer.features : [];
+		for (const feature of features) {
+			const value = typeof feature === 'string' ? feature : (feature?.value || '');
+			if (value && adBehaviorAnchored(value, source)) {
+				return { code: 'deep_ai', detail: '第⑥层深度 AI 特征锚定正文（' + String(value).slice(0, 24) + '）' };
+			}
+		}
+	}
+	// 8) 判定链已给正文位置记了强证据（grade >= 6）；提问/生活服务语境不能只凭宽进规则学习。
+	const textSlot = view.positionEvidence?.text;
+	if (textSlot && !textSlot.exempt && Number(textSlot.grade) >= AD_POSITION_STRONG_GRADE && !question && !normalLife) {
+		return { code: 'position_text', detail: '正文位置证据强命中（' + Number(textSlot.grade) + ' 分）' };
+	}
+	// 9) 投放模板：必须有金额/广告招揽词/对称 emoji/多账号等佐证，不能只凭一个 @handle。
+	if (adLearningTemplateConfirmed(norm, Number(options.crossUsers) || 0)) {
+		return { code: 'template', detail: '正文具备投放模板特征' };
+	}
+	return null;
+}
+
+async function adLearningConfirmedText(env, evaluation, raw, options = {}) {
+	const source = String(raw ?? '').trim();
+	if (!source) return { confirmed: false, text: '', code: '', detail: '' };
+	const counts = options.crossUserCounts;
+	const crossUsersFor = (value) => {
+		const key = String(value ?? '').trim();
+		if (counts instanceof Map) return Number(counts.get(key)) || 0;
+		if (counts && typeof counts === 'object') {
+			const hit = counts[key] ?? counts[normalizeAdFingerprintValue(key)];
+			if (hit != null) return Number(hit) || 0;
+		}
+		return Number(options.crossUsers) || 0;
+	};
+	const lines = source.split(/\n+/).map((line) => line.trim()).filter(Boolean);
+	const confirmedLines = [];
+	let lastSignal = null;
+	if (lines.length > 1) {
+		for (const line of lines) {
+			if (normalizeAdFingerprintValue(line).length < 4) continue;
+			const signal = adLearningBodySignal(evaluation, line, { ...options, crossUsers: crossUsersFor(line) });
+			if (signal) { confirmedLines.push(line); lastSignal = signal; }
+		}
+	}
+	if (confirmedLines.length) {
+		return { confirmed: true, text: confirmedLines.join('\n'), code: lastSignal.code, detail: lastSignal.detail, lines: confirmedLines };
+	}
+	let signal = adLearningBodySignal(evaluation, source, { ...options, crossUsers: crossUsersFor(source) });
+	if (!signal && env?.DB && options.checkBodyJudgeRecord !== false) {
+		const record = await readAdBodyJudgeRecordForText(env, source);
+		const judgeType = adBehaviorBodyJudgeType(record);
+		if (judgeType) signal = { code: 'body_ai_record', detail: '正文 AI 判定：' + judgeType };
+	}
+	if (!signal) return { confirmed: false, text: '', code: '', detail: '' };
+	const kept = lines.length > 1
+		? lines.filter((line) => !/^(?:签到|打卡|收到|在吗|冒泡|你好|您好|早上好|晚上好|大家好|来了|谢谢|好的|好|ok|okay)[\s!！。.]*$/i.test(normalizeAdFingerprintValue(line)))
+		: lines;
+	// 整段只由寒暄组成时宁可放弃，也不能把「你好 / 在吗 / 签到」当广告正文学进去。
+	if (!kept.length) return { confirmed: false, text: '', code: '', detail: '' };
+	return { confirmed: true, text: kept.join('\n'), code: signal.code, detail: signal.detail, lines: kept };
+}
+
+// 第一主人手动指令的学习正文：只保留能确认是广告内容的段落。
 // 缓存里是该用户最近 5 条发言，可能混有「你好」「在吗」这类正常寒暄；
-// 人工判定的是「这个人是广告用户」，但不能把正常寒暄学成广告指纹。
-// 判据与投放模板一致：词库有广告词，或正文是投放模板（@推广号 / >=2 bot）。
+// 正常聊天不学，广告段才保留；判据见 adLearningBodySignal。
 function adLearningBodyText(raw, options = {}) {
 	const source = String(raw || '').trim();
 	if (!source) return '';
-	// 判定链已经给正文记了广告证据（positionEvidence.text.grade >= 6）→ 整段可信。
-	if (options.wholeTextTrusted === true) return source;
-	const evidence = (value) => {
-		const norm = normalizeAdFingerprintValue(value);
-		return isAdBearingText(norm) || isTemplateAdText(norm, 0);
-	};
 	const lines = source.split(/\n+/).map((line) => line.trim()).filter(Boolean);
-	// 缓存里同时有广告和正常发言时，只学有词库/模板证据的段。
-	const hits = lines.filter(evidence);
-	if (hits.length) return hits.join('\n');
-	// 一条词库证据都没有：人工判定为广告用户，词库 0 分的正文仍必须学。
-	// 只排除明显的日常寒暄（签到/打卡/你好/收到）和不足 6 字的短句。
-	const keepLine = (line) => {
-		const norm = normalizeAdFingerprintValue(line);
-		if (!norm || norm.length < 6) return false;
-		return !/^(签到|打卡|收到|在吗|冒泡|你好|您好|早上好|晚上好|大家好|来了|谢谢|好的|好|ok|okay)[\s!！。.]*$/i.test(norm);
-	};
-	return lines.filter(keepLine).join('\n');
+	if (lines.length > 1) {
+		const hits = lines.filter((line) => normalizeAdFingerprintValue(line).length >= 4
+			&& adLearningBodySignal(null, line, options));
+		if (hits.length) return hits.join('\n');
+	}
+	if (!adLearningBodySignal(null, source, options)) return '';
+	const kept = lines.length > 1
+		? lines.filter((line) => !/^(?:签到|打卡|收到|在吗|冒泡|你好|您好|早上好|晚上好|大家好|来了|谢谢|好的|好|ok|okay)[\s!！。.]*$/i.test(normalizeAdFingerprintValue(line)))
+		: lines;
+	return kept.join('\n');
 }
 
 function adReviewNameLearningFields(snapshot,evaluation={}) {
@@ -16788,7 +17029,7 @@ async function runAdContentReviewSingle(env,id,options={}) {
 				if(Number(updated?.meta?.changes)!==1){const error=new Error('学习现场已变化，停止本次写入');error.code='learning_lease_lost';throw error;}
 			};
 			const learning=await learnAdOperatorSnapshot(env,row.user_id,invocation,{source:progress.source,createdBy:progress.createdBy,
-				reviewId:id,progress,checkpoint,profile:options.operatorProfile||adReviewBatchProfile(row)});
+				reviewId:id,progress,checkpoint,crossUserCounts:progress.crossUserCounts,profile:options.operatorProfile||adReviewBatchProfile(row)});
 			// 【2026-11-14】是否算学完，只看会真正卡住流程的失败项（见 adOperatorLearningComplete）。
 			const complete=adOperatorLearningComplete(learning);
 			learning.automaticPending=!complete;
@@ -18025,6 +18266,7 @@ async function recordSpamText(env, repliedMsg, options = {}) {
 	const norm = String(key.norm);
 	// 与已处置名单同一道短文案门槛：不到 6 个字不记，防止「你好」「在吗」误伤。
 	if (norm.length < 6) return { ok: false, reason: '正文不足 6 字', norm };
+	if (!(await ensureAdSpamTextsTable(env))) return { ok: false, reason: '名单表初始化失败', norm };
 	// 模板资格闸（2026-10-17）：正文自身没有广告证据 → 不进同款直封名单。
 	// 名单就是模板，口径与 findLinkedSpamTargets 完全一致：不查词表，只看正文分。
 	// 挡的是「节点订阅链接」这类长技术词（能过 6 字门槛，但正文自身 0 分）。
@@ -18040,10 +18282,23 @@ async function recordSpamText(env, repliedMsg, options = {}) {
 	// 判定权在主人手上，程序无法判断「这句话是不是广告」，任何二次否决都会让同款直封失效。
 	// trusted 路径只保留 buildModerationTextKey 的取文失败与 6 字门槛；
 	// 自动路径（trusted 未传）仍走广告证据闸，保持原行为。
-	if (options?.trusted !== true && !isAdBearingText(norm) && !isTemplateAdText(norm, options?.crossUsers)) {
+	// 【2026-12-20 收紧】第一主人手判账号是广告号，但缓存里可能混着正常聊天；
+	// trusted 路径也必须通过 adLearningConfirmedText（或调用方传入的已确认正文段），
+	// 否则「今天天气不错 / 节点订阅链接」会被写进同款直封名单，误封正常用户。
+	if (options?.trusted === true) {
+		const confirmed = Array.isArray(options?.confirmedTexts)
+			? options.confirmedTexts.map((value) => normalizeAdFingerprintValue(value)).filter(Boolean)
+			: [];
+		if (!confirmed.includes(norm)) {
+			const gate = await adLearningConfirmedText(env, options?.evaluation || null, norm, {
+				crossUsers: options?.crossUsers,
+				checkBodyJudgeRecord: options?.checkBodyJudgeRecord
+			});
+			if (!gate?.confirmed) return { ok: false, reason: '正文未确认是广告内容；正常聊天不收录', norm };
+		}
+	} else if (!isAdBearingText(norm) && !isTemplateAdText(norm, options?.crossUsers)) {
 		return { ok: false, reason: '正文没有可识别的广告证据；账号资料/头像/语义特征已学习', norm };
 	}
-	if (!(await ensureAdSpamTextsTable(env))) return { ok: false, reason: '名单表初始化失败', norm };
 	const now = Date.now();
 	try {
 		await env.DB.prepare(
@@ -18070,7 +18325,8 @@ async function recordSpamText(env, repliedMsg, options = {}) {
 // 两者与内部读取的缓存列表合并去重 —— /ban 群内路径的缓存会被清扫删掉，正文必须提前取好。
 // templateCounts：Map<正文, 发过它的不同目标数>，批量入口用 collectCrossUserTemplateCounts 算好后传入。
 // 传了就启用「投放模板」旁路（见 isTemplateAdText），不传则完全走原闸门。
-async function learnSpamTextsFromCache(env, userId, { seeds = null, cached: preloaded = null, templateCounts = null, trusted = false } = {}) {
+async function learnSpamTextsFromCache(env, userId, { seeds = null, cached: preloaded = null, templateCounts = null, trusted = false,
+	confirmedTexts = null, evaluation = null } = {}) {
 	const cached = Array.isArray(preloaded) ? preloaded : await loadRecentUserAdTextList(env, userId);
 	const merged = [];
 	const seen = new Set();
@@ -18085,6 +18341,8 @@ async function learnSpamTextsFromCache(env, userId, { seeds = null, cached: prel
 		const r = await recordSpamText(env, { text }, {
 			prune: false,
 			trusted,
+			confirmedTexts,
+			evaluation,
 			crossUsers: templateCounts instanceof Map ? (Number(templateCounts.get(text)) || 0) : 0
 		});
 		if (r.ok) out.added += 1;
@@ -18310,6 +18568,19 @@ function collectCrossUserTemplateCounts(textLists) {
 	return counts;
 }
 
+// 把整批的跨目标重复计数收窄成当前目标自己的正文计数，随学习现场持久化，
+// 供 learnAdOperatorSnapshot 的正文门槛按段判断模板。
+function crossUserCountsForTexts(templateCounts, texts) {
+	const out = {};
+	if (!(templateCounts instanceof Map)) return out;
+	for (const raw of Array.isArray(texts) ? texts : []) {
+		const text = String(raw || '').trim();
+		if (!text || Object.prototype.hasOwnProperty.call(out, text)) continue;
+		out[text] = Number(templateCounts.get(text)) || 0;
+	}
+	return out;
+}
+
 // 正文骨架只提供正文位置的证据，不走同款直封或引用重发的处置通道。
 // 主人判干净后长期保留纠错墓碑，自动学习不能靠时间过期把它加回来；
 // 只有第一主人明确再次判广告的人工学习入口可以重新启用。
@@ -18504,8 +18775,19 @@ async function findLinkedSpamTargets(env, textKey, excludeUserId, options = {}) 
 	// 【2026-11-15 主人口径·最终】第一主人手动 /spam 的正文直接当模板反查，
 	// 不再因豁免词拒收；只跳过「签到」这类明显正常短句。
 	if (options.trusted === true) {
-		if (isObviouslyNormalChatText(textKey?.norm)) {
-			console.log('[同款连带] 正文为明显正常短句（' + String(textKey?.norm || '').slice(0, 40) + '），跳过反查');
+		const confirmed = Array.isArray(options.confirmedTexts)
+			? options.confirmedTexts.map((value) => normalizeAdFingerprintValue(value)).filter(Boolean)
+			: [];
+		let allowed = confirmed.includes(normalizeAdFingerprintValue(textKey?.norm));
+		if (!allowed) {
+			const gate = await adLearningConfirmedText(env, options.evaluation || null, textKey?.norm, {
+				crossUsers: options.crossUsers,
+				checkBodyJudgeRecord: options.checkBodyJudgeRecord
+			});
+			allowed = gate?.confirmed === true;
+		}
+		if (!allowed) {
+			console.log('[同款连带] 正文未确认是广告内容（' + String(textKey?.norm || '').slice(0, 40) + '），跳过反查');
 			return { targets: [], truncated: 0, overflowIds: [] };
 		}
 	} else if (!isAdBearingText(textKey?.norm) && !isTemplateAdText(textKey?.norm, 0)) {
@@ -18936,7 +19218,19 @@ async function recordHandledAdText(env, rawText, options = {}) {
 	// 【2026-11-14 补模板旁路】与 recordSpamText / findLinkedSpamTargets 对齐：
 	// 线上投放诱饵「@bot1 @bot2 @bot3」词库 0 分，但它是三连 @ 推广号（判据②），
 	// 不放开就永远进不了重发名单 —— 主人 /spam 过后同款再发照样不删。
-	if (!isAdBearingText(norm) && !isTemplateAdText(norm, options?.crossUsers)) return;
+	// 第一主人手动路径（trusted）必须通过广告正文确认，避免把正常聊天写进无条件删消息名单。
+	if (options?.trusted === true) {
+		const confirmed = Array.isArray(options?.confirmedTexts)
+			? options.confirmedTexts.map((value) => normalizeAdFingerprintValue(value)).filter(Boolean)
+			: [];
+		if (!confirmed.includes(norm)) {
+			const gate = await adLearningConfirmedText(env, options?.evaluation || null, norm, {
+				crossUsers: options?.crossUsers,
+				checkBodyJudgeRecord: options?.checkBodyJudgeRecord
+			});
+			if (!gate?.confirmed) return;
+		}
+	} else if (!isAdBearingText(norm) && !isTemplateAdText(norm, options?.crossUsers)) return;
 	try {
 		const now = Date.now();
 		const list = await loadHandledAdTexts(env);
@@ -22182,7 +22476,8 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 				// /spam <ID> 一行都没有 → 同款直封永不触发。这里把缓存里的发言逐条写进名单。
 				// 只收第一主人：与回复式 /spam 同一道门（副主人不写）。
 				if (isPrimaryOwner(operatorId)) {
-					const spamTextLearn = await learnSpamTextsFromCache(env, valid[0], { cached: spamIdTextList, trusted: true });
+					const spamTextLearn = await learnSpamTextsFromCache(env, valid[0], { cached: spamIdTextList, trusted: true,
+						confirmedTexts: spamIdLearn?.confirmedBodyLines || [] });
 					const spamTextLearnLine = renderSpamTextLearnLine(spamTextLearn);
 					if (spamTextLearnLine) lines.push(spamTextLearnLine);
 				}
@@ -22238,10 +22533,20 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 					});
 					const templateCounts = collectCrossUserTemplateCounts(textLists);
 					for (const id of learnTargets) {
+						const textList = textLists.get(String(id)) || [];
+						const crossUserCounts = crossUserCountsForTexts(templateCounts, textList);
+						let learned = null;
+						try {
+							learned = await learnAdFromOperatorAction(env, id, null, {
+								source: 'spam', invocationMessage: message, createdBy: String(operatorId ?? ''),
+								text: textList.join('\n').slice(0, 1000), crossUserCounts
+							});
+						} catch (error) { console.error('[批量/spam学习] user=' + id + ':', error?.message || error); }
 						const one = await learnSpamTextsFromCache(env, id, {
-							cached: textLists.get(String(id)) || [],
+							cached: textList,
 							templateCounts,
-							trusted: true
+							trusted: true,
+							confirmedTexts: learned?.confirmedBodyLines || []
 						});
 						sum.added += one.added;
 						sum.total += one.total;
@@ -22416,7 +22721,9 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 			// 【为什么这一段同步、连带却后台】写入只有几条 D1 小 SQL，换来回执里「学没学到」可见；
 			// 而连带是 20 人 × 14 群的串行 HTTP，正是「/spam 回执很慢」的来源，必须挪到后台。
 			if (isPrimaryOwner(operatorId)) {
-				const spamTextLearn = await learnSpamTextsFromCache(env, repliedUserId, { seeds: [spamTextForLearn], trusted: true });
+				const spamConfirmedLines = spamLearnResult?.confirmedBodyLines || [];
+				const spamTextLearn = await learnSpamTextsFromCache(env, repliedUserId, { seeds: [spamTextForLearn], trusted: true,
+					confirmedTexts: spamConfirmedLines });
 				const spamTextLearnLine = renderSpamTextLearnLine(spamTextLearn);
 				if (spamTextLearnLine) lines.push(spamTextLearnLine);
 				// 与 buildModerationTextKey / spamTextForLearn 同口径：正文 + 清单 + 链接预览卡。
@@ -22425,7 +22732,7 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 					String(repliedMsg?.text ?? repliedMsg?.caption ?? extractAdChecklistText(repliedMsg) ?? '').trim(),
 					extractAdWebPageText(repliedMsg)
 				].filter(Boolean).join(' ').trim();
-				await recordHandledAdText(env, handledTextForLearn);
+				await recordHandledAdText(env, handledTextForLearn, { trusted: true, confirmedTexts: spamConfirmedLines });
 				// 连带处置整块移入 ctx.waitUntil：findLinkedSpamTargets 反查 + 受保护过滤 +
 				// enforceLinkedSpamTargets（串行 deleteMessage/addToBlacklist/banUserFromAllGroups）。
 				// 下面的函数体沿用原来的缩进层级（整块搬运，刻意不重排，减少 diff 出错面）。
@@ -22437,7 +22744,8 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 				const runLinkedSpam = async () => {
 				try {
 				if (linkedKey) {
-					const found = await findLinkedSpamTargets(env, linkedKey, repliedUserId, { trusted: true });
+					const found = await findLinkedSpamTargets(env, linkedKey, repliedUserId, { trusted: true,
+						confirmedTexts: spamLearnResult?.confirmedBodyLines || [] });
 					// 受保护角色（超管 / 任一配置群群主·管理员 / 主副主人）永不被连带封禁：入队前剔除。
 					if (found.targets.length) {
 						const kept = [];
@@ -23531,7 +23839,8 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 					const banTextSeeds = replyTarget?.text
 						? [String(replyTarget.text).trim()].filter(Boolean)
 						: banIdTextList;
-					const banTextLearn = await learnSpamTextsFromCache(env, valid[0], { seeds: banTextSeeds, trusted: true });
+					const banTextLearn = await learnSpamTextsFromCache(env, valid[0], { seeds: banTextSeeds, trusted: true,
+						confirmedTexts: manualLearn?.confirmedBodyLines || [] });
 					const banTextLearnLine = renderSpamTextLearnLine(banTextLearn);
 					if (banTextLearnLine) lines.push(banTextLearnLine);
 				}
@@ -23598,10 +23907,20 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 				});
 				const templateCounts = collectCrossUserTemplateCounts(textLists);
 				for (const id of learnTargets) {
+					const textList = textLists.get(String(id)) || [];
+					const crossUserCounts = crossUserCountsForTexts(templateCounts, textList);
+					let learned = null;
+					try {
+						learned = await learnAdFromOperatorAction(env, id, null, {
+							source: isSban ? 'sban' : 'manual', invocationMessage: message, createdBy: String(operatorId ?? ''),
+							text: textList.join('\n').slice(0, 1000), crossUserCounts
+						});
+					} catch (error) { console.error('[批量' + commandName + '学习] user=' + id + ':', error?.message || error); }
 					const one = await learnSpamTextsFromCache(env, id, {
-						cached: textLists.get(String(id)) || [],
+						cached: textList,
 						templateCounts,
-						trusted: true
+						trusted: true,
+						confirmedTexts: learned?.confirmedBodyLines || []
 					});
 					sum.added += one.added;
 					sum.total += one.total;
@@ -26474,6 +26793,8 @@ const DEFAULT_AD_FINGERPRINT_MIN_CONFIDENCE = 0.6;
 
 // 指纹直接封禁所需权重（低于此值只加分，不单独定罪）
 const AD_FINGERPRINT_BAN_WEIGHT = 0.8;
+// 弱指纹（昵称/西方英文名等普通用户也会有的特征）：权重低于此值只做弱计分，不给位置强证据、不定罪。
+const AD_FINGERPRINT_WEAK_WEIGHT = 0.4;
 // ===== 资料形状层 · 同模板批量号跨账号复用 =====
 // 形状命中【只加分、不定罪】：本项目的形状库没有「全库零误封测试」那道兜底，
 // 让它单独定罪等于新开一条零验证的封禁通道。加的分进既有阈值体系，
@@ -27684,7 +28005,7 @@ const AD_REPLY_LEARN_NEGATORS = [];
 // 读出库里的旧 username 行交给 markAdFingerprintFalsePositive 清理；
 // 但 matchAdFingerprints 会跳过它们、addAdFingerprint 也拒绝新写入。
 // 【'phone' · 2026-10-11 新增】名片广告的复用键，只比对名片里的手机号，不扫 haystack。
-const AD_FINGERPRINT_TYPES = ['keyword', 'domain', 'username', 'bio', 'phone'];
+const AD_FINGERPRINT_TYPES = ['keyword', 'domain', 'username', 'bio', 'phone', 'nickname'];
 
 // ===== 权限人 username 永不学习白名单（2026-09-10 主人下令）=====
 // 主人 / 副主人的 @handle 绝不允许进指纹库。
@@ -31906,6 +32227,20 @@ async function matchAdFingerprints(env, payload, options = {}) {
 			if (hits.length >= 8) break;
 			continue;
 		}
+		// nickname 型（昵称/西方英文名）只做【整名精确相等】匹配，绝不做子串匹配：
+		// 普通用户也会叫 Michael / Jason，子串匹配会误伤；整名相等且权重 0.3 只加 1 分，
+		// 不给位置强证据、不参与指纹单条封禁，只作组合佐证。
+		if (row.type === 'nickname') {
+			if (!texts.name || texts.name !== row.normalized) continue;
+			const looseKey = row.normalizedLoose || row.normalized;
+			if (seenLoose.has(looseKey)) continue;
+			seenLoose.add(looseKey);
+			hits.push({ ...row, positions: ['name'], exemptOverridePositions: [] });
+			if (row.weight > maxWeight) maxWeight = row.weight;
+			if (!row.singleWord && row.weight > nonSingleMaxWeight) nonSingleMaxWeight = row.weight;
+			if (hits.length >= 8) break;
+			continue;
+		}
 		let matched = false, positions = [], exemptOverridePositions = [];
 		if (row.type === 'domain') {
 			for (const domain of domains) {
@@ -31950,7 +32285,9 @@ async function matchAdFingerprints(env, payload, options = {}) {
 	} catch (error) {
 		console.error('[广告检测] 指纹命中计数失败:', error);
 	}
-	return { score: AD_FINGERPRINT_HIT_SCORE * Math.min(2, hits.length), hits, maxWeight, nonSingleMaxWeight };
+	return { score: Math.min(AD_FINGERPRINT_HIT_SCORE * 2, hits.reduce((sum, hit) =>
+		sum + (Number(hit.weight) < AD_FINGERPRINT_WEAK_WEIGHT ? 1 : AD_FINGERPRINT_HIT_SCORE), 0)),
+		hits, maxWeight, nonSingleMaxWeight };
 }
 
 // 从判定载荷里抽取可入库的指纹候选。
@@ -31966,7 +32303,7 @@ function extractAdFingerprintCandidates(payload, whitelistSet) {
 	// 原注释「放在提及扫描之前入库，避免被文本里的引流账号把上限占满」防的是
 	// username 内部互相挤占，没防到 keyword 跨类挤占，这里一并解决。
 	// username 配额恢复为 2：只学账号自身 handle，@提及扫描路径保持删除（#143 根因，永不恢复）。
-	const AD_FINGERPRINT_QUOTA = { keyword: 6, bio: 1, domain: 3, username: 2, phone: 1 };
+	const AD_FINGERPRINT_QUOTA = { keyword: 6, bio: 1, domain: 3, username: 2, phone: 1, nickname: 1 };
 	const push = (type, value, weight) => {
 		const normalized = normalizeAdFingerprintValue(value);
 		if (!normalized || normalized.length < 2) return;
@@ -32006,13 +32343,22 @@ function extractAdFingerprintCandidates(payload, whitelistSet) {
 
 	const name = String(payload?.name ?? '').trim();
 	if (name && (AD_SYMMETRIC_EMOJI_RE.test(name) || AD_NUMERIC_PREFIX_RE.test(name))) push('keyword', name, 1);
+	// 【资料卡昵称 / 西方英文名】只由第一主人手动判定写入弱指纹（weight 0.3）：
+	// 普通用户也会叫 Michael / Jason，整名相等只加 1 分、不给位置强证据、不参与单条封禁。
+	// 自动学习路径不带 payload.nickname，不受影响。
+	const nickname = String(payload?.nickname ?? '').trim();
+	if (nickname && nickname.length >= 2 && !isTelegramSlashCommand(nickname)) push('nickname', nickname, 0.3);
 
 	// 正文是斜杠命令时整体剔除，不参与任何抽取（短语截取、域名扫描都吃 combined）。
 	// 与下面「整段正文兜底」那道过滤同源：命令文本是操作指令而非广告内容，
 	// 只挡整段兜底不挡短语路径的话，`/ban 收购账号 联系我` 仍会截出 24 字片段入库。
 	const rawText = String(payload?.text ?? '').trim();
 	const textForLearning = isTelegramSlashCommand(rawText) ? '' : payload?.text;
-	const combined = [payload?.name, payload?.bio, textForLearning].filter(Boolean).join('\n');
+	const personalChat = payload?.personalChat && typeof payload.personalChat === 'object' ? payload.personalChat : null;
+	const profileLinks = Array.isArray(payload?.profileLinks) ? payload.profileLinks : [];
+	const personalText = [personalChat?.title, personalChat?.about, personalChat?.username].filter(Boolean).join('\n');
+	const profileLinkText = profileLinks.map((link) => [link?.title, link?.about, link?.handle].filter(Boolean).join(' ')).filter(Boolean).join('\n');
+	const combined = [payload?.name, payload?.bio, textForLearning, personalText, profileLinkText, payload?.customEmojiText].filter(Boolean).join('\n');
 	// 交易动词与业务关键词【两类】周边都截短语。
 	// 此前只截交易动词周边，于是「操逼赚钱，招探花9000一单，提供设备」这种一个交易动词都不命中的
 	// 正文抽不出任何候选，learnAdFingerprints 直接返回 no_candidate —— 线上表现为「指纹 +0」，
@@ -32053,7 +32399,7 @@ function extractAdFingerprintCandidates(payload, whitelistSet) {
 	const bio = String(payload?.bio ?? '').trim();
 	if (bio.length >= 6) push('bio', bio.slice(0, 200), 0.8);
 
-	for (const domain of extractAdDomains(combined)) {
+	for (const domain of extractAdDomains([payload?.name, payload?.bio, textForLearning, personalText, profileLinkText, payload?.customEmojiText].filter(Boolean).join('\n'))) {
 		// 平台自身域名绝不学习：t.me 之类一旦入库，任何人分享 Telegram 链接都会命中，
 		// 且它权重给满 1（单条即可定罪）。这道判断独立于用户白名单，不可被误删绕过。
 		if (isAdPlatformDomain(domain)) continue;
@@ -32069,8 +32415,8 @@ function extractAdFingerprintCandidates(payload, whitelistSet) {
 		push('username', '@' + selfUsername, 0.8);
 	}
 
-	// 配额之和恰为 12，slice 只是防御性兜底。
-	return candidates.slice(0, 12);
+	// 配额之和 14（keyword 6 + bio 1 + domain 3 + username 2 + phone 1 + nickname 1），slice 只是防御性兜底。
+	return candidates.slice(0, 16);
 }
 
 // 自动学习指纹。
@@ -32185,7 +32531,7 @@ function operatorSyntheticLearningMessage(invocation, targetUserId, options = {}
 async function learnAdFromOperatorAction(env, targetUserId, message, options = {}) {
 	const createdBy=String(options.createdBy||''),source=String(options.source||'manual');
 	const out={learned:0,sampleAdded:0,enriched:0,imageLearned:0,imageLearningFailedCount:0,
-		imageSimilarityPendingCount:0,avatars:0,badges:0,shapes:0,aiPromoted:0};
+		imageSimilarityPendingCount:0,avatars:0,badges:0,shapes:0,links:0,aiPromoted:0,confirmedBodyLines:[]};
 	if(!isPrimaryOwner(createdBy))return out;
 	const invocation=options.invocationMessage||(message&&isTelegramSlashCommand(message.text)?message:null);
 	const quotedSource=operatorQuotedLearningMessage(invocation,createdBy,targetUserId)
@@ -32199,7 +32545,8 @@ async function learnAdFromOperatorAction(env, targetUserId, message, options = {
 	try{
 		// 先落原始引用与授权，再开始采集；服务中断后队列与定时任务均能续接。
 		out.reviewId=await saveAdContentReview(env,quoted,{verdict:'pass',snapshot:{},operatorLearning:{
-			source,createdBy,invocation:{message_id:invocation.message_id,from:{id:createdBy},chat:invocation.chat,text:invocation.text},steps:{}
+			source,createdBy,crossUserCounts:options.crossUserCounts&&typeof options.crossUserCounts==='object'?options.crossUserCounts:null,
+			invocation:{message_id:invocation.message_id,from:{id:createdBy},chat:invocation.chat,text:invocation.text},steps:{}
 		}},{source:'operator',invocationId:invocation.message_id,operatorSource:source});
 		if(!out.reviewId)throw new Error('原始学习现场未能归档');
 		const result=await runAdContentReviewSingle(env,out.reviewId,{operatorProfile:options.profile});
@@ -32213,11 +32560,83 @@ async function learnAdFromOperatorAction(env, targetUserId, message, options = {
 	}
 }
 
+// 资料卡个人频道与关联链接：手动学习时把第一主人认定广告号挂的广告位记成案底。
+// 个人频道无条件记；其余链接只认判定链已加分 / 已有案底 / 标题简介自身有广告证据的，
+// 避免把广告号顺手挂着的正常频道也连坐成广告位。
+function adLearningPersonalChat(profile, targetIsBot) {
+	if (targetIsBot || !profile || typeof profile !== 'object') return null;
+	const raw = profile.personalChat;
+	if (!raw || typeof raw !== 'object') return null;
+	const id = String(raw.id || '').trim();
+	const username = String(raw.username || '').replace(/^@+/, '').trim();
+	const title = String(raw.title || '').trim();
+	const about = String(raw.about || '').trim();
+	if (!id && !username && !title) return null;
+	return { id, type: String(raw.type || 'channel'), username, title, about };
+}
+
+function adLearningProfileLinks(collected, profile, targetIsBot) {
+	if (targetIsBot) return [];
+	const links = [];
+	const seen = new Set();
+	const add = (raw) => {
+		if (!raw || typeof raw !== 'object') return;
+		const handle = String(raw.handle || raw.username || '').replace(/^@+/, '').trim();
+		if (!handle) return;
+		const key = handle.toLowerCase();
+		if (seen.has(key)) return;
+		seen.add(key);
+		links.push({
+			handle,
+			kind: String(raw.kind || raw.type || 'unknown'),
+			title: String(raw.title || '').slice(0, 200),
+			about: String(raw.about || '').slice(0, 600),
+			adKnown: raw.adKnown === true,
+			adConfirmed: raw.adConfirmed === true,
+			adContent: Array.isArray(raw.adContent) ? raw.adContent.slice(0, 4).map((item) => String(item || '')).filter(Boolean) : [],
+			lookupFailed: raw.lookupFailed === true,
+			personal: raw.personal === true
+		});
+	};
+	const snapshotLinks = collected?.evaluation?.snapshot?.profileLinks;
+	const snapshotList = Array.isArray(snapshotLinks) ? snapshotLinks : [];
+	const personal = adLearningPersonalChat(profile, targetIsBot);
+	if (personal) {
+		// 个人频道优先入列并带 personal 标记：快筛/链接解析可能只留下一个空 handle，
+		// 先放 snapshot 链接会把真正的个人频道记录挡在去重外，导致 ad_confirmed 落不上。
+		const handle = personal.username || personal.id;
+		const same = snapshotList.find((link) => {
+			const snapHandle = String(link?.handle || link?.username || '').replace(/^@+/, '').trim().toLowerCase();
+			return snapHandle && snapHandle === String(handle).toLowerCase();
+		});
+		add({ handle, kind: personal.type || same?.kind || 'channel', title: personal.title || same?.title || '',
+			about: personal.about || same?.about || '', personal: true });
+	}
+	for (const link of snapshotList) add(link);
+	return links;
+}
+
+function adLearningLinkAdEvidence(link) {
+	if (!link || link.lookupFailed) return false;
+	if (link.personal === true) return true;
+	const kind = String(link.kind || '');
+	if (!['channel', 'supergroup', 'group', 'bot'].includes(kind)) return false;
+	if (link.adKnown || link.adConfirmed) return true;
+	if (Array.isArray(link.adContent) && link.adContent.length) return true;
+	const title = String(link.title || '');
+	const about = String(link.about || '');
+	if (about && AD_EXEMPT_CANCEL_RE.test(about)) return true;
+	if (countAdKeywordHits(title, AD_GOODS_SLOT_KEYWORDS).length >= 2) return true;
+	const handle = String(link.handle || '');
+	if (AD_BURNER_CHANNEL_HANDLE_RE.test(handle)) return true;
+	return false;
+}
+
 async function learnAdOperatorSnapshot(env, targetUserId, message, options = {}) {
 	const source = String(options.source || 'manual');
 	const createdBy = String(options.createdBy || '');
 	const out = { learned: 0, sampleAdded: 0, enriched: 0, imageLearned: 0, imageLearningFailedCount: 0,
-		imageSimilarityPendingCount: 0, avatars: 0, badges: 0, shapes: 0, aiPromoted: 0 };
+		imageSimilarityPendingCount: 0, avatars: 0, badges: 0, shapes: 0, links: 0, aiPromoted: 0 };
 	// 【学习只限第一主人】（2026-10-24 主人定）：「学习规则是第一主人的权限 任何人都没权限」。
 	// 副主人 / 超管 / 群管理员的 /ban /spam /sban 照常封人，只是一个特征都不学。
 	// 卡在这里而不是各调用点：单条、引用、批量四个调用点全经过这一处，漏不掉；
@@ -32253,24 +32672,54 @@ async function learnAdOperatorSnapshot(env, targetUserId, message, options = {})
 			out.learningError='资料补充查询失败；已学习上报正文，素材在后台继续核验';
 		}
 		const targetIsBot = quoted.from?.is_bot === true;
-		// 人工判定只学有广告证据的正文段落；正常寒暄不学。
-		// 判定链已给正文记了广告证据（grade >= 6）时整段可信，否则只保留有词库/模板证据的段。
-		// 【2026-11-15 主人口径·最终】第一主人手动判定即广告：整段正文全部学习；
-		// 唯一跳过「签到 / 今天天气不错」这类明显正常短句（主人不会拿签到去 spam）。
+		const mediaSource = quoted;
+		const quotedVisibleEmoji = extractAdCustomEmojiVisibleText(mediaSource);
+		const verifiedBodyEmojiIds = new Set((Array.isArray(collected.materials?.emojiRows) ? collected.materials.emojiRows : [])
+			.filter((item) => item?.verifiedAd && isVerifiedAdMediaRow(item.row) && item.fileUniqueId && item.fileId)
+			.map((item) => String(item.id || '')));
+		const hasVerifiedBodyEmoji = [...quotedVisibleEmoji.keys()].some((id) => verifiedBodyEmojiIds.has(String(id)));
+		// 第一主人手判的是「这个账号是广告号」，正文仍需独立确认是广告内容才学：
+		// 缓存里可能混着正常聊天，正文一旦学错会进指纹 / 语义样本 / 同款直封名单。
 		const rawSnapshotText = String(collected.evaluation.snapshot.text || '');
-		const text = isObviouslyNormalChatText(rawSnapshotText)
-			? ''
-			: adLearningBodyText(rawSnapshotText, { wholeTextTrusted: true });
+		const crossUserCounts = options.crossUserCounts && typeof options.crossUserCounts === 'object'
+			? options.crossUserCounts
+			: (options.progress?.crossUserCounts && typeof options.progress.crossUserCounts === 'object' ? options.progress.crossUserCounts : null);
+		// 正文确认依赖判定链证据；资料采集失败时先跑过一次的否定结论不能锁死恢复后的复判，
+		// 所以步骤键带上采集完成度 / 正文位置分 / 正文 AI 类型等证据状态。
+		const bodyEvidenceKey = [
+			rawSnapshotText,
+			collected.evaluation.globalDrill?.complete === true ? '1' : '0',
+			Number(collected.evaluation.positionEvidence?.text?.grade) || 0,
+			adBehaviorBodyJudgeType(collected.evaluation.bodyJudge) || '',
+			Array.isArray(collected.evaluation.fingerprintHits) ? collected.evaluation.fingerprintHits.length : 0
+		].join('|');
+		const bodyGate = await step('body_gate:'+adTextHash(bodyEvidenceKey), async () => {
+			let res = await adLearningConfirmedText(env, collected.evaluation, rawSnapshotText, { crossUserCounts });
+			// 正文里的自定义表情已被独立核验为广告素材时，含该表情的正文（如「点⚔️查」）
+			// 也属于广告正文；仍过滤纯寒暄行，避免把「你好」当正文学习。
+			if (!res?.confirmed && hasVerifiedBodyEmoji && rawSnapshotText.trim()) {
+				const kept = rawSnapshotText.split(/\n+/).map((line) => line.trim()).filter(Boolean)
+					.filter((line) => !/^(?:签到|打卡|收到|在吗|冒泡|你好|您好|早上好|晚上好|大家好|来了|谢谢|好的|好|ok|okay)[\s!！。.]*$/i.test(normalizeAdFingerprintValue(line)));
+				if (kept.length) res = { confirmed: true, text: kept.join('\n'), code: 'body_emoji', detail: '正文自定义表情已核实为广告素材' };
+			}
+			return { ok: true, confirmed: res?.confirmed === true, text: String(res?.text || ''),
+				code: String(res?.code || ''), detail: String(res?.detail || '') };
+		});
+		const bodyConfirmed = bodyGate?.confirmed === true;
+		const text = bodyConfirmed ? String(bodyGate.text || '') : '';
+		out.bodyConfirmed = bodyConfirmed;
+		out.bodySignal = String(bodyGate?.code || '');
+		out.confirmedBodyLines = text
+			? [...new Set(text.split(/\n+/).map((line) => normalizeAdFingerprintValue(line)).filter(Boolean))].slice(0, 12)
+			: [];
 		const profile = collected.profile;
 		out.snapshot=collected.evaluation.snapshot;
 		out.collectionComplete=collected.evaluation.globalDrill.complete;
 		out.dynamicProgress=collected.evaluation.contentReviewProgress===true;
 		out.collectionMissing=collected.evaluation.drillIncomplete||[];
 		await checkpoint(collected.evaluation);
-		// 【2026-11-24 主人口径】第一主人手动判定即广告：正文与资料卡全部字段一并学习。
-		// 上一版（2026-11-15）为了让同款只认正文，把昵称 / 用户名 / 简介置空，
-		// 广告号换套正文就能重新投放，资料卡一条特征都没沉淀。主人已明确
-		// 「误封没关系，第一主人会自行安排解封」，学习端不再用广告证据门槛自筛。
+		// 【2026-11-24 主人口径】第一主人手动判定即广告：资料卡全部字段一并学习。
+		// 昵称 / 用户名 / 简介 / 个人频道 / 关联链接 / 会员标 / 头像都沉淀；正文只学上面已确认的广告段。
 		// 唯一保留的硬保护是【权限人 username 白名单】（containsAdProtectedUsername）：
 		// 主人 / 副主人 handle 永不入库，否则广告号艾特主人一次就会让所有人艾特主人被秒封。
 		// 投放 bot 仍不学资料卡 —— 它是工具账号，昵称头像不是广告用户特征。
@@ -32282,6 +32731,14 @@ async function learnAdOperatorSnapshot(env, targetUserId, message, options = {})
 				username: containsAdProtectedUsername(String(profile.username || '')) ? '' : String(profile.username || '')
 			};
 		const learningBio = targetIsBot ? '' : String(profile.bio || '');
+		const personalChat = adLearningPersonalChat(profile, targetIsBot);
+		const profileLinks = adLearningProfileLinks(collected, profile, targetIsBot);
+		const scoredLinkSet = new Set((Array.isArray(collected.evaluation.snapshot.scoredLinks) ? collected.evaluation.snapshot.scoredLinks : [])
+			.map((handle) => String(handle || '').replace(/^@+/, '').trim().toLowerCase()).filter(Boolean));
+		const isPremium = targetIsBot ? false : profile.isPremium === true;
+		// 已知西方英文名是广告号常见共性，但普通用户也会用；只随载荷记录/自动评分弱加分，
+		// 不单独生成可定罪指纹（昵称走 weak nickname 指纹，只加 1 分、永不单证封禁）。
+		const westernName = targetIsBot ? false : isAdGeneratedWesternName(name);
 		// 【媒体源】/ban <id>、/spam <id>、/sban 传进来的 message 是【命令消息本身】，
 		// 被引用的那条广告躺在 message.reply_to_message 里 —— 命令消息上没有 photo /
 		// sticker / entities，直接吃 message 会让「引用一张广告图或贴纸去 /ban」的媒体
@@ -32291,26 +32748,56 @@ async function learnAdOperatorSnapshot(env, targetUserId, message, options = {})
 		// 所以先用 isTelegramSlashCommand 认出命令消息，只对它回退。
 		// 只让 mediaSource 服务【媒体与 emoji 两处】；message 本身原样留给 getAdQuotedText
 		// （引用体兜底读的正是 message.reply_to_message 的文本，直接换掉会让它变成读「引用的引用」）。
-		const mediaSource = quoted;
 		const manualEmojiRows = collected.materials.emojiRows;
 		// 封禁账号不等于确认每个素材；单发表情也须有其自身的广告内容证据。
 		const learnedEmojiRows = manualEmojiRows.filter((item) => item.verifiedAd&&isVerifiedAdMediaRow(item.row) && item.fileUniqueId && item.fileId);
+		// 正文 emoji 文字内容：已核实自定义 emoji 的 OCR 文字 + 贴纸 emoji 字符 + 已确认正文里的可见字符。
+		const emojiTextParts = [];
+		const learnedEmojiIds = new Set();
+		for (const item of learnedEmojiRows) {
+			learnedEmojiIds.add(item.id);
+			const materialText = adCollectedMaterialText(item.row);
+			if (materialText) emojiTextParts.push(materialText);
+			const emoji = String(item.emoji || item.row?.emoji || '').trim();
+			if (emoji) emojiTextParts.push(emoji);
+		}
+		if (bodyConfirmed) {
+			// 正文已确认是广告：正文自定义 emoji 的识别文字/emoji 字符也属于正文内容，
+			// 即使该 emoji 素材本身尚未独立核实为广告，也不让它的文字漏学（素材库仍只收已核实项）。
+			for (const item of manualEmojiRows) {
+				if (learnedEmojiIds.has(item.id)) continue;
+				const materialText = adCollectedMaterialText(item.row);
+				if (materialText) emojiTextParts.push(materialText);
+				const emoji = String(item.emoji || item.row?.emoji || '').trim();
+				if (emoji) emojiTextParts.push(emoji);
+			}
+			for (const visible of extractAdCustomEmojiVisibleText(mediaSource).values()) {
+				if (visible) emojiTextParts.push(visible);
+			}
+		}
+		const customEmojiText = [...new Set(emojiTextParts.map((value) => String(value || '').trim()).filter(Boolean))].join('\n');
 		const payload = {
 			avatarText:!targetIsBot&&isVerifiedAdAvatarRow(collected.materials.avatar)?adCollectedMaterialText(collected.materials.avatar,true):'',
 			badgeText:!targetIsBot&&collected.materials.badgeItem?.verifiedAd?adCollectedMaterialText(collected.materials.badgeItem.row):'',
-			customEmojiText:learnedEmojiRows.map(item=>adCollectedMaterialText(item.row)).filter(Boolean).join('\n'),
+			customEmojiText,
 			name:nameFields.name,
+			nickname:nameFields.name,
 			username:nameFields.username ? '@' + nameFields.username.replace(/^@/, '') : '',
 			bio: learningBio,
 			text,
-			domains: extractAdDomains([nameFields.name, nameFields.username, learningBio, text].filter(Boolean).join('\n')),
+			personalChat,
+			profileLinks: profileLinks.map(({ handle, kind, title, about }) => ({ handle, kind, title, about })),
+			isPremium,
+			westernName,
+			domains: extractAdDomains([nameFields.name, nameFields.username, learningBio, text, personalChat?.title, personalChat?.about, customEmojiText].filter(Boolean).join('\n')),
 			// 【2026-11-24】名片消息的手机号也是可复用身份键：此前学习载荷不带 phone，
 			// 主人 /ban 一个发名片的广告号，号码一条都进不了库。
 			phone: String(quoted?.contact?.phone_number || ''),
 			// 正文里的自定义 emoji（点⚔️查 这类贴纸 emoji）id 就在被引用消息的 entities 里，
 			// 与资料无关，必须从媒体源现取 —— fetchAdUserProfile 的响应里没有它。
 			customEmojiIds: learnedEmojiRows.map(item=>item.id),
-			customEmojiMedia: learnedEmojiRows.map((item) => ({ id: item.id, fileUniqueId: item.fileUniqueId, visionFileId: item.visionFileId, kind: item.kind, verifiedAd: true }))
+			customEmojiMedia: learnedEmojiRows.map((item) => ({ id: item.id, fileUniqueId: item.fileUniqueId, visionFileId: item.visionFileId, kind: item.kind,
+				emoji: String(item.emoji || item.row?.emoji || ''), setName: String(item.setName || item.row?.setName || ''), verifiedAd: true }))
 		};
 		const whitelist=await loadAdDomainWhitelist(env);
 		for(const candidate of extractAdFingerprintCandidates(payload,whitelist)){
@@ -32378,6 +32865,20 @@ async function learnAdOperatorSnapshot(env, targetUserId, message, options = {})
 			out.learningError='资料形状特征未能保存';
 			console.error('[广告检测] 人工判定资料形状学习失败（' + source + '）:', error);
 		}
+		// 资料卡个人频道 / 关联链接：个人频道无条件记案底；其余只记判定链已加分或自身有广告证据的。
+		for (const link of profileLinks) {
+			const key = link.handle.toLowerCase();
+			if (!key) continue;
+			const shouldConfirm = link.personal === true || scoredLinkSet.has(key) || adLearningLinkAdEvidence(link);
+			if (!shouldConfirm) continue;
+			const saved = await step('link:'+key, async () => {
+				await writeAdLinkCache(env, { handle: key, kind: link.kind || 'unknown', title: link.title || '', about: link.about || '',
+					adKnown: link.adKnown === true, adConfirmed: true });
+				const row = await readAdLinkCache(env, key);
+				return row?.adConfirmed === true ? { ok: true, handle: key } : { ok: false, reason: '资料链接案底未保存' };
+			});
+			if (saved?.ok) out.links += 1;
+		}
 
 		// 【2026-10-13 补：学习链路必须也学图片】
 		// payload 只有 name / username / bio / text / domains 五样 —— 主人引用一张
@@ -32443,14 +32944,21 @@ async function learnAdOperatorSnapshot(env, targetUserId, message, options = {})
 			await confirmManualImage(item,item.row);
 		}
 
-		// 语义样本：正文太短且不含举报 / 吐槽语义时改用引用块内容。
-		// 线上漏放 50+ 个号的共同形态正是「正文只有一个字母 c、广告全在引用块里」——
-		// 不这样做学进去的就是纯噪声，对召回零帮助还会误伤正常外国用户。
+		// 语义样本：正文已确认是广告时才用正文/引用块；未确认的正文不进样本库。
+		// 线上漏放 50+ 个号的共同形态是「正文只有一个字母 c、广告全在引用块里」——
+		// 引用块同样必须通过广告正文确认门槛才收录。
 		const quotedText = getAdQuotedText(quoted);
-		const useQuoted = Boolean(quotedText)
-			&& text.trim().length <= AD_QUOTED_KILL_MAX_OWN_TEXT
-			&& !countAdKeywordHits(text, AD_QUOTED_KILL_NEGATORS).length;
-		const sampleText = buildAdSampleText({ name:nameFields.name, bio: learningBio, text: useQuoted ? quotedText : text });
+		let sampleBody = text;
+		let useQuoted = false;
+		if (quotedText && !countAdKeywordHits(text, AD_QUOTED_KILL_NEGATORS).length
+			&& (!bodyConfirmed || text.trim().length <= AD_QUOTED_KILL_MAX_OWN_TEXT)) {
+			const quotedGate = await adLearningConfirmedText(env, collected.evaluation, quotedText, { crossUserCounts });
+			if (quotedGate?.confirmed) {
+				useQuoted = true;
+				sampleBody = String(quotedGate.text || quotedText);
+			}
+		}
+		const sampleText = buildAdSampleText({ name:nameFields.name, bio: learningBio, text: sampleBody });
 		if (sampleText.length >= 4) {
 			const sample = await step('sample:'+adTextHash(sampleText),async()=>{
 				const result=await addAdSample(env,sampleText,{source:useQuoted?source+'-quoted':source});
@@ -32490,6 +32998,7 @@ function renderAdLearnLines(learn, source) {
 	if (learn.avatars > 0) lines.push('🖼 已学习广告头像: 下次任何人用同款头像（含进群申请）即命中');
 	if (learn.badges > 0) lines.push('🏷 已学习会员标/自定义emoji素材: 下次挂同款即命中');
 	if (learn.shapes > 0) lines.push('🧩 已学习资料形状: 同模板的号零 AI 也能加分');
+	if (learn.links > 0) lines.push('🔗 已学习资料关联频道/链接: ' + learn.links + ' 个广告位已记案底');
 	if (learn.sampleAdded > 0) lines.push('🧠 已加 AI 语义样本:' + learn.sampleAdded + ' 条');
 	if (learn.enriched > 0) lines.push('🧠 共性提炼:从新样本自动提炼出 ' + learn.enriched + ' 条指纹(共现 ≥2 次)');
 	if (learn.skeletons > 0) lines.push('🧩 已学习正文骨架:' + learn.skeletons + ' 条（与其它位置证据搭配判定）');
@@ -32732,6 +33241,9 @@ async function markAdFingerprintFalsePositive(env, payload, options = {}) {
 		if (row.type === 'username') {
 			const target = row.normalized.replace(/^@/, '');
 			return Boolean(target) && haystack.includes('@' + target);
+		}
+		if (row.type === 'nickname') {
+			return normalizeAdFingerprintValue(payload?.name) === row.normalized;
 		}
 		return haystack.includes(row.normalized);
 	});
@@ -37363,8 +37875,12 @@ async function promoteAdLLMCandidatesFromPayload(env, payload) {
 	if (!env?.DB) return 0;
 	try {
 		if (!(await ensureAdLLMCandidatesTable(env))) return 0;
+		const profileLinkText = (Array.isArray(payload?.profileLinks) ? payload.profileLinks : [])
+			.map((link) => [link?.title, link?.about, link?.handle].filter(Boolean).join(' ')).filter(Boolean).join(' ');
 		const haystack = normalizeAdFingerprintValue(
-			[payload?.name, payload?.bio, payload?.text].filter(Boolean).join(' '));
+			[payload?.name, payload?.bio, payload?.text,
+				payload?.personalChat?.title, payload?.personalChat?.about,
+				profileLinkText, payload?.customEmojiText].filter(Boolean).join(' '));
 		if (!haystack) return 0;
 		const rows = await env.DB.prepare(
 			'SELECT fingerprint, type, value FROM ad_llm_candidates WHERE promoted = 0 LIMIT 500').all();
@@ -38445,6 +38961,26 @@ function extractCustomEmojiIds(message) {
 	return ids;
 }
 
+// 自定义 emoji 在正文里显示出来的文字/占位内容（「点⚔️查」里的 ⚔️，或某些客户端显示成文字）。
+// Telegram 的 entity offset/length 是 UTF-16 码元，与 JS slice 一致；缺失时回退到标准 emoji 字段。
+function extractAdCustomEmojiVisibleText(message) {
+	const text = String(message?.text ?? message?.caption ?? '');
+	const entities = message?.entities || message?.caption_entities;
+	const out = new Map();
+	if (!text || !Array.isArray(entities)) return out;
+	for (const entity of entities) {
+		if (entity?.type !== 'custom_emoji') continue;
+		const id = String(entity.custom_emoji_id || '');
+		if (!id || out.has(id)) continue;
+		const offset = Math.max(0, Number(entity.offset) || 0);
+		const length = Math.max(0, Number(entity.length) || 0);
+		if (!length) continue;
+		const visible = text.slice(offset, offset + length).trim();
+		if (visible) out.set(id, visible);
+	}
+	return out;
+}
+
 // 进程内缓存：id → 贴纸包名 / 对应标准 emoji。TTL 与资料缓存对齐。
 const AD_CUSTOM_EMOJI_CACHE = new Map();
 const AD_CUSTOM_EMOJI_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
@@ -38900,20 +39436,20 @@ async function readAdCustomEmojiMediaRows(env, ids, userId = '', options = {}) {
 			capture.budgetDeferred=true;rows.push(previous||{id,row:{verdict:'pending',missReason:'drill_batch_pending',dynamicProgress:true},verifiedAd:false,missingReason:'drill_batch_pending'});continue;
 		}
 		if (await hasGroupAdFeedback(env, options.scopeChatId, 'emoji', id)) {
-			if (options.complete === true) rows.push({ id, row: { verdict: 'clean', source: 'group_feedback' }, verifiedAd: false });
+			if (options.complete === true) rows.push({ id, emoji: mapping[id]?.emoji || '', setName: mapping[id]?.setName || '', row: { verdict: 'clean', source: 'group_feedback' }, verifiedAd: false });
 			continue;
 		}
 		const media = mapping[id]?.media;
 		if (!media?.fileUniqueId) {
-			if (options.complete === true) rows.push({ id, row: null, verifiedAd: false, missingReason: 'custom_emoji_media_unavailable' });
+			if (options.complete === true) rows.push({ id, emoji: mapping[id]?.emoji || '', setName: mapping[id]?.setName || '', row: null, verifiedAd: false, missingReason: 'custom_emoji_media_unavailable' });
 			continue;
 		}
 		try {
 			const row = await judgeAdMediaForMessage(env, media, userId, { requireContent: true, scopeChatId: options.scopeChatId, messageText: options.messageText });
-			rows.push({ id, ...media, row, verifiedAd: isVerifiedAdMediaRow(row) });
+			rows.push({ id, ...media, emoji: String(mapping[id]?.emoji || ''), setName: String(mapping[id]?.setName || media.setName || ''), row, verifiedAd: isVerifiedAdMediaRow(row) });
 		} catch (error) {
 			if (options.complete !== true) throw error;
-			rows.push({ id, ...media, row: null, verifiedAd: false, missingReason: 'custom_emoji_judge_failed' });
+			rows.push({ id, ...media, emoji: String(mapping[id]?.emoji || ''), setName: String(mapping[id]?.setName || media.setName || ''), row: null, verifiedAd: false, missingReason: 'custom_emoji_judge_failed' });
 		}
 	}
 	return rows;
@@ -38929,7 +39465,7 @@ function applyCustomEmojiMaterialVerdicts(evaluation, rows) {
 	if (!evaluation) return evaluation;
 	let result = { ...evaluation, payload: { ...(evaluation.payload || {}) }, snapshot: { ...(evaluation.snapshot || {}) } };
 	const materials = rows.map((item) => ({ id: item.id, fileUniqueId: item.fileUniqueId, visionFileId: item.visionFileId,
-		fileId:item.fileId||'',setName:item.setName||'',
+		fileId:item.fileId||'',setName:item.setName||'',emoji:item.emoji||'',
 		kind: item.kind, verdict: item.row?.verdict || 'pending', source: item.row?.source || '', verifiedAd: item.verifiedAd }));
 	result.payload.customEmojiMedia = materials;
 	result.snapshot.customEmojiMedia = materials;
@@ -43769,8 +44305,11 @@ function collectAdPositionEvidence(input, context = {}) {
 	for (const hit of context.fingerprint?.hits || []) {
 		const value = String(hit.value || '');
 		if (!value) continue;
+		// 弱指纹（如昵称/西方英文名 weight 0.3）只做评分层 +1，不给位置强证据：
+		// 否则它和任意 3 分位置凑成 6+3 就会把普通同名用户封掉。
+		if (Number(hit.weight) < AD_FINGERPRINT_WEAK_WEIGHT) continue;
 		const candidates = hit.positions?.length ? hit.positions
-			: hit.type === 'username' ? ['name'] : hit.type === 'bio' ? ['bio'] : ['name', 'bio', 'text'];
+			: hit.type === 'nickname' ? ['name'] : hit.type === 'username' ? ['name'] : hit.type === 'bio' ? ['bio'] : ['name', 'bio', 'text'];
 		for (const key of candidates) {
 			if (hit.exemptOverridePositions?.includes(key)) {
 				positions[key].exempt = false;
