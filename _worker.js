@@ -47300,9 +47300,10 @@ function detectGrayIndustryAd(text) {
 		|| (gambleAmbiguous.length >= 2 && (context || gambleDeal));
 	if (gambleHit) add('gamble', '赌博', '博彩平台', gambleTerms);
 	const gambleLeadTerms = find(/(?:带单|跟单|导师带|计划群|包赔|回血上岸)/i)
-		.filter((term) => !(term === '跟单' && has(/(?:外贸|生产|业务|物流|订单).{0,3}跟单|跟单员/i)));
+		.filter((term) => !(term === '跟单' && has(/(?:外贸|生产|业务|物流|订单).{0,3}跟单|跟单员/i)))
+		.filter((term) => !(term === '带单' && has(/(?:买双不带单|不带单)/i)));
 	const gambleLeadHit = gambleLeadTerms.length > 0
-		&& (context || has(/(?:群|老师|导师|计划|带|跟单|收益|稳赚|回血|上岸|包赔|私聊|联系|加|进)/i));
+		&& (context || has(/(?:群|老师|导师|计划|免费带|带你|带赚|跟单|收益|稳赚|回血|上岸|包赔|私聊|联系|加|进)/i));
 	if (gambleLeadHit) add('gamble', '赌博', '带单跟单', gambleLeadTerms);
 
 	// 3) 诈骗：跑分洗钱 / 刷单返利 / 资金盘 / 假钞假币 / 境外务工 / 贷款包装
@@ -47310,13 +47311,15 @@ function detectGrayIndustryAd(text) {
 		&& !has(/(?:洗钱|代收|代付|水房|黑分|负号|输钱|上岸|带单|下注|盘口|博彩|六合|百家乐|收码|收款码|车队|卡池|u币|usdt|担保|彩票|劫持)/i);
 	const launderTerms = find(/(?:跑分|洗钱|洗白|出黑|收米|洗米|码商|来码|拿码|转u|u商|收u|出u|收咪|洗资|带偶|日搞|码来|带码|接u|公群交易|水房|车队|卡接|卡池|收码|黑分|负号|输钱|担保公群|公群担保|找担保|u币担保)/i)
 		.filter((term) => !(benchmarkContext && term === '跑分'));
-	const launderDirect = launderTerms.some((term) => /^(?:收u|出u|转u|接u|u商|码商|公群交易|收米|洗米|洗资)$/i.test(term));
+	const launderDirect = launderTerms.some((term) => /^(?:收u|出u|接u|u商|码商|公群交易|收米|洗米|洗资)$/i.test(term));
 	const launderSoft = find(/(?:代收|代付|收钱|收款|帮我收|微信码|支付宝码|收款码|走账|转账)/i);
+	const launderContext = contact || deal || bulk || traffic || recruit || promise
+		|| has(/(?:日结|佣金|点位|返点|接单|代收|代付|走账|转账|水房|车队|卡池|大量|长期|渠道|安全|稳定)/i);
 	const launderHit = launderTerms.length > 0 && (
-		launderDirect || context
+		launderDirect || launderContext
 		|| has(/(?:接单|来单|代收|代付|收米|洗米|码|卡|车队|水房|usdt|微信|支付宝|银行|佣金|点位|返点|日结|结算|招|做|来|找|安全|稳定)/i)
 	);
-	const launderSoftHit = (launderSoft.length >= 2 && context)
+	const launderSoftHit = (launderSoft.length >= 2 && launderContext)
 		|| (has(/收款码/i) && (contact || price || deal || bulk || traffic || promise)
 			&& has(/(?:价格|出售|收购|租|代办|办理|代收|代付|跑分|洗钱|日结|佣金|返点|点位|u|usdt|银行卡|渠道|大量|长期|出售|出租)/i));
 	if (launderHit || launderSoftHit) add('scam', '诈骗', '跑分洗钱', launderHit ? launderTerms : launderSoft);
@@ -47326,7 +47329,9 @@ function detectGrayIndustryAd(text) {
 	if (brushHit) add('scam', '诈骗', '刷单返利', brushTerms);
 
 	const ponziTerms = find(/(?:资金盘|杀猪盘|稳赚不赔|保本保息|内幕消息|带赚|包赚|翻倍出局|稳赚|保本|分红|原始股|高回报|高收益|零风险|保本理财|翻倍收益)/i);
-	const ponziHit = ponziTerms.length > 0 && (context || has(/(?:投资|理财|股票|黄金|外汇|期货|原油|基金|币|usdt|btc|合约|杠杆|群|老师|导师|加|进|领|项目|平台|收益|回报|翻倍|内幕)/i));
+	const ponziSupport = contact || price || deal || bulk || traffic || recruit
+		|| has(/(?:投资|理财|股票|黄金|外汇|期货|原油|基金|币|usdt|btc|合约|杠杆|群|老师|导师|加|进|领|项目|平台)/i);
+	const ponziHit = ponziTerms.length > 0 && ponziSupport;
 	if (ponziHit) add('scam', '诈骗', '资金盘', ponziTerms);
 
 	const fakeMoneyTerms = find(/(?:假钞|假币|伪钞|高仿币|假人民币|高仿人民币|克隆卡|伪卡)/i);
@@ -47368,7 +47373,7 @@ function detectGrayIndustryAd(text) {
 	const hackDirect = find(/(?:盗号接单|渗透接单|黑客接单|查档接单|接单查档|开盒接单|代查户籍|查开房记录|查通话记录|查银行流水|社工库|数据库拖库|查个人轨迹|人肉搜索|有偿查档|专业查档|专业开盒|专业盗号|专业破解)/i);
 	const hackTerms = find(/(?:查档|开盒|人肉搜索|户籍查询|手机定位查|ddos攻击|盗号|社工库|查户籍|查开房|查通话记录|查银行流水|查个人轨迹|手机定位|开房记录|个人档案|轨迹查询|破解账号|破解密码|黑客|ddos|cc攻击|拿shell|提权|拖库)/i);
 	const hackDeal = contact || price || deal || bulk || traffic || recruit
-		|| has(/(?:接单|有偿|收费|专业|代查|服务|出售|提供|定制|业务|渠道|一手|定金|价格|多少钱|联系|私聊|加v|加微|@|t\.me|查询|资料|数据|记录|信息)/i);
+		|| has(/(?:接单|有偿|收费|专业|代查|出售|收购|提供|定制|业务|渠道|一手|定金|价格|多少钱|联系|私聊|加v|加微|@|t\.me)/i);
 	const hackHit = hackDirect.length > 0 || (hackTerms.length > 0 && hackDeal);
 	if (hackHit) add('illegal', '违禁品', '黑客查档', hackDirect.length ? hackDirect : hackTerms);
 
@@ -47377,15 +47382,17 @@ function detectGrayIndustryAd(text) {
 	const accountAmbiguous = find(/(?:号商|卡商|接码平台|接码服务|虚拟号段|四件套|实名号|老号|白号|私人号|直登号|注册卡|猫池|群控|云控)/i);
 	const accountAsset = find(/(?:账号|帐号|微信号|qq号|电报号|tg号|谷歌号|gmail|成品号|老号|实名号|白号|私人号|直登号|注册卡|四件套)/i);
 	const accountAdjacent = has(/(?:出售|收购|回收|求购|转售|出租|租用|批发|转让|供应|大量收|大量出|长期收|长期出|高价收|低价出|收个|出个|收一批|出一批|收几|出几|收一|出一|收点|出点|买号|卖号|收号|出号).{0,10}(?:账号|帐号|微信号|qq号|电报号|tg号|谷歌号|gmail|成品号|老号|实名号|白号|私人号|直登号|注册卡|四件套)|(?:账号|帐号|微信号|qq号|电报号|tg号|谷歌号|gmail|成品号|老号|实名号|白号|私人号|直登号|注册卡|四件套).{0,10}(?:出售|收购|回收|求购|转售|出租|租用|批发|转让|供应|大量|长期|高价|低价|价格|报价|联系|私聊|加v|加微|微信|@|t\.me|渠道|货源|现货|秒结|现结|交易)/i);
+	const accountAmbiguousSupport = contact || deal || bulk || traffic || recruit || promise
+		|| has(/(?:出售|收购|回收|求购|批发|出租|转让|价格|报价|联系|私聊|加v|加微|@|t\.me|渠道|货源|现货|长期|大量|一手|秒结|现结|接单|买卖|交易)/i);
 	const accountHit = accountDirect.length > 0
 		|| accountAdjacent
-		|| (accountAmbiguous.length > 0 && (context || has(/(?:出售|收购|回收|求购|批发|出租|转让|价格|报价|联系|私聊|加v|加微|@|t\.me|渠道|货源|现货|长期|大量|一手|秒结|现结|接单)/i)))
+		|| (accountAmbiguous.length > 0 && accountAmbiguousSupport)
 		|| (accountAsset.length > 0 && contact && has(/(?:出售|收购|回收|求购|转售|出租|批发|转让|供应|大量|长期|高价|低价|价格|报价|联系|私聊|加v|加微|微信|@|t\.me|渠道|货源|现货|秒结|现结|交易)/i));
 	const aiAccountGoods = find(/(?:api\s*key|apikey|api密钥|claude|anthropic|openai|chatgpt|gpt-?[45]|gemini|codex|grok|cursor|copilot|midjourney|perplexity|成品号|独享号|共享号|号池|官渠|中转api|api中转)/i);
 	const aiAccountContext = find(/(?:api\s*key|apikey|api密钥|账号|帐号|成品号|独享号|共享号|号池|官渠|中转|额度|key)/i);
-	const aiAccountDeal = has(/(?:出售|收购|收|出|卖|买|转售|回收|出租|代充|充值|共享|合租|拼车|低价|折扣|优惠|批发|库存|渠道|货源|官渠|中转|号池|独享|成品|大量|长期|联系|私聊|加v|加微|@|t\.me|价格|报价|有货|现货)/i);
+	const aiAccountDeal = has(/(?:出售|收购|收|出|卖|买|转售|回收|出租|代充|充值|共享|合租|拼车|低价|折扣|优惠|批发|库存|渠道|货源|官渠|号池|独享|成品|大量|长期|联系|私聊|加v|加微|@|t\.me|价格|报价|有货|现货)/i);
 	const aiAccountHit = aiAccountGoods.length > 0 && aiAccountContext.length > 0 && aiAccountDeal
-		&& (contact || price || deal || bulk || traffic || promise || has(/(?:出售|收购|代充|共享|合租|拼车|成品号|独享号|号池|官渠|中转)/i));
+		&& (contact || price || deal || bulk || promise || has(/(?:出售|收购|代充|共享|合租|拼车|成品号|独享号|号池|官渠|批发|货源|渠道|大量|长期)/i));
 	const accountServiceStrong = find(/(?:接码平台|接码服务|虚拟号段|批量开卡|大量开卡|开卡接码|接码开卡|免kyc.{0,8}(?:卡|号|开卡|接码)|(?:开卡|接码|注册).{0,8}免kyc|代过kyc|过kyc|3ds验证|银行卡四件套|虚拟卡平台|注册卡出售|已实名卡|实名卡出售|猫池|群控设备|云控设备|免实名.{0,6}(?:卡|号))/i);
 	const accountServiceCombo = has(/(?:开卡|接码).{0,10}(?:免kyc|过kyc|3ds|验证码|批量|大量)|(?:免kyc|过kyc|3ds).{0,10}(?:开卡|接码)/i);
 	const accountServiceHit = accountServiceStrong.length > 0
@@ -47395,10 +47402,11 @@ function detectGrayIndustryAd(text) {
 		...accountDirect, ...accountAmbiguous, ...accountAsset,
 		...(aiAccountHit ? aiAccountGoods : []), ...(accountServiceHit ? accountServiceStrong : [])
 	]);
-	const verifyDirect = find(/(?:代实名|过人脸|解封号|代认证|代过人脸|代过脸|代实名认证|辅助解封|解封账号|解封微信|解封qq|解封抖音|解封telegram|tg解封|代解封|人脸识别代过|实名认证代过)/i);
+	const verifyDirect = find(/(?:代实名|(?<!通)过人脸|解封号|代认证|代过人脸|代过脸|代实名认证|辅助解封|解封账号|解封微信|解封qq|解封抖音|解封telegram|tg解封|代解封|人脸识别代过|实名认证代过)/i);
 	const verifyHit = verifyDirect.length > 0
 		|| (has(/(?:解封|解封号)/i) && has(/(?:telegram|tg|电报|微信|qq|抖音|账号|帐号)/i)
-			&& (contact || price || promise || deal || has(/(?:专业|接单|成功|包解|可解|收费|联系|私聊|加v|@|t\.me|渠道)/i)));
+			&& (price || promise || has(/(?:专业|接单|成功|包解|可解|收费|渠道|有偿|代解封|辅助解封|私聊|联系|加v|加微)/i)
+				|| (contact && has(/(?:专业|接单|收费|联系|私聊|加v|加微)/i))));
 	if (verifyHit) add('account', '账号交易', '代实名', verifyDirect.length ? verifyDirect : ['解封/实名服务']);
 
 	// 6) 币圈：U商承兑 / 带单喊单
@@ -47430,8 +47438,8 @@ function detectGrayIndustryAd(text) {
 	const goodsDigitalStrong = find(/(?:一手货源|一件代发|数码批发|免税正品|全系列苹果|手机货源|手机批发|长期供货|大量现货|库存充足)/i);
 	const goodsDigitalCondition = find(/(?:未拆封|未激活|全新未拆封|原封未激活|官换机|展示机|资源机|库存机|全新机)/i);
 	const goodsDigitalAsset = find(/(?:苹果手机|iphone|ipad|macbook|华为|小米|三星|港版|美版|国行|海外版|全新未拆|未拆封|未激活|官换机|展示机|资源机|库存机|二手手机|靓机|卡贴机|有锁机|无锁机|监管机|演示机|官翻机|一手货源|一件代发|免税正品|全系列苹果)/i);
-	const goodsOffer = has(/(?:出售|收购|回收|出货|拿货|卖|买|求购|批发|代发|供货|供应|转手|清仓|甩卖|接单|低价出|高价收|有货|现货|货源|渠道|联系|私聊|加v|加微|微信|@|t\.me|进群|主页|欢迎咨询|可挑|选机|验机)/i);
-	const goodsActionAdjacent = has(/(?:出售|收购|回收|出货|拿货|卖|买|求购|批发|代发|供货|供应|转手|清仓|甩卖|接单|低价出|高价收|有货|现货|货源|渠道|联系|私聊|加v|加微|微信|@|t\.me|进群|主页|欢迎咨询|可挑|选机|验机|出|收|拿|批)(?:苹果手机|iphone|ipad|macbook|手机|华为|小米|三星|港版|美版|国行|全新|未拆封|未激活|现货|货源|一台|一批|几个|几台|二手|靓机)/i);
+	const goodsOffer = has(/(?:出售|收购|回收|出货|拿货|卖|求购|批发|代发|供货|供应|转手|清仓|甩卖|接单|低价出|高价收|有货|现货|货源|渠道|联系|私聊|加v|加微|微信|@|t\.me|进群|主页|欢迎咨询|可挑|选机|验机)/i);
+	const goodsActionAdjacent = has(/(?:出售|收购|回收|出货|拿货|卖|求购|批发|代发|供货|供应|转手|清仓|甩卖|接单|低价出|高价收|有货|现货|货源|渠道|联系|私聊|加v|加微|微信|@|t\.me|进群|主页|欢迎咨询|可挑|选机|验机|出|收|拿|批)(?:苹果手机|iphone|ipad|macbook|手机|华为|小米|三星|港版|美版|国行|全新|未拆封|未激活|现货|货源|一台|一批|几个|几台|二手|靓机)/i);
 	const goodsBulk = has(/(?:批发|代发|货源|现货|库存|量大|长期|一手|档口|渠道|供货|供应|大量|批量)/i);
 	const goodsDigitalHit = (goodsDigitalStrong.length > 0 && (price || contact || goodsOffer || goodsBulk || traffic || deal || promise))
 		|| goodsDigitalStrong.length >= 2
