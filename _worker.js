@@ -758,15 +758,15 @@ export default {
 			try {
 				const pending = await resumeAdPendingDetections(env, ctx);
 				if (pending.checked) console.log('[补判] 本轮检查 ' + pending.checked + ' 条，补处置 ' + pending.resolved + ' 条');
-			} catch (error) { console.error('[补判] 本轮失败：' + formatD1SchemaError(error)); }
+			} catch (error) { (isTransientD1SchemaError(error) ? console.warn : console.error)('[补判] 本轮失败：' + formatD1SchemaError(error)); }
 			try {
 				const cases = await resumeAutomaticAdCaseTargets(env);
 				if (cases.checked) console.log('[补杀] 本轮检查 ' + cases.checked + ' 条，补处置 ' + cases.resolved + ' 条');
-			} catch (error) { console.error('[补杀] 本轮失败：' + formatD1SchemaError(error)); }
+			} catch (error) { (isTransientD1SchemaError(error) ? console.warn : console.error)('[补杀] 本轮失败：' + formatD1SchemaError(error)); }
 			try {
 				const remediation = await processAdMissedRemediation(env);
 				if (remediation.checked) console.log('[漏检补处置] 本轮检查 ' + remediation.checked + ' 条，完成 ' + remediation.resolved + ' 条');
-			} catch (error) { console.error('[漏检补处置] 本轮失败：' + formatD1SchemaError(error)); }
+			} catch (error) { (isTransientD1SchemaError(error) ? console.warn : console.error)('[漏检补处置] 本轮失败：' + formatD1SchemaError(error)); }
 			return;
 		}
 		if (controller?.cron === FED_SYNC_CRON) {
@@ -4155,9 +4155,9 @@ async function d1TableExists(env, table) {
 	const name = String(table);
 	let seen = D1_TABLE_EXISTS_CACHE.get(env.DB);
 	if (seen && seen.has(name)) return true;
-	const row = await env.DB.prepare(
+	const row = await retryD1Read(() => env.DB.prepare(
 		"SELECT name FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1"
-	).bind(name).first();
+	).bind(name).first());
 	const exists = String(row?.name || '') === name;
 	if (exists) {
 		if (!seen) { seen = new Set(); D1_TABLE_EXISTS_CACHE.set(env.DB, seen); }
@@ -4213,15 +4213,18 @@ function isTransientD1SchemaError(error) {
 }
 
 // 仅用于读取或幂等结构操作；网络结果不确定时不能重放非幂等业务写入。
-async function retryD1Read(loader) {
+async function retryD1Read(loader, options = {}) {
+	// 【2026-12-20】D1 的 "DB is overloaded. Too many resources consumed within a 10 second window"
+	// 过载窗口可能持续数秒（线上 12-19 实测核心结构检查 4 次 × 0.12~0.36s 仍失败，
+	// 0.16s 后复查已恢复）。旧 4 次 × ≤360ms 总等待不到 1 秒，等于没等。
+	// 改成 6 次、200/400/800/1600/2000ms + 抖动，总等待约 5 秒，覆盖短时过载窗口。
+	const maxAttempts = Math.max(1, Math.min(Number(options.maxAttempts) || 6, 8));
 	for (let attempt = 1; ; attempt++) {
 		try { return await loader(); }
 		catch (error) {
-			// 【2026-11-22】旧值 3 次 × 50ms 对 D1 的 too much load / internal error 太短：
-			// 这类过载窗口通常持续数百毫秒，50ms 退避等于三次尝试全打在同一窗口里。
-			// 改成 4 次、120/240/360ms + 抖动，总等待约 0.7~1s，仍在请求墙钟内。
-			if (attempt >= 4 || !isTransientD1SchemaError(error)) throw error;
-			await new Promise(resolve => setTimeout(resolve, 120 * attempt + Math.floor(Math.random() * 80)));
+			if (attempt >= maxAttempts || !isTransientD1SchemaError(error)) throw error;
+			const delay = Math.min(2000, 200 * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * 100);
+			await new Promise(resolve => setTimeout(resolve, delay));
 		}
 	}
 }
@@ -4245,11 +4248,13 @@ function isRetryableWriteError(error, idempotent) {
 
 async function retryD1Write(loader, options = {}) {
 	const idempotent = options.idempotent === true;
+	const maxAttempts = Math.max(1, Math.min(Number(options.maxAttempts) || 5, 8));
 	for (let attempt = 1; ; attempt++) {
 		try { return await loader(); }
 		catch (error) {
-			if (attempt >= 4 || !isRetryableWriteError(error, idempotent)) throw error;
-			await new Promise(resolve => setTimeout(resolve, 120 * attempt + Math.floor(Math.random() * 80)));
+			if (attempt >= maxAttempts || !isRetryableWriteError(error, idempotent)) throw error;
+			const delay = Math.min(1500, 200 * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * 100);
+			await new Promise(resolve => setTimeout(resolve, delay));
 		}
 	}
 }
@@ -4286,9 +4291,11 @@ async function runD1SchemaStatement(env, label, sql, options = {}) {
 
 async function readD1SchemaVersion(env) {
 	try {
-		const row = await env.DB.prepare('SELECT version FROM schema_meta WHERE id = 1').first();
+		const row = await retryD1Read(() => env.DB.prepare('SELECT version FROM schema_meta WHERE id = 1').first());
 		return Number(row?.version || 0);
-	} catch (_) {
+	} catch (error) {
+		// 表不存在是未迁移（版本 0）；过载/网络抖动不能当成 0，否则会触发整套 DDL 重跑。
+		if (isTransientD1SchemaError(error)) throw error;
 		return 0;
 	}
 }
@@ -4397,15 +4404,20 @@ async function ensureD1Table(env) {
 			}
 			return true;
 		} catch (error) {
-			console.error('D1 核心结构初始化失败: ' + formatD1SchemaError(error));
 			try {
 				if (await d1CoreTablesExist(env)) {
-					console.warn('D1 核心表可用，附属迁移失败不阻断现有数据访问。');
+					if (isTransientD1SchemaError(error)) {
+						console.warn('D1 核心结构初始化遇瞬态错误，核心表已可用，不阻断现有数据访问: ' + formatD1SchemaError(error).slice(0, 400));
+					} else {
+						console.error('D1 核心结构初始化失败: ' + formatD1SchemaError(error));
+						console.warn('D1 核心表可用，附属迁移失败不阻断现有数据访问。');
+					}
 					return true;
 				}
 			} catch (verifyError) {
 				console.error('D1 核心结构复核失败: ' + formatD1SchemaError(verifyError));
 			}
+			console.error('D1 核心结构初始化失败: ' + formatD1SchemaError(error));
 			return false;
 		}
 	})();
@@ -12988,9 +13000,11 @@ async function resolveAutomaticAdTargets(env, sourceChatId, options = {}) {
 
 async function saveAutomaticAdTarget(env, caseId, chatId, userId, sourceChatId, scope, patch = {}) {
 	await ensureAutomaticAdTargetTable(env);
-	const result = await env.DB.prepare("INSERT INTO ad_automatic_case_targets(case_id,chat_id,user_id,source_chat_id,scope_type,owned,state,result,created_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(case_id,chat_id) DO UPDATE SET owned=excluded.owned,state=excluded.state,result=CASE WHEN json_valid(ad_automatic_case_targets.result) THEN json_patch(excluded.result,json_object('priorState',COALESCE(json_extract(ad_automatic_case_targets.result,'$.priorState'),json_extract(excluded.result,'$.priorState')),'attempted',MAX(COALESCE(json_extract(ad_automatic_case_targets.result,'$.attempted'),0),COALESCE(json_extract(excluded.result,'$.attempted'),0)))) ELSE excluded.result END")
+	// UPSERT 写的是绝对 owned/state/result（result 里的 attempted 取 MAX），重复执行结果一致；
+	// 按幂等写处理，D1 网络抖动可以安全重试，不再把自动处罚账本写入打成 error。
+	const result = await retryD1Write(() => env.DB.prepare("INSERT INTO ad_automatic_case_targets(case_id,chat_id,user_id,source_chat_id,scope_type,owned,state,result,created_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(case_id,chat_id) DO UPDATE SET owned=excluded.owned,state=excluded.state,result=CASE WHEN json_valid(ad_automatic_case_targets.result) THEN json_patch(excluded.result,json_object('priorState',COALESCE(json_extract(ad_automatic_case_targets.result,'$.priorState'),json_extract(excluded.result,'$.priorState')),'attempted',MAX(COALESCE(json_extract(ad_automatic_case_targets.result,'$.attempted'),0),COALESCE(json_extract(excluded.result,'$.attempted'),0)))) ELSE excluded.result END")
 		.bind(String(caseId),String(chatId),String(userId),String(sourceChatId),scope,Number(patch.owned)||0,
-			String(patch.state || 'pending'),JSON.stringify(patch.result || {}),Math.floor(Date.now()/1000)).run();
+			String(patch.state || 'pending'),JSON.stringify(patch.result || {}),Math.floor(Date.now()/1000)).run(), { idempotent: true });
 	if (result?.success === false) throw new Error('自动处罚目标记账失败');
 }
 
@@ -13016,9 +13030,9 @@ const AD_PENDING_DETECTION_TABLE_READY = new WeakSet();
 async function ensureAdPendingDetectionTable(env) {
 	if (!env?.DB) return false;
 	if (AD_PENDING_DETECTION_TABLE_READY.has(env.DB)) return true;
-	const created = await env.DB.prepare("CREATE TABLE IF NOT EXISTS ad_pending_detections (id TEXT PRIMARY KEY,kind TEXT NOT NULL,chat_id TEXT NOT NULL,user_id TEXT NOT NULL,payload_json TEXT NOT NULL,created_at INTEGER NOT NULL,next_at INTEGER NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,state TEXT NOT NULL DEFAULT 'pending')").run();
+	const created = await retryD1Write(() => env.DB.prepare("CREATE TABLE IF NOT EXISTS ad_pending_detections (id TEXT PRIMARY KEY,kind TEXT NOT NULL,chat_id TEXT NOT NULL,user_id TEXT NOT NULL,payload_json TEXT NOT NULL,created_at INTEGER NOT NULL,next_at INTEGER NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,state TEXT NOT NULL DEFAULT 'pending')").run(), { idempotent: true });
 	if (created?.success === false) return false;
-	try { await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_ad_pending_detection_next ON ad_pending_detections (state,next_at)").run(); } catch (_) { /* 索引失败不影响读写 */ }
+	try { await retryD1Write(() => env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_ad_pending_detection_next ON ad_pending_detections (state,next_at)").run(), { idempotent: true }); } catch (_) { /* 索引失败不影响读写 */ }
 	AD_PENDING_DETECTION_TABLE_READY.add(env.DB);
 	return true;
 }
@@ -13049,7 +13063,7 @@ async function resumeAdPendingDetections(env, ctx = null) {
 	if (!env?.DB || !await ensureAdPendingDetectionTable(env)) return { checked: 0, resolved: 0 };
 	const now = Math.floor(Date.now() / 1000);
 	// 单轮 5 条并发：每条最慢 20 秒，并发后整轮仍能在一分钟内收口，账本补杀也排得上。
-	const rows = (await env.DB.prepare("SELECT id,kind,payload_json,attempts FROM ad_pending_detections WHERE state='pending' AND next_at<=? ORDER BY next_at LIMIT 5").bind(now).all())?.results || [];
+	const rows = (await retryD1Read(() => env.DB.prepare("SELECT id,kind,payload_json,attempts FROM ad_pending_detections WHERE state='pending' AND next_at<=? ORDER BY next_at LIMIT 5").bind(now).all()))?.results || [];
 	if (!rows.length) return { checked: 0, resolved: 0 };
 	// 消息/入群重放依赖广告检测表就绪；就绪检查只做一次。未就绪时只顺延不扣次数，
 	// 避免 D1 短暂抖动把待判现场直接烧成 dropped。
@@ -13058,12 +13072,12 @@ async function resumeAdPendingDetections(env, ctx = null) {
 		let payload = null;
 		try { payload = JSON.parse(row.payload_json || 'null'); } catch (_) { payload = null; }
 		if (!payload) {
-			await env.DB.prepare("UPDATE ad_pending_detections SET state='dropped' WHERE id=?").bind(row.id).run();
+			await retryD1Write(() => env.DB.prepare("UPDATE ad_pending_detections SET state='dropped' WHERE id=?").bind(row.id).run(), { idempotent: true });
 			return false;
 		}
 		const attempts = Number(row.attempts) || 0;
 		if ((row.kind === 'join' || row.kind === 'message') && !ready) {
-			await env.DB.prepare("UPDATE ad_pending_detections SET next_at=? WHERE id=?").bind(now + 45, row.id).run();
+			await retryD1Write(() => env.DB.prepare("UPDATE ad_pending_detections SET next_at=? WHERE id=?").bind(now + 45, row.id).run(), { idempotent: true });
 			return false;
 		}
 		let handled = false;
@@ -13106,14 +13120,14 @@ async function resumeAdPendingDetections(env, ctx = null) {
 			console.error('[补判] 重放失败 ' + row.id + ': ' + formatD1SchemaError(error));
 		}
 		if (handled) {
-			await env.DB.prepare("UPDATE ad_pending_detections SET state='done' WHERE id=?").bind(row.id).run();
+			await retryD1Write(() => env.DB.prepare("UPDATE ad_pending_detections SET state='done' WHERE id=?").bind(row.id).run(), { idempotent: true });
 			return true;
 		}
 		if (attempts + 1 >= AD_RESUME_DETECT_MAX_ATTEMPTS) {
-			await env.DB.prepare("UPDATE ad_pending_detections SET state='dropped',attempts=? WHERE id=?").bind(attempts + 1, row.id).run();
+			await retryD1Write(() => env.DB.prepare("UPDATE ad_pending_detections SET state='dropped',attempts=? WHERE id=?").bind(attempts + 1, row.id).run(), { idempotent: true });
 			return false;
 		}
-		await env.DB.prepare("UPDATE ad_pending_detections SET attempts=?,next_at=? WHERE id=?").bind(attempts + 1, now + 45, row.id).run();
+		await retryD1Write(() => env.DB.prepare("UPDATE ad_pending_detections SET attempts=?,next_at=? WHERE id=?").bind(attempts + 1, now + 45, row.id).run(), { idempotent: true });
 		return false;
 	}));
 	return { checked: rows.length, resolved: outcomes.filter(Boolean).length };
@@ -13152,7 +13166,7 @@ async function processAdMissedRemediation(env) {
 	if (!(await ensureAdMissedRemediationTable(env))) return { checked: 0, resolved: 0 };
 	let rows = [];
 	try {
-		rows = (await env.DB.prepare("SELECT chat_id, user_id, chat_title, mids, note, attempts FROM ad_missed_remediation WHERE status='pending' ORDER BY created_at, user_id LIMIT " + AD_MISSED_REMEDIATION_BATCH).all())?.results || [];
+		rows = (await retryD1Read(() => env.DB.prepare("SELECT chat_id, user_id, chat_title, mids, note, attempts FROM ad_missed_remediation WHERE status='pending' ORDER BY created_at, user_id LIMIT " + AD_MISSED_REMEDIATION_BATCH).all()))?.results || [];
 	} catch (error) {
 		console.warn('[漏检补处置] 读取待办失败:', formatD1SchemaError(error));
 		return { checked: 0, resolved: 0 };
@@ -13165,8 +13179,8 @@ async function processAdMissedRemediation(env) {
 		const attempts = Number(row.attempts) || 0;
 		const mark = async (status, { countAttempt = false, result = '', lastError = '' } = {}) => {
 			try {
-				await env.DB.prepare('UPDATE ad_missed_remediation SET status=?, attempts=?, result=?, last_error=?, updated_at=? WHERE chat_id=? AND user_id=?')
-					.bind(status, attempts + (countAttempt ? 1 : 0), String(result).slice(0, 200), String(lastError).slice(0, 300), Math.floor(Date.now() / 1000), gid, uid).run();
+				await retryD1Write(() => env.DB.prepare('UPDATE ad_missed_remediation SET status=?, attempts=?, result=?, last_error=?, updated_at=? WHERE chat_id=? AND user_id=?')
+					.bind(status, attempts + (countAttempt ? 1 : 0), String(result).slice(0, 200), String(lastError).slice(0, 300), Math.floor(Date.now() / 1000), gid, uid).run(), { idempotent: true });
 			} catch (error) {
 				console.warn('[漏检补处置] 记账失败 ' + gid + '/' + uid + ': ' + formatD1SchemaError(error));
 			}
@@ -13273,7 +13287,7 @@ async function resumeAutomaticAdCaseTargets(env) {
 	const now = Math.floor(Date.now() / 1000);
 	// 门槛压到 10 秒：主链路 25 秒总闸内可能还在跑，抢跑后的重复处置由 probe 的 already_banned 幂等收口，
 	// 换来的是超时现场在下一分钟 cron 里就能补杀，最坏链路压进一分钟。
-	const rows = (await env.DB.prepare("SELECT case_id,chat_id,user_id,source_chat_id,scope_type,owned,state,result FROM ad_automatic_case_targets WHERE owned=1 AND state IN ('pending','executing') AND created_at<=? ORDER BY created_at LIMIT 6").bind(now - 10).all())?.results || [];
+	const rows = (await retryD1Read(() => env.DB.prepare("SELECT case_id,chat_id,user_id,source_chat_id,scope_type,owned,state,result FROM ad_automatic_case_targets WHERE owned=1 AND state IN ('pending','executing') AND created_at<=? ORDER BY created_at LIMIT 6").bind(now - 10).all()))?.results || [];
 	let resolved = 0;
 	const outcomes = await Promise.all(rows.map(async (row) => {
 		const caseId = String(row.case_id), gid = String(row.chat_id), uid = String(row.user_id);
@@ -24640,7 +24654,37 @@ function isTransientNetworkError(error) {
 	const name = String(error?.name || '');
 	if (name === 'TimeoutError' || name === 'AbortError') return true;
 	const text = String(error?.message || error || '').toLowerCase();
-	return /timeout|timed out|fetch failed|network|econnreset|socket|aborted|too many subrequests/.test(text);
+	return /timeout|timed out|fetch failed|network|econnreset|socket|aborted|too many subrequests|error code: 5\d\d|502|503|504/.test(text);
+}
+
+// Telegram / 网关在 502/503/504 时会返回非 JSON 文本（例如 "error code: 502\n"）。
+// 直接 response.json() 会抛 SyntaxError，被上层当成抓取异常打成 error。
+// 统一先读文本再尝试解析；非 JSON 时返回与 Telegram 相同形状的失败结果，交给调用方按瞬态处理。
+async function readTelegramJsonResult(response) {
+	let raw = '';
+	let parsed = null;
+	try {
+		if (typeof response?.text === 'function') raw = await response.text();
+		else if (typeof response?.json === 'function') {
+			try { parsed = await response.json(); } catch (_) { parsed = null; }
+		}
+	} catch (_) { /* 读取响应体失败按非 JSON 处理 */ }
+	if (parsed && typeof parsed === 'object') return parsed;
+	if (raw) {
+		try {
+			const json = JSON.parse(raw);
+			if (json && typeof json === 'object') return json;
+		} catch (_) { /* 落到下面的非 JSON 结果 */ }
+	}
+	const status = Number(response?.status) || 0;
+	const snippet = String(raw || '').trim().slice(0, 200);
+	return {
+		ok: false,
+		error_code: status,
+		description: 'Telegram 返回非 JSON 响应（HTTP ' + status + (snippet ? '：' + snippet : '，空响应体') + '）',
+		non_json: true,
+		http_status: status
+	};
 }
 async function autoDropWebhookBacklog(env) {
 	if (!env?.DB || !runtime().BOT_TOKEN) return false;
@@ -35534,7 +35578,12 @@ function adProfilePermanentFailure(result) {
 function adFetchRetryAfter(result) {
 	const code = Number(result?.error_code) || 0;
 	const desc = String(result?.description || '');
-	if (code !== 429 && !/too many requests|flood/i.test(desc)) return null;
+	if (code !== 429 && !/too many requests|flood/i.test(desc)) {
+		// 502/503/504 / 非 JSON 网关错误是瞬态，最多再等 1 秒重试一次；
+		// 4xx 永久错误仍返回 null 不重试。
+		if (result?.non_json === true || (code >= 500 && code <= 599) || /error code: 5\d\d/i.test(desc)) return 1;
+		return null;
+	}
 	const wait = Number(result?.parameters?.retry_after);
 	// 上限 3 秒：retry_after 再长也不值得把这一次判定挂住 —— 复查是按队列轮转的，
 	// 下一轮 cron 还会再取到这个人。
@@ -35608,7 +35657,7 @@ async function fetchAdUserProfile(userId, fallback = {}, options = {}) {
 				body: JSON.stringify({ chat_id: String(userId) }),
 				...(options.timeoutMs||AD_DRILL_CAPTURE.getStore()?{signal:AbortSignal.timeout(options.timeoutMs||15000)}:{})
 			});
-			result = await response.json();
+			result = await readTelegramJsonResult(response);
 			if (result?.ok) break;
 			retryWait = adFetchRetryAfter(result);
 			if (retryWait === null || options.deferRetry === true || AD_DRILL_CAPTURE.getStore()) break;
@@ -35683,10 +35732,11 @@ async function fetchAdMemberStatus(chatId, userId) {
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({ chat_id: String(chatId), user_id: String(userId) })
 		});
-		const result = await response.json();
+		const result = await readTelegramJsonResult(response);
 		return result?.ok ? String(result.result?.status || '') : '';
 	} catch (error) {
-		console.error('[广告检测] 查询成员状态失败:', error);
+		const log = isTransientNetworkError(error) ? console.warn : console.error;
+		log('[广告检测] 查询成员状态失败:', error?.message || error);
 		return '';
 	}
 }
@@ -39012,7 +39062,7 @@ async function resolveCustomEmojiStickers(env, ids, options = {}) {
 			body: JSON.stringify({ custom_emoji_ids: pending.slice(offset, offset + 200) }),
 			...(AD_DRILL_CAPTURE.getStore()?{signal:AbortSignal.timeout(15000)}:{})
 		});
-		const result = await response.json();
+		const result = await readTelegramJsonResult(response);
 		const cacheable = response.status !== 429 && response.status < 500
 			&& !/429|too many requests|internal server|timeout/i.test(String(result?.description || ''));
 		if (!result?.ok) break;
@@ -39040,7 +39090,8 @@ async function resolveCustomEmojiStickers(env, ids, options = {}) {
 			}
 		}
 	} catch (error) {
-		console.error('[广告检测·自定义emoji] 解析失败:', error?.message || error);
+		const log = isTransientNetworkError(error) ? console.warn : console.error;
+		log('[广告检测·自定义emoji] 解析失败:', error?.message || error);
 		break;
 	}
 	}
@@ -39549,7 +39600,7 @@ async function fetchAdStickerSet(name) {
 		headers: { 'Content-Type': 'application/json' },
 		body: JSON.stringify({ name })
 	});
-	const result = await response.json();
+	const result = await readTelegramJsonResult(response);
 	let value = null;
 	if (result?.ok && result.result && typeof result.result === 'object') {
 		value = { ok: true, title: String(result.result.title || ''), stickers: Array.isArray(result.result.stickers) ? result.result.stickers : [] };
@@ -40044,14 +40095,16 @@ async function isAdminForAdDetection(chatId, userId) {
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({ chat_id: chatKey }),
 		});
-		const result = await response.json();
+		const result = await readTelegramJsonResult(response);
 		if (!response.ok || !result.ok || !Array.isArray(result.result)) {
 			// 【失败时不写缓存、且沿用旧缓存（哪怕已过期）】。
 			// 撞 429 时如果直接返回 false，全群管理员的豁免会同时失效，
 			// 他们发的每条消息都要走完整判定 —— 而管理员本来最可能在群里
 			// 转发广告样本、贴可疑链接做说明，这些内容评分很高。
 			// 宁可多信一份陈旧的管理员名单，也不要在 API 抖动时批量误伤管理员。
-			console.log(`[广告检测] 群 ${chatKey} 管理员列表查询失败: ${result.description || `HTTP ${response.status}`}`);
+			const message = result.description || `HTTP ${response.status}`;
+			const log = result.non_json || response.status >= 500 || response.status === 429 ? console.warn : console.log;
+			log(`[广告检测] 群 ${chatKey} 管理员列表查询失败: ${message}`);
 			if (hit) return hit.ids.has(uid);
 			return false;
 		}
@@ -40112,10 +40165,11 @@ async function readAdScanState(env, key, fallback = '', options = {}) {
 		return fallback;
 	}
 	try {
-		const row = await env.DB.prepare('SELECT value FROM ad_scan_state WHERE key = ?').bind(String(key)).first();
+		const row = await retryD1Read(() => env.DB.prepare('SELECT value FROM ad_scan_state WHERE key = ?').bind(String(key)).first());
 		return row?.value != null ? String(row.value) : fallback;
 	} catch (error) {
-		console.error('[广告检测] 读取扫描状态失败: ' + formatD1SchemaError(error));
+		const log = isTransientD1SchemaError(error) ? console.warn : console.error;
+		log('[广告检测] 读取扫描状态失败: ' + formatD1SchemaError(error));
 		if (options.strict) throw error;
 		return fallback;
 	}
@@ -40141,9 +40195,9 @@ async function readAdScanStateMany(env, keys, options = {}) {
 	]));
 	const names = [...new Set([...actual.values()])];
 	try {
-		const rows = await env.DB.prepare(
+		const rows = await retryD1Read(() => env.DB.prepare(
 			'SELECT key, value FROM ad_scan_state WHERE key IN (' + names.map(() => '?').join(',') + ')'
-		).bind(...names).all();
+		).bind(...names).all());
 		const found = new Map();
 		for (const row of rows?.results || []) {
 			if (row?.key != null && row.value != null) found.set(String(row.key), String(row.value));
@@ -40153,7 +40207,8 @@ async function readAdScanStateMany(env, keys, options = {}) {
 			return [key, value != null ? value : ''];
 		}));
 	} catch (error) {
-		console.error('[广告检测] 批量读取扫描状态失败: ' + formatD1SchemaError(error));
+		const log = isTransientD1SchemaError(error) ? console.warn : console.error;
+		log('[广告检测] 批量读取扫描状态失败: ' + formatD1SchemaError(error));
 		if (options.strict) throw error;
 		return empty;
 	}
