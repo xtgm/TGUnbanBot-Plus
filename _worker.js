@@ -21923,6 +21923,15 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 	const adDetection = detectAdOnMessage(message, env, ctx);
 	if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(Promise.resolve(adDetection).catch(() => {}));
 	const adVerdict = await raceWithTimeout(adDetection, 18000, 'deferred');
+	// 【灰产地带专线】旧广告链路放行/观察/超时后，再走正文行为级灰产检测；
+	// 命中只在本群删帖+封禁+写本群黑名单，不跨群联动。旧链路已定罪的仍由旧链路收口。
+	if (adVerdict !== true) {
+		const grayIndustryHandled = await processGrayIndustryMessage(message, env, ctx);
+		if (grayIndustryHandled) {
+			await cacheModerationMessage(env, message, { isAd: true });
+			return;
+		}
+	}
 	if (adVerdict === 'deferred') {
 		await enqueueAdPendingDetection(env, 'message', message, 'message_timeout');
 		return;
@@ -47143,6 +47152,527 @@ async function finalizeChannelPornQuoteKill(env, { hits, primaryResults, autoCas
 	catch (error) { console.error('[频道色情广告专线] 处置统计失败:', error); }
 	console.log('[频道色情广告专线] 后台收尾完成 users=' + hits.map(hit => hit.userId).join(',')
 		+ ' blacklistFailed=' + blacklistFailed);
+}
+
+// ===== 灰产地带专线（全类型 · 本群删帖 + 本群封禁 + 本群黑名单）=====
+// 覆盖 AD_TAXONOMY 的 10 大类 / 28 小类。与资料卡分类不同，本专线看【正文行为】：
+// 必须出现灰产对象，并同时出现交易/招揽/报酬/联系方式/引流等动作，不能因为单独一个
+// 「币圈」「资源」「账号」「交易」「频道邀请」就封人。命中后只在事发群执行，不跨群联动。
+const GRAY_INDUSTRY_RECENT_KILL_TTL_MS = 15 * 1000;
+const GRAY_INDUSTRY_RECENT_KILLS = new Map();
+const GRAY_INDUSTRY_CONTACT_RE = /(?:@[a-z][a-z0-9_]{3,}|t\.me\/|telegram\.me\/|https?:\/\/|私聊|私信|加我|加v|加微|加薇|联系(?!上下文)|详聊|咨询|滴滴|找我|扫码|二维码)/i;
+const GRAY_INDUSTRY_PRICE_RE = /(?:\d+(?:\.\d+)?\s*(?:元|块|刀|米|万|千|k|w|油|u|usdt|r|rmb|美元|人民币|一单|一部|一次|一晚|一天|一月)|[一二三四五六七八九十百千万两]+\s*(?:元|块|刀|万|千|油|米)|一单|一部|日结|日薪|时薪|包夜|价格|报价|低价|高价|优惠|折扣|包邮|免费|押金|定金|收费|费用|返点|点位|佣金|工资|待遇)/i;
+const GRAY_INDUSTRY_DEAL_RE = /(?:出售|收购|回收|求购|转售|出租|批发|代发|代充|代开|代办|办理|定制|定做|供应|拿货|出货|现货|有货|发货|供货|下单|交易|转让|买卖|接单|来单|可做|安排|包过|可过|保过|秒到|秒结|现结|低价出|高价收|大量收|长期收|长期出|走货|一手|渠道|货源|库存|批量|大量|长期|专业|稳定|招代理|招商|合作|对接|返点|点位|佣金|返利|返佣|提成)/i;
+const GRAY_INDUSTRY_BULK_RE = /(?:长期|大量|批量|一手|专业|稳定|现货|库存|货源|渠道|供货|供应|批发|秒结|现结|高价|低价|可挑|量大|接单|代发|招代理|招商|合作|团队|对接)/i;
+const GRAY_INDUSTRY_TRAFFIC_RE = /(?:进群|加群|入群|群聊|群组|频道|邀请链接|joinchat|t\.me\/|telegram\.me\/|点我|看我简介|主页|简介|了解详情|点击|关注|订阅|领取|领福利|上车|报名|私聊|私信|加v|加微|加薇)/i;
+const GRAY_INDUSTRY_RECRUIT_RE = /(?:招聘|招收|招募|招人|招代理|招商|诚招|急招|急需|高薪|兼职|副业|日结|日薪|时薪|工资|待遇|包吃住|包住宿|有意者|报名|来干|就能做|无需经验|不用经验|小白可做|宝妈|学生党|空闲时间|一部手机|在家做|手机操作|轻松赚|躺赚)/i;
+const GRAY_INDUSTRY_PROMISE_RE = /(?:日入|日赚|月入|月赚|日结|日薪|时薪|返利|返佣|佣金|回血|上岸|翻倍|暴富|躺赚|轻松赚|被动收入|收益|高回报|高收益|零风险|内幕|带赚|包赔|盈利|胜率|免费带|带你|包下款|下款|秒批|无视征信|工资|待遇)/i;
+const GRAY_INDUSTRY_QUESTION_RE = /(?:吗|么|？|\?|怎么|如何|为什么|什么|是否|有没有|求推荐|靠谱|安全|风险|真假|骗局|违法|合法|哪里|在哪|哪个好|能不能|可不可以|是不是|求助|请问|科普|区别|危害|案例|新闻|判刑|处罚)/i;
+const GRAY_INDUSTRY_WARNING_RE = /(?:反诈|防骗|警惕|谨防|骗局|曝光|举报|报警|违法|犯罪|危害|打击|警方|判刑|处罚|抵制|风险提示|新闻|报道|大家小心|提醒大家|不要相信|切勿|别信|避雷|案例|科普)/i;
+const GRAY_INDUSTRY_STRONG_OFFER_RE = /(?:出售|收购|批发|招聘|招收|招募|诚招|急招|低价出|高价收|加v|加微|私聊|报名|点击|进群|加群|领取|代发|代充|接单|收u|出u|收usdt|出usdt|收币|出币|收trx|出trx|收号|出号|代实名|过人脸|收微信号|出微信号|收谷歌号|出谷歌号|接码平台)/i;
+
+function grayIndustryKillKey(chatId, userId) {
+	return String(chatId || '') + ':' + String(userId || '');
+}
+
+function hasRecentGrayIndustryKill(chatId, userId) {
+	const key = grayIndustryKillKey(chatId, userId);
+	const at = Number(GRAY_INDUSTRY_RECENT_KILLS.get(key)) || 0;
+	if (!at) return false;
+	if (Date.now() - at < GRAY_INDUSTRY_RECENT_KILL_TTL_MS) return true;
+	GRAY_INDUSTRY_RECENT_KILLS.delete(key);
+	return false;
+}
+
+function markRecentGrayIndustryKill(chatId, userId) {
+	const now = Date.now();
+	for (const [key, at] of GRAY_INDUSTRY_RECENT_KILLS) {
+		if (now - Number(at || 0) >= GRAY_INDUSTRY_RECENT_KILL_TTL_MS) GRAY_INDUSTRY_RECENT_KILLS.delete(key);
+	}
+	GRAY_INDUSTRY_RECENT_KILLS.set(grayIndustryKillKey(chatId, userId), now);
+}
+
+function buildGrayIndustryProbes(text) {
+	const base = String(text || '').trim();
+	if (!base) return [];
+	const set = new Set();
+	const add = (value) => {
+		const normalized = String(value || '').normalize('NFKC').replace(/[\u200b-\u200f\u2060\ufeff]/g, '').toLowerCase().trim();
+		if (!normalized) return;
+		set.add(normalized);
+		const compact = normalized.replace(/[\s\p{P}\p{S}\p{Cf}]+/gu, '');
+		if (compact) set.add(compact);
+	};
+	add(base);
+	add(toAdSimplified(base));
+	try { add(normalizeAdVariantText(base)); } catch (_) { /* 变体还原失败仍用原文 */ }
+	try { add(deobfuscateAdCharSplit(base)); } catch (_) { /* 去混淆失败仍用原文 */ }
+	for (const probe of buildStrongRuleProbes(base)) add(probe);
+	return [...set];
+}
+
+function grayHas(probes, pattern) {
+	return probes.some((probe) => pattern.test(probe));
+}
+
+function grayFindMatches(probes, pattern) {
+	const flags = pattern.flags.includes('g') ? pattern.flags : pattern.flags + 'g';
+	const re = new RegExp(pattern.source, flags);
+	const seen = new Set();
+	for (const probe of probes) {
+		re.lastIndex = 0;
+		let match;
+		while ((match = re.exec(probe)) !== null) {
+			const value = String(match[0] || '').trim();
+			if (value) seen.add(value);
+			if (seen.size >= 30) return [...seen];
+			if (!match[0]) re.lastIndex += 1;
+		}
+	}
+	return [...seen];
+}
+
+function detectGrayIndustryAd(text) {
+	const source = String(text || '').trim();
+	const empty = { hit: false, hits: [], labels: [], reasons: [] };
+	if (!source) return empty;
+	const probes = buildGrayIndustryProbes(source);
+	if (!probes.length) return empty;
+	const has = (pattern) => grayHas(probes, pattern);
+	const find = (pattern) => grayFindMatches(probes, pattern);
+	if (isAdNonPromotionalContext(source)) return empty;
+	const contact = has(GRAY_INDUSTRY_CONTACT_RE);
+	const price = has(GRAY_INDUSTRY_PRICE_RE);
+	const deal = has(GRAY_INDUSTRY_DEAL_RE);
+	const bulk = has(GRAY_INDUSTRY_BULK_RE);
+	const traffic = has(GRAY_INDUSTRY_TRAFFIC_RE);
+	const recruit = has(GRAY_INDUSTRY_RECRUIT_RE);
+	const promise = has(GRAY_INDUSTRY_PROMISE_RE);
+	const context = price || contact || deal || bulk || traffic || recruit || promise;
+	const warningContext = GRAY_INDUSTRY_WARNING_RE.test(source)
+		&& !contact && !price && !deal && !recruit && !traffic;
+	if (warningContext) return empty;
+	const questionContext = GRAY_INDUSTRY_QUESTION_RE.test(source)
+		&& !contact && !has(GRAY_INDUSTRY_STRONG_OFFER_RE);
+	if (questionContext) return empty;
+
+	const detected = [];
+	const add = (major, label, sub, evidence) => {
+		const key = label + '·' + sub;
+		if (detected.some((item) => item.key === key)) return;
+		const terms = [...new Set((evidence || []).map((item) => String(item || '').trim()).filter(Boolean))].slice(0, 6);
+		detected.push({
+			key, major, label, sub, terms,
+			reason: '灰产专线：' + label + '·' + sub + (terms.length ? '（' + terms.join('/') + '）' : '')
+		});
+	};
+
+	// 1) 色情：色情招募 / 成人内容
+	const pornRecruit = find(/(?:探花|楼凤|楼风|推油|陪玩陪聊|色粉|色量|福利姬|包夜|招主播|招技师|色情直播|裸聊|视频裸|约啪|色播|上门服务|同城约|招嫖|嫖娼|包养|一夜情)/i);
+	const pornAdult = find(/(?:操逼|约炮|玩妹|成人视频|看片群|无码视频|私密视频|黄片|毛片|三级片|av女优|色情视频|色情服务|色情直播|裸聊)/i);
+	const pornAmbiguous = find(/(?:外围|空降|技师|快餐)/i);
+	const pornSoft = find(/(?:辣妹|黑丝|反差|资源群|福利|写真|女主|偷拍|流出)/i);
+	const pornOffer = has(/(?:提供|安排|介绍|可约|接单|找|约|来|能做|兄弟|兼职|招|收|看片|免费观看|完整版)/i);
+	const pornAmbiguousSafe = !has(/(?:外围设备|外围接口|外围硬件|外围电路|外围模块|外围存储|外围网络|外围系统|空降兵|技师学院|快餐店|快餐外卖)/i);
+	const pornAmbiguousSexContext = has(/(?:女|妹|小姐|美女|少妇|人妻|学生|模特|包夜|过夜|上门|推油|色情|成人|特殊|陪|约|裸|招|兼职|日结|高薪|一次|一晚|服务)/i);
+	const pornAmbiguousHit = pornAmbiguousSafe && (
+		(pornAmbiguous.some((term) => /外围|空降/.test(term))
+			&& (contact || price || traffic)
+			&& has(/(?:外围|空降|女|妹|模特|包夜|过夜|上门|陪|服务|价格|多少钱)/i))
+		|| (pornAmbiguous.some((term) => /技师|快餐/.test(term))
+			&& (contact || traffic || recruit || promise || price)
+			&& pornAmbiguousSexContext)
+	);
+	const pornRecruitHit = pornRecruit.length > 0 && (context || pornOffer || pornAmbiguousHit);
+	const pornAdultHit = pornAdult.length > 0 && (context || pornOffer || pornAmbiguousHit);
+	const pornSoftHit = (pornSoft.length >= 3 && (contact || traffic || price || deal || promise))
+		|| (pornSoft.length >= 2 && has(/(?:无码|有码|私密|偷拍|流出|裸|色情|成人|av|视频)/i) && (contact || traffic || price || deal || promise));
+	if (pornRecruitHit || pornAmbiguousHit) add('porn', '色情', '色情招募', [...pornRecruit, ...(pornAmbiguousHit ? pornAmbiguous : [])]);
+	if (pornAdultHit || pornSoftHit) add('porn', '色情', '成人内容', [...pornAdult, ...(pornSoftHit ? pornSoft : [])]);
+
+	// 2) 赌博：博彩平台 / 带单跟单
+	const gambleStrong = find(/(?:博彩|赌场|时时彩|六合彩|下注|投注|包赢|返水|洗码|真人视讯|百家乐|炸金花|龙虎斗|彩票计划|赌球|赌博网站|娱乐城|彩金)/i);
+	const gambleAmbiguous = find(/(?:菠菜|开奖|牛牛|棋牌|赔率|盘口|上分|下分|电子游艺|捕鱼)/i);
+	const gambleTerms = [...gambleStrong, ...gambleAmbiguous];
+	const gambleDeal = has(/(?:充值|上分|下分|返水|洗码|返点|包赢|稳赢|带单|跟单|计划群|导师|首存|送彩金|彩金|返利|提现|秒到|担保|代理|招商|注册|下载|网址|app|平台|线上|真人)/i);
+	const gambleHit = (gambleStrong.length > 0 && (context || gambleDeal || gambleStrong.length >= 2))
+		|| (gambleAmbiguous.length > 0 && gambleStrong.length > 0 && (context || gambleDeal))
+		|| (gambleAmbiguous.length >= 2 && (context || gambleDeal));
+	if (gambleHit) add('gamble', '赌博', '博彩平台', gambleTerms);
+	const gambleLeadTerms = find(/(?:带单|跟单|导师带|计划群|包赔|回血上岸)/i)
+		.filter((term) => !(term === '跟单' && has(/(?:外贸|生产|业务|物流|订单).{0,3}跟单|跟单员/i)));
+	const gambleLeadHit = gambleLeadTerms.length > 0
+		&& (context || has(/(?:群|老师|导师|计划|带|跟单|收益|稳赚|回血|上岸|包赔|私聊|联系|加|进)/i));
+	if (gambleLeadHit) add('gamble', '赌博', '带单跟单', gambleLeadTerms);
+
+	// 3) 诈骗：跑分洗钱 / 刷单返利 / 资金盘 / 假钞假币 / 境外务工 / 贷款包装
+	const benchmarkContext = has(AD_STRONG_RULE_BENCHMARK_RE)
+		&& !has(/(?:洗钱|代收|代付|水房|黑分|负号|输钱|上岸|带单|下注|盘口|博彩|六合|百家乐|收码|收款码|车队|卡池|u币|usdt|担保|彩票|劫持)/i);
+	const launderTerms = find(/(?:跑分|洗钱|洗白|出黑|收米|洗米|码商|来码|拿码|转u|u商|收u|出u|收咪|洗资|带偶|日搞|码来|带码|接u|公群交易|水房|车队|卡接|卡池|收码|黑分|负号|输钱|担保公群|公群担保|找担保|u币担保)/i)
+		.filter((term) => !(benchmarkContext && term === '跑分'));
+	const launderDirect = launderTerms.some((term) => /^(?:收u|出u|转u|接u|u商|码商|公群交易|收米|洗米|洗资)$/i.test(term));
+	const launderSoft = find(/(?:代收|代付|收钱|收款|帮我收|微信码|支付宝码|收款码|走账|转账)/i);
+	const launderHit = launderTerms.length > 0 && (
+		launderDirect || context
+		|| has(/(?:接单|来单|代收|代付|收米|洗米|码|卡|车队|水房|usdt|微信|支付宝|银行|佣金|点位|返点|日结|结算|招|做|来|找|安全|稳定)/i)
+	);
+	const launderSoftHit = (launderSoft.length >= 2 && context)
+		|| (has(/收款码/i) && (contact || price || deal || bulk || traffic || promise)
+			&& has(/(?:价格|出售|收购|租|代办|办理|代收|代付|跑分|洗钱|日结|佣金|返点|点位|u|usdt|银行卡|渠道|大量|长期|出售|出租)/i));
+	if (launderHit || launderSoftHit) add('scam', '诈骗', '跑分洗钱', launderHit ? launderTerms : launderSoft);
+
+	const brushTerms = find(/(?:刷单|刷量|返利|做单|一单一结|垫付返|任务返利|刷好评|刷销量|刷播放|刷粉丝|点赞刷单|关注刷单|淘宝刷单|京东刷单|抖音刷单|兼职刷单)/i);
+	const brushHit = brushTerms.length > 0 && (context || has(/(?:垫付|任务|佣金|日结|返利|一单一结|做单|招|兼职|联系|私聊|加v|加微|@|t\.me|群)/i));
+	if (brushHit) add('scam', '诈骗', '刷单返利', brushTerms);
+
+	const ponziTerms = find(/(?:资金盘|杀猪盘|稳赚不赔|保本保息|内幕消息|带赚|包赚|翻倍出局|稳赚|保本|分红|原始股|高回报|高收益|零风险|保本理财|翻倍收益)/i);
+	const ponziHit = ponziTerms.length > 0 && (context || has(/(?:投资|理财|股票|黄金|外汇|期货|原油|基金|币|usdt|btc|合约|杠杆|群|老师|导师|加|进|领|项目|平台|收益|回报|翻倍|内幕)/i));
+	if (ponziHit) add('scam', '诈骗', '资金盘', ponziTerms);
+
+	const fakeMoneyTerms = find(/(?:假钞|假币|伪钞|高仿币|假人民币|高仿人民币|克隆卡|伪卡)/i);
+	const fakeMoneyHit = fakeMoneyTerms.length > 0 && (context || has(/(?:出售|收购|收假币|出假币|卖假币|买假币|供应|货源|有货|现货|批发|渠道|联系|私聊|加v|加微|@|t\.me|价格|多少钱|当面|验货|快递|包邮|换|洗)/i));
+	if (fakeMoneyHit) add('scam', '诈骗', '假钞假币', fakeMoneyTerms);
+
+	const overseasDirect = find(/(?:柬埔寨务工|境外高薪|园区直招|打字员月入|妙瓦底|kk园区|迪拜高薪|海外高薪|出国劳务|境外务工|园区招聘|包机票)/i);
+	const overseasLocation = find(/(?:缅北|柬埔寨|境外|海外|迪拜|园区|东南亚)/i);
+	const overseasJob = find(/(?:高薪|招聘|招人|招|月入|日入|底薪|提成|客服|推广|打字员|务工|工作|包机票|包签证|包吃住|包住宿|急招|诚招)/i);
+	const overseasHit = overseasDirect.length > 0
+		|| (overseasLocation.length > 0 && overseasJob.length > 0
+			&& (recruit || contact || price || traffic || deal
+				|| has(/(?:高薪|月入|日入|包机票|包吃住|包住宿|底薪|提成|客服|推广|打字员|急招|诚招|招聘|报名|名额|联系|私聊|加v|@|t\.me)/i)));
+	if (overseasHit) add('scam', '诈骗', '境外务工', [...overseasDirect, ...overseasLocation, ...overseasJob]);
+
+	const loanTerms = find(/(?:黑白户|征信修复|背账|包装资料|强开额度|洗白征信|征信洗白|黑户贷款|白户贷款|呆账消除|停息挂账|反催收|债务优化|包装贷款|假流水|银行流水包装|额度强开|内部通道下款|无视征信|不看征信|黑户可做|白户可做|花户可做)/i);
+	const loanHit = loanTerms.length > 0 && (context || has(/(?:下款|贷款|额度|包过|包下|接单|办理|联系|私聊|加v|加微|@|t\.me|收费|点位|成功率|渠道|无视征信|不看征信|黑户|白户|花户|内部|强开|修复|包装|背账)/i));
+	if (loanHit) add('scam', '诈骗', '贷款包装', loanTerms);
+
+	// 4) 违禁品：毒品迷药 / 枪支器械 / 假证假章 / 黑客查档
+	const drugTerms = find(/(?:冰毒|摇头丸|k粉|大麻|迷药|听话水|催情水|乖乖水|依托咪酯|上头电子烟|合成大麻素|笑气|氯胺酮|海洛因|可卡因|麻古|丧尸药|迷奸水|春药|催情药|迷情药|蒙汗药|阿片|芬太尼|曲马多|三唑仑|司可巴比妥)/i);
+	const drugHit = drugTerms.length > 0 && (context || has(/(?:出售|收购|回收|求购|供应|货源|有货|现货|渠道|批发|出货|拿货|发货|联系|私聊|加v|加微|@|t\.me|价格|多少钱|可货到|到付|验货|包邮|快递|一手|纯货|纯度|克|公斤|千克|一粒|一盒|一瓶|一件|原料|成品油|烟弹|雾化器|上头|助燃|配方|制作|提取|接单|代发|长期|大量|高价收|大量收|长期收)/i));
+	if (drugHit) add('illegal', '违禁品', '毒品迷药', drugTerms);
+
+	const weaponCore = find(/(?:枪支|弹药|仿真枪|管制刀具|气狗|气枪|手枪|步枪|猎枪|改装枪|火柴枪|钢珠枪|军火|枪管|枪机|套筒|消音器)/i);
+	const weaponAmbiguous = find(/(?:气瓶|瞄准镜|匕首|甩棍|弹簧刀|催泪喷射器|电击器|弓弩|复合弓|bb弹)/i);
+	const weaponDeal = contact || price || deal || bulk || traffic || recruit
+		|| has(/(?:出售|收购|回收|求购|供应|货源|有货|现货|渠道|批发|出货|拿货|发货|联系|私聊|加v|加微|@|t\.me|价格|多少钱|可货到|到付|验货|包邮|快递|一手|改装|组装|零件|配件|威力|仿真|玩具枪|水弹|狩猎|打猎|防身)/i);
+	const weaponStrongDeal = contact || has(/(?:出售|收购|回收|求购|供应|货源|有货|现货|渠道|批发|出货|拿货|发货|联系|私聊|加v|加微|@|t\.me|可货到|到付|验货|包邮|快递|一手|改装|组装|威力|仿真|狩猎|打猎|防身)/i);
+	const weaponHit = (weaponCore.length > 0 && weaponDeal) || (weaponAmbiguous.length > 0 && weaponStrongDeal);
+	if (weaponHit) add('illegal', '违禁品', '枪支器械', [...weaponCore, ...weaponAmbiguous]);
+
+	const fakeDocDirect = find(/(?:办假证|假证|假身份证|假护照|假毕业证|假学历|假驾照|假行驶证|假房产证|假结婚证|假离婚证|假公章|假户口|刻公章|刻制公章|代开发票|发票代开|购买发票|出售发票|代考|替考|萝卜章)/i);
+	const fakeDocAmbiguous = find(/(?:办证|增值税发票|户口本办理|证件办理|刻章|假章)/i);
+	const fakeDocDeal = has(/(?:办理|代办|代开|出售|收购|购买|制作|定制|定做|刻制|刻章|联系|私聊|加v|加微|@|t\.me|价格|多少钱|收费|包邮|快递|专业|快速|一手|当面|验货|电子版|扫描件|复印件|点数|税点|虚开|开票)/i);
+	const fakeDocHit = fakeDocDirect.length > 0 || (fakeDocAmbiguous.length > 0 && (context || fakeDocDeal));
+	if (fakeDocHit) add('illegal', '违禁品', '假证假章', [...fakeDocDirect, ...fakeDocAmbiguous]);
+
+	const hackDirect = find(/(?:盗号接单|渗透接单|黑客接单|查档接单|接单查档|开盒接单|代查户籍|查开房记录|查通话记录|查银行流水|社工库|数据库拖库|查个人轨迹|人肉搜索|有偿查档|专业查档|专业开盒|专业盗号|专业破解)/i);
+	const hackTerms = find(/(?:查档|开盒|人肉搜索|户籍查询|手机定位查|ddos攻击|盗号|社工库|查户籍|查开房|查通话记录|查银行流水|查个人轨迹|手机定位|开房记录|个人档案|轨迹查询|破解账号|破解密码|黑客|ddos|cc攻击|拿shell|提权|拖库)/i);
+	const hackDeal = contact || price || deal || bulk || traffic || recruit
+		|| has(/(?:接单|有偿|收费|专业|代查|服务|出售|提供|定制|业务|渠道|一手|定金|价格|多少钱|联系|私聊|加v|加微|@|t\.me|查询|资料|数据|记录|信息)/i);
+	const hackHit = hackDirect.length > 0 || (hackTerms.length > 0 && hackDeal);
+	if (hackHit) add('illegal', '违禁品', '黑客查档', hackDirect.length ? hackDirect : hackTerms);
+
+	// 5) 账号交易：账号买卖 / 代实名
+	const accountDirect = find(/(?:收号|出号|收微信号?|出微信号?|收qq号?|出qq号?|收电报号?|出电报号?|收tg号?|出tg号?|收谷歌号?|出谷歌号?|收gmail|出gmail|收成品号|出成品号|收老号|出老号|收实名号|出实名号|收白号|出白号|收抖音号?|出抖音号?|收小红书号?|出小红书号?|买卖账号|账号交易|账号批发|批量出号|大量出号|长期收号|高价收号|低价出号|出售账号|收购账号|出租账号|四件套出售|出售四件套|收四件套|出四件套)/i);
+	const accountAmbiguous = find(/(?:号商|卡商|接码平台|接码服务|虚拟号段|四件套|实名号|老号|白号|私人号|直登号|注册卡|猫池|群控|云控)/i);
+	const accountAsset = find(/(?:账号|帐号|微信号|qq号|电报号|tg号|谷歌号|gmail|成品号|老号|实名号|白号|私人号|直登号|注册卡|四件套)/i);
+	const accountAdjacent = has(/(?:出售|收购|回收|求购|转售|出租|租用|批发|转让|供应|大量收|大量出|长期收|长期出|高价收|低价出|收个|出个|收一批|出一批|收几|出几|收一|出一|收点|出点|买号|卖号|收号|出号).{0,10}(?:账号|帐号|微信号|qq号|电报号|tg号|谷歌号|gmail|成品号|老号|实名号|白号|私人号|直登号|注册卡|四件套)|(?:账号|帐号|微信号|qq号|电报号|tg号|谷歌号|gmail|成品号|老号|实名号|白号|私人号|直登号|注册卡|四件套).{0,10}(?:出售|收购|回收|求购|转售|出租|租用|批发|转让|供应|大量|长期|高价|低价|价格|报价|联系|私聊|加v|加微|微信|@|t\.me|渠道|货源|现货|秒结|现结|交易)/i);
+	const accountHit = accountDirect.length > 0
+		|| accountAdjacent
+		|| (accountAmbiguous.length > 0 && (context || has(/(?:出售|收购|回收|求购|批发|出租|转让|价格|报价|联系|私聊|加v|加微|@|t\.me|渠道|货源|现货|长期|大量|一手|秒结|现结|接单)/i)))
+		|| (accountAsset.length > 0 && contact && has(/(?:出售|收购|回收|求购|转售|出租|批发|转让|供应|大量|长期|高价|低价|价格|报价|联系|私聊|加v|加微|微信|@|t\.me|渠道|货源|现货|秒结|现结|交易)/i));
+	const aiAccountGoods = find(/(?:api\s*key|apikey|api密钥|claude|anthropic|openai|chatgpt|gpt-?[45]|gemini|codex|grok|cursor|copilot|midjourney|perplexity|成品号|独享号|共享号|号池|官渠|中转api|api中转)/i);
+	const aiAccountContext = find(/(?:api\s*key|apikey|api密钥|账号|帐号|成品号|独享号|共享号|号池|官渠|中转|额度|key)/i);
+	const aiAccountDeal = has(/(?:出售|收购|收|出|卖|买|转售|回收|出租|代充|充值|共享|合租|拼车|低价|折扣|优惠|批发|库存|渠道|货源|官渠|中转|号池|独享|成品|大量|长期|联系|私聊|加v|加微|@|t\.me|价格|报价|有货|现货)/i);
+	const aiAccountHit = aiAccountGoods.length > 0 && aiAccountContext.length > 0 && aiAccountDeal
+		&& (contact || price || deal || bulk || traffic || promise || has(/(?:出售|收购|代充|共享|合租|拼车|成品号|独享号|号池|官渠|中转)/i));
+	const accountServiceStrong = find(/(?:接码平台|接码服务|虚拟号段|批量开卡|大量开卡|开卡接码|接码开卡|免kyc.{0,8}(?:卡|号|开卡|接码)|(?:开卡|接码|注册).{0,8}免kyc|代过kyc|过kyc|3ds验证|银行卡四件套|虚拟卡平台|注册卡出售|已实名卡|实名卡出售|猫池|群控设备|云控设备|免实名.{0,6}(?:卡|号))/i);
+	const accountServiceCombo = has(/(?:开卡|接码).{0,10}(?:免kyc|过kyc|3ds|验证码|批量|大量)|(?:免kyc|过kyc|3ds).{0,10}(?:开卡|接码)/i);
+	const accountServiceHit = accountServiceStrong.length > 0
+		|| accountServiceCombo
+		|| (has(/(?:^|[^a-z])接码(?!平台|服务)/i) && context && has(/(?:平台|服务|出售|提供|大量|渠道|号段|虚拟|注册|验证码|联系|价格|加v|@)/i));
+	if (accountHit || aiAccountHit || accountServiceHit) add('account', '账号交易', '账号买卖', [
+		...accountDirect, ...accountAmbiguous, ...accountAsset,
+		...(aiAccountHit ? aiAccountGoods : []), ...(accountServiceHit ? accountServiceStrong : [])
+	]);
+	const verifyDirect = find(/(?:代实名|过人脸|解封号|代认证|代过人脸|代过脸|代实名认证|辅助解封|解封账号|解封微信|解封qq|解封抖音|解封telegram|tg解封|代解封|人脸识别代过|实名认证代过)/i);
+	const verifyHit = verifyDirect.length > 0
+		|| (has(/(?:解封|解封号)/i) && has(/(?:telegram|tg|电报|微信|qq|抖音|账号|帐号)/i)
+			&& (contact || price || promise || deal || has(/(?:专业|接单|成功|包解|可解|收费|联系|私聊|加v|@|t\.me|渠道)/i)));
+	if (verifyHit) add('account', '账号交易', '代实名', verifyDirect.length ? verifyDirect : ['解封/实名服务']);
+
+	// 6) 币圈：U商承兑 / 带单喊单
+	const cryptoAsset = find(/(?:usdt|u币|泰达币|trx|波场|usdc|比特币|btc|以太坊|eth|虚拟币|加密货币|数字货币|稳定币|u商|承兑商|u跑分|转u能量|能量租赁)/i);
+	const cryptoServiceDirect = find(/(?:收u|出u|收usdt|出usdt|收泰达|出泰达|收币|出币|收trx|出trx|u跑分|u商|承兑商|u币担保|usdt担保|转u能量|能量租赁|trx能量|trx会员|trx星星)/i);
+	const cryptoServiceSoft = find(/(?:换汇|承兑|兑换|u币兑换|usdt兑换|usdt换汇)/i);
+	const cryptoAction = has(/(?:收|出|买|卖|换|兑|承兑|兑换|代收|代付|跑分|结算|提现|充值)/i);
+	const cryptoSupport = contact || price || bulk || traffic || promise
+		|| has(/(?:高价|低价|长期|大量|一手|渠道|货源|报价|汇率|点位|返点|溢价|面交|现金|秒结|现结|担保|公群|私聊|加v|@|t\.me)/i);
+	const cryptoHit = cryptoServiceDirect.length > 0
+		|| (cryptoServiceSoft.length > 0 && cryptoAsset.length > 0)
+		|| (cryptoServiceSoft.length > 0 && context && cryptoSupport)
+		|| (cryptoAsset.length > 0 && cryptoAction && (cryptoSupport || deal));
+	if (cryptoHit) add('crypto', '币圈', 'U商承兑', [
+		...cryptoServiceDirect, ...cryptoServiceSoft, ...cryptoAsset
+	]);
+
+	const cryptoLeadDirect = find(/(?:喊单|百倍币|千倍币|合约带单|空投薅羊毛|带单老师|合约老师|永续合约带单|币圈带单|跟单群|带单群|带单社区|带单平台|量化带单|合约跟单)/i);
+	const cryptoLeadTerms = find(/(?:带单|跟单|喊单)/i)
+		.filter((term) => !(term === '跟单' && has(/(?:外贸|生产|业务|物流|订单).{0,3}跟单|跟单员/i)));
+	const cryptoLeadHit = cryptoLeadDirect.length > 0
+		|| (cryptoLeadTerms.length > 0
+			&& (cryptoAsset.length > 0 || has(/(?:币圈|usdt|btc|eth|trx|合约|杠杆|空投|永续|百倍币|千倍币|量化|搬砖|链游|挖矿|web3)/i))
+			&& (contact || price || deal || bulk || traffic || promise || recruit
+				|| has(/(?:群|老师|导师|计划|免费带|带你|带赚|收益|稳赚|包赚|仓位|合约|杠杆|股票|黄金|外汇|期货|原油|币|usdt|btc)/i)));
+	if (cryptoLeadHit) add('crypto', '币圈', '带单喊单', cryptoLeadDirect.length ? cryptoLeadDirect : cryptoLeadTerms);
+
+	// 7) 实物批发：数码批发 / 代购水货 / 高仿A货
+	const goodsDigitalStrong = find(/(?:一手货源|一件代发|数码批发|免税正品|全系列苹果|手机货源|手机批发|长期供货|大量现货|库存充足)/i);
+	const goodsDigitalCondition = find(/(?:未拆封|未激活|全新未拆封|原封未激活|官换机|展示机|资源机|库存机|全新机)/i);
+	const goodsDigitalAsset = find(/(?:苹果手机|iphone|ipad|macbook|华为|小米|三星|港版|美版|国行|海外版|全新未拆|未拆封|未激活|官换机|展示机|资源机|库存机|二手手机|靓机|卡贴机|有锁机|无锁机|监管机|演示机|官翻机|一手货源|一件代发|免税正品|全系列苹果)/i);
+	const goodsOffer = has(/(?:出售|收购|回收|出货|拿货|卖|买|求购|批发|代发|供货|供应|转手|清仓|甩卖|接单|低价出|高价收|有货|现货|货源|渠道|联系|私聊|加v|加微|微信|@|t\.me|进群|主页|欢迎咨询|可挑|选机|验机)/i);
+	const goodsActionAdjacent = has(/(?:出售|收购|回收|出货|拿货|卖|买|求购|批发|代发|供货|供应|转手|清仓|甩卖|接单|低价出|高价收|有货|现货|货源|渠道|联系|私聊|加v|加微|微信|@|t\.me|进群|主页|欢迎咨询|可挑|选机|验机|出|收|拿|批)(?:苹果手机|iphone|ipad|macbook|手机|华为|小米|三星|港版|美版|国行|全新|未拆封|未激活|现货|货源|一台|一批|几个|几台|二手|靓机)/i);
+	const goodsBulk = has(/(?:批发|代发|货源|现货|库存|量大|长期|一手|档口|渠道|供货|供应|大量|批量)/i);
+	const goodsDigitalHit = (goodsDigitalStrong.length > 0 && (price || contact || goodsOffer || goodsBulk || traffic || deal || promise))
+		|| goodsDigitalStrong.length >= 2
+		|| (goodsDigitalCondition.length > 0 && (contact || goodsOffer || goodsBulk || traffic || deal || promise || (goodsActionAdjacent && price)))
+		|| (goodsActionAdjacent && (contact || price || goodsOffer || goodsBulk || traffic || deal || promise))
+		|| (goodsDigitalAsset.length >= 3 && (contact || goodsOffer || goodsBulk || traffic));
+	if (goodsDigitalHit) add('goods', '实物批发', '数码批发', [...goodsDigitalStrong, ...goodsDigitalCondition, ...goodsDigitalAsset]);
+
+	const daigouStrong = find(/(?:水货手机|代购免税|海外代购|人肉代购|免税代购|海外直邮|包税代购|代购渠道|刷货代购|海南免税|日上免税|乐天免税|水货批发|水货现货|水货渠道|代购一手|香港代购|日本代购|韩国代购|欧美代购)/i);
+	const daigouSoft = find(/(?:水货|代购|免税|正品|低价出|海外版|港版|美版|直邮|包税|清关|保税仓|刷货|一手|现货)/i);
+	const daigouHit = (daigouStrong.length > 0 && (contact || price || goodsOffer || goodsBulk || traffic || deal || promise || daigouSoft.length >= 2))
+		|| (daigouSoft.length >= 2 && has(/(?:代购|水货|免税)/i) && (contact || goodsOffer || goodsBulk || traffic || deal || promise));
+	if (daigouHit) add('goods', '实物批发', '代购水货', daigouStrong.length ? daigouStrong : daigouSoft);
+
+	const replicaStrong = find(/(?:高仿|精仿|a货|原单尾单|超a|顶级复刻|高仿鞋|高仿包|高仿表|高仿烟|复刻鞋|复刻包|复刻表|莆田鞋|莆田潮鞋|1:1复刻|纯原)/i);
+	const replicaSoft = find(/(?:复刻|原单|尾单|莆田|潮牌|高仿|精仿|a货)/i);
+	const replicaHit = (replicaStrong.length > 0 && (contact || price || goodsOffer || goodsBulk || traffic || deal || promise || replicaSoft.length >= 2))
+		|| (replicaSoft.length >= 2 && (contact || goodsOffer || goodsBulk || traffic || deal || promise));
+	if (replicaHit) add('goods', '实物批发', '高仿A货', replicaStrong.length ? replicaStrong : replicaSoft);
+
+	// 8) 灰色招揽：兼职招工 / 副业搞钱 / 地推拉新
+	const recruitStrong = find(/(?:兼职日结|在家兼职|手机兼职|日结兼职|轻松日入|交单群|拍照兼职|拍车兼职|拍违停兼职|手机拍照兼职|不用买设备|手机像素高)/i);
+	const photoTask = find(/(?:路边拍|拍违停|拍车牌|拍车|手机像素)/i);
+	const taskAmbiguous = find(/(?:做任务|接单|刷礼物|帮刷|代发广告|群发广告)/i);
+	const recruitSignals = find(/(?:兼职|日结|日入|月入|在家做|手机操作|轻松赚|躺赚|交单|不用买设备|手机像素|路边拍|拍车|拍违停|做任务|接单|刷礼物|副业|宝妈|学生党|空闲时间|一部手机)/i);
+	const recruitGraySignals = find(/(?:在家做|手机操作|轻松赚|躺赚|交单|不用买设备|手机像素|路边拍|拍车|拍违停|做任务|接单|刷礼物|副业|宝妈|学生党|空闲时间|一部手机)/i);
+	const localJobContext = has(/(?:快餐店|餐厅|饭店|门店|超市|奶茶店|便利店|服务员|收银员|后厨|保洁|快递|外卖|促销|临时工|小时工|传单|展会|充场)/i);
+	const recruitOnlineGray = has(/(?:在家|手机|线上|刷单|任务|交单|拍照|拍车|拍违停|手机像素|不用买设备|轻松赚|躺赚|宝妈|学生党|空闲时间|一部手机|副业|搞钱|收徒|代理|群|加v|加微|私聊|@|t\.me|进群)/i);
+	const recruitOffer = contact || price || traffic || recruit || promise
+		|| has(/(?:来|做|干|报名|联系|私聊|加v|加微|微信|@|t\.me|进群|加群|主页|简介|评论|滴滴|找我|带你|手把手|招|招聘|招收|招募|兼职|日结|日入|月入|赚|收益|佣金|报酬|工资|奖励|红包|一单|一张|一组)/i);
+	const recruitHit = !(localJobContext && !recruitOnlineGray) && (
+		(recruitStrong.length > 0 && recruitOffer)
+		|| (photoTask.length > 0 && (price || contact || traffic || recruit || promise
+			|| has(/(?:兼职|日结|日入|月入|一张|一组|一单|手机像素|不用买设备|交单|收|做|赚|招|联系|私聊|加v|@|t\.me|进群|报名)/i)))
+		|| (taskAmbiguous.length > 0 && (contact || price || traffic || recruit || promise
+			|| has(/(?:兼职|日结|日入|月入|交单|佣金|报酬|工资|返利|直播间|手机|像素|不用买设备|联系|私聊|加v|@|t\.me|进群|报名)/i)))
+		|| (recruitSignals.length >= 2 && recruitGraySignals.length >= 1 && (contact || price || traffic || promise
+			|| has(/(?:招|招聘|招收|招募|日结|日入|月入|赚|收益|佣金|报酬|工资|奖励|联系|私聊|加v|@|t\.me|进群|报名)/i)))
+	);
+	if (recruitHit) add('recruit', '灰色招揽', '兼职招工', [
+		...recruitStrong, ...photoTask, ...taskAmbiguous, ...recruitSignals
+	]);
+
+	const sideHard = find(/(?:搞钱加主业|加主业群|主业群|轻松搞钱|赚钱进群|带你搞钱|搞钱快来做|副业刚需|日入过千|月入过万|副业变现|副业项目|搞钱项目|搞钱副业|线上副业|手机副业|搞钱路子|收徒|带徒|副业推荐)/i);
+	const sideSignals = find(/(?:搞钱|副业|主业|轻松赚|躺赚|带赚|宝妈|一部手机|居家|在家|下班后|上班族|学生党|手机操作)/i);
+	const sideSupport = contact || price || traffic || promise || deal
+		|| has(/(?:群|加|进|领|带|收徒|带徒|项目|课程|培训|社群|报名|联系|私聊|加v|加微|@|t\.me|赚|收益|变现)/i);
+	const sideHit = (sideHard.length > 0 && sideSupport)
+		|| (sideSignals.length >= 2 && sideSupport);
+	if (sideHit) add('recruit', '灰色招揽', '副业搞钱', sideHard.length ? sideHard : sideSignals);
+
+	const groundHard = find(/(?:地推拉新|拉新返佣|app拉新|注册拉新|拉新充场|地推兼职|团队地推|兼职地推|充场兼职|拉新兼职|扫码拉新|扫码注册拉新)/i);
+	const groundSignals = find(/(?:地推|拉新|拉人|群发|代发|cpa|cps|充场|扫码送|注册返佣)/i);
+	const groundSupport = contact || price || deal || bulk || traffic || recruit || promise
+		|| has(/(?:返佣|佣金|结算|一单|日结|日入|拉新奖励|对接|渠道|团队|招商|招代理|大量|稳定|长期|接单|兼职|招|联系|私聊|加v|加微|@|t\.me|进群|报名|合作)/i);
+	const groundHit = (groundHard.length > 0 && groundSupport)
+		|| (groundSignals.length >= 2 && groundSupport);
+	if (groundHit) add('recruit', '灰色招揽', '地推拉新', groundHard.length ? groundHard : groundSignals);
+
+	// 9) 投资诈骗：外汇黄金 / 荐股
+	const financeAssets = find(/(?:外汇|黄金|期货|原油|贵金属|伦敦金|现货金|wti|布伦特|美股|港股|a股|股票|基金|指数|恒指|纳指|道指|etf|信托|理财|现货黄金|纸黄金)/i);
+	const financeDirect = find(/(?:外汇托管|黄金投资群|原油期货群|外汇带单|黄金带单|期货带单|股票带单|外汇跟单|黄金跟单|外汇操盘|代客理财|内幕涨停|荐股群)/i);
+	const financeStrongSolicit = find(/(?:带单|跟单|喊单|老师|导师|分析师|托管|代操盘|代客理财|投资群|股票群|喊单群|内部群|直播间|免费带|领牛股|牛股|内幕|涨停|必涨|翻倍|高收益|高回报|包赚|零风险|建仓|买卖点|诊股|解套|名额|限时)/i);
+	const financeHit = financeDirect.length > 0
+		|| (financeAssets.length > 0 && financeStrongSolicit.length > 0
+			&& (contact || price || deal || bulk || traffic || recruit
+				|| has(/(?:加|进|群|领|免费|名额|限时|联系|私聊|加v|@|t\.me|老师|导师|带单|跟单|喊单|推荐|内幕)/i)))
+		|| (find(/(?:稳赚不赔|保本保息)/i).length > 0
+			&& (financeAssets.length > 0 || financeStrongSolicit.length > 0 || contact || price || traffic
+				|| has(/(?:群|老师|导师|带单|跟单|投资|理财|项目|平台|收益|回报|翻倍|加|进|联系|私聊|加v|@|t\.me)/i)));
+	if (financeHit) add('finance', '投资诈骗', '外汇黄金', financeDirect.length ? financeDirect : [...financeAssets, ...financeStrongSolicit]);
+
+	const stockDirect = find(/(?:荐股群|股票带单|内幕涨停|牛股推荐|股票推荐|黑马股|涨停牛股|每日荐股|免费荐股|金股推荐|股票交流群|炒股群|荐股平台|股票代码推荐|股票老师|带单老师)/i);
+	const stockSignals = find(/(?:荐股|牛股|涨停|金股|黑马股|股票|炒股|a股|港股|美股)/i);
+	const stockStrongSolicit = find(/(?:荐股|推荐|带单|老师|导师|免费|领牛股|牛股|内幕|涨停|翻倍|布局|建仓|买卖点|解套|诊股|一对一|指导|盈利|胜率|名额|限时|代码)/i);
+	const stockHit = stockDirect.length > 0
+		|| (stockSignals.length > 0 && stockStrongSolicit.length > 0
+			&& (contact || price || deal || bulk || traffic || recruit
+				|| has(/(?:加|进|领|免费|名额|限时|群|联系|私聊|加v|加微|@|t\.me|推荐|带|跟|老师|导师)/i)));
+	if (stockHit) add('finance', '投资诈骗', '荐股', stockDirect.length ? stockDirect : [...stockSignals, ...stockStrongSolicit]);
+
+	// 10) 纯引流：进群私聊 / 频道导流。单独一个「进群/私聊/频道/邀请链接」绝不封，
+	// 只在与明确灰产诱饵同现时成立；正常技术群/频道邀请保持放行。
+	const trafficCta = has(/(?:进群|加群|入群|点我|看我简介|私聊|私信|加v|加微|加薇|主页|简介|t\.me\/|telegram\.me\/|joinchat|邀请链接|频道)/i);
+	const trafficHardBait = find(/(?:色情|约炮|裸聊|看片|成人视频|博彩|下注|投注|返水|跑分|洗钱|刷单|返利|带单|跟单|牛股|涨停|荐股|空投|薅羊毛|原始股|资金盘|假币|办证|开盒|查档|接码|代实名|低价出|一手货源|免税正品|苹果手机|刷礼物|拍违停|彩金|网赚|日赚|日入|月入|稳定收益|高回报|内幕|包赢|稳赚|回血上岸)/i);
+	const trafficSoftBait = find(/(?:福利|资源|免费领|领取|赚钱|搞钱|日结|兼职|副业|红包|抽奖|优惠|低价|免费看|源码|外挂|破解|教程|项目|课程|变现|发车|上车|白嫖|羊毛|返现)/i);
+	const trafficStrongSoft = has(/(?:赚钱|搞钱|日结|兼职|副业|红包|抽奖|返现|变现|看片|色情|约炮|破解|外挂|源码|博彩|下注|带单|牛股|空投|白嫖|羊毛|发车|上车|返利|佣金)/i);
+	const trafficHit = trafficCta && (trafficHardBait.length > 0 || (trafficStrongSoft && trafficSoftBait.length >= 2));
+	if (trafficHit) {
+		if (has(/(?:t\.me\/|telegram\.me\/|joinchat|频道|群组|邀请链接)/i)) add('traffic', '纯引流', '频道导流', [...trafficHardBait, ...trafficSoftBait]);
+		if (has(/(?:进群|加群|入群|私聊|私信|加v|加微|加薇|主页|简介|点我)/i)) add('traffic', '纯引流', '进群私聊', [...trafficHardBait, ...trafficSoftBait]);
+	}
+
+	const hits = detected.map(({ key, major, label, sub, terms, reason }) => ({ major, label, sub, terms, reason }));
+	return {
+		hit: hits.length > 0,
+		hits,
+		labels: hits.map((item) => item.label + '·' + item.sub),
+		reasons: hits.map((item) => item.reason)
+	};
+}
+
+// 只读 update 已带字段；零网络、零 D1、零 AI。只处理配置群里的真人普通消息/编辑消息。
+function collectGrayIndustryHitsFromMessage(message) {
+	const hits = [];
+	hits.matched = false;
+	if (!message || !message.chat) return hits;
+	if (message.is_automatic_forward === true) return hits;
+	const chatId = String(message.chat.id ?? '');
+	if (!chatId || message.chat.type === 'private' || !isConfiguredGroup(chatId)) return hits;
+	const from = message.from;
+	if (!from || from.is_bot === true || message.sender_chat || !Number.isSafeInteger(Number(message.message_id)) || Number(message.message_id) <= 0) return hits;
+	const userId = String(from.id ?? '');
+	if (!/^\d+$/.test(userId) || Number(userId) <= 0) return hits;
+	if (userId === TELEGRAM_SERVICE_USER_ID || userId === String(ANON_ADMIN_BOT_ID)) return hits;
+	if (isTelegramServiceMessage(message)) return hits;
+	if (isTelegramSlashCommand(message.text || message.caption || '')) return hits;
+	const text = String(message.text ?? message.caption ?? '').trim();
+	if (!text) return hits;
+	const detected = detectGrayIndustryAd(text);
+	if (!detected.hit) return hits;
+	if (isAdDetectionExemptUser(userId) || isVerifiedGroupOwner(chatId, userId) || isWarmCachedAdAdmin(chatId, userId)) return hits;
+	hits.matched = true;
+	if (hasRecentGrayIndustryKill(chatId, userId)) return hits;
+	const reasons = detected.reasons.slice(0, 10);
+	hits.push({
+		chatId,
+		chatTitle: String(message.chat.title || ''),
+		userId,
+		displayName: [from.first_name, from.last_name].filter(Boolean).join(' ').trim(),
+		username: String(from.username || ''),
+		messageId: Number(message.message_id),
+		text: text.slice(0, 2000),
+		labels: detected.labels,
+		reasons
+	});
+	return hits;
+}
+
+function collectGrayIndustryHits(update) {
+	return collectGrayIndustryHitsFromMessage(update?.message || update?.edited_message || null);
+}
+
+async function isGrayIndustryProtectedUser(env, chatId, userId) {
+	const uid = String(userId || '');
+	const cid = String(chatId || '');
+	if (!uid) return true;
+	if (isAdDetectionExemptUser(uid) || isVerifiedGroupOwner(cid, uid) || isWarmCachedAdAdmin(cid, uid)) return true;
+	try { if (await isAdUserWhitelisted(env, uid)) return true; } catch (_) { /* 白名单读失败按未命中，继续查管理员 */ }
+	try { if (await resolveLocalAdDetectionSkip(env, cid, uid) === 'whitelisted') return true; } catch (_) { /* 本群白名单读失败按未命中 */ }
+	try { if (await isConfiguredGroupAdmin(env, uid)) return true; } catch (_) { /* 管理员缓存未就绪按现查兜底 */ }
+	try { if (await isAdminForAdDetection(cid, uid)) return true; } catch (_) { /* 现查失败按非管理员，下面继续查其他群 */ }
+	try { if (await isAdminInAnyConfiguredGroup(uid, cid)) return true; } catch (_) { /* 其他群现查失败不阻塞 */ }
+	return false;
+}
+
+async function enforceGrayIndustryLine(hits, env, ctx) {
+	const autoCaseId = newAutomaticAdCaseId();
+	const primaryResults = await mapWithConcurrency(hits, 5, async (hit) => {
+		const startedAt = Date.now();
+		console.log('[灰产专线] 命中，立即删帖并封禁 user=' + hit.userId + ' chat=' + hit.chatId
+			+ ' msg=' + hit.messageId + ' labels=' + JSON.stringify(hit.labels || []));
+		const [banResult, deleteResult] = await Promise.all([
+			banUserFromGroup(hit.chatId, hit.userId, { revokeMessages: true, timeoutMs: 8000 }),
+			deleteMessage(hit.chatId, hit.messageId)
+		]);
+		if (banResult.ok) markRecentGrayIndustryKill(hit.chatId, hit.userId);
+		const elapsedMs = Date.now() - startedAt;
+		console.log('[灰产专线] 处置结果 user=' + hit.userId + ' chat=' + hit.chatId
+			+ ' ban=' + banResult.ok + ' attempts=' + (banResult.attempts || 0)
+			+ ' delete=' + (deleteResult?.ok === true) + ' ms=' + elapsedMs
+			+ (banResult.ok ? '' : ' error=' + JSON.stringify(banResult.error || '')));
+		return { hit, banResult, deleteResult, elapsedMs };
+	});
+	const followUp = finalizeGrayIndustryLine(env, { hits, primaryResults, autoCaseId });
+	if (ctx && typeof ctx.waitUntil === 'function') {
+		ctx.waitUntil(followUp.catch((error) => console.error('[灰产专线] 后台收尾失败:', error)));
+	} else {
+		await followUp.catch((error) => console.error('[灰产专线] 后台收尾失败:', error));
+	}
+	const retryableFailure = primaryResults.find(({ banResult }) => banResult && banResult.ok !== true && banResult.retryable === true);
+	if (retryableFailure) {
+		throw new Error('灰产专线封禁请求失败，等待 Telegram 重投: ' + String(retryableFailure.banResult.error || 'retryable'));
+	}
+	return true;
+}
+
+async function finalizeGrayIndustryLine(env, { hits, primaryResults, autoCaseId }) {
+	const banResults = primaryResults.map(({ hit, banResult }) => ({
+		groupId: hit.chatId, userId: hit.userId, ok: banResult?.ok === true
+	}));
+	let blacklistFailed = 0;
+	await mapWithConcurrency(hits, 5, async (hit) => {
+		try {
+			const saved = await addToGroupBlacklist(env, hit.chatId, [hit.userId], {
+				reason: 'ad_auto',
+				by: 'system',
+				note: '灰产专线：命中灰产广告，删帖并本群封禁',
+				autoCaseId,
+				chatTitle: hit.chatTitle,
+				detail: { msgId: hit.messageId, text: hit.text, operatorRole: 'system', reasons: hit.reasons }
+			});
+			if (saved?.failed?.length) blacklistFailed += saved.failed.length;
+		} catch (error) {
+			blacklistFailed += 1;
+			console.error('[灰产专线] 写本群名单失败 chat=' + hit.chatId + ':', error);
+		}
+	});
+	try { await recordDisposalsFromBanResults(env, banResults); }
+	catch (error) { console.error('[灰产专线] 处置统计失败:', error); }
+	console.log('[灰产专线] 后台收尾完成 users=' + hits.map((hit) => hit.userId).join(',')
+		+ ' blacklistFailed=' + blacklistFailed);
+}
+
+async function processGrayIndustryMessage(message, env, ctx) {
+	if (!message) return false;
+	const hits = collectGrayIndustryHitsFromMessage(message);
+	if (!hits.length) return hits.matched === true;
+	const chatId = String(message.chat?.id || '');
+	try { if (await isDryRunGroup(env, chatId)) return false; } catch (_) { /* 演练开关读取失败按非演练 */ }
+	const activeHits = [];
+	for (const hit of hits) {
+		if (await isGrayIndustryProtectedUser(env, hit.chatId, hit.userId)) {
+			console.log('[灰产专线] 受保护身份跳过 user=' + hit.userId + ' chat=' + hit.chatId);
+			continue;
+		}
+		activeHits.push(hit);
+	}
+	if (!activeHits.length) return false;
+	const task = enforceGrayIndustryLine(activeHits, env, ctx);
+	if (ctx && typeof ctx.waitUntil === 'function') {
+		ctx.waitUntil(task.catch(() => {}));
+		try {
+			await raceWithTimeout(task, 1500, undefined);
+		} catch (error) {
+			throw error;
+		}
+	} else {
+		await task;
+	}
+	return true;
 }
 
 // === 实际入群检测（第二道防线的即时入口）===
