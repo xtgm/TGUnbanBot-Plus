@@ -756,7 +756,7 @@ export default {
 		// 放在 FED 之前判断，表达式不同，互不干扰；两条都失败也只记日志，不影响下一条 cron。
 		if (controller?.cron === AD_RESUME_CRON) {
 			try {
-				const pending = await resumeAdPendingDetections(env);
+				const pending = await resumeAdPendingDetections(env, ctx);
 				if (pending.checked) console.log('[补判] 本轮检查 ' + pending.checked + ' 条，补处置 ' + pending.resolved + ' 条');
 			} catch (error) { console.error('[补判] 本轮失败：' + formatD1SchemaError(error)); }
 			try {
@@ -5011,7 +5011,9 @@ const AD_RESUME_DETECT_BUDGET_MS = 20000;
 // 入群链单独预算：webhook 的 60 秒是共享的，图片/头像/模型全串进去会拖死整个群。
 const AD_JOIN_DETECT_BUDGET_MS = 15000;
 // 同一条现场最多重判几次；账本目标最多补试几次。超过即收口，避免无限重试。
-const AD_RESUME_DETECT_MAX_ATTEMPTS = 3;
+// 2026-12-20：3 → 5。旧重放把 clean / 正常也当失败重试再 dropped，3 次窗口只剩 ~90 秒；
+// 模型侧连续超时/坏 JSON 或重放遇到瞬时 D1 抖动时，5 次（约 3 分钟）才够撑到上游恢复。
+const AD_RESUME_DETECT_MAX_ATTEMPTS = 5;
 const AD_RESUME_CASE_MAX_ATTEMPTS = 3;
 const FED_PAGE_LIMIT = 500;
 const FED_SYNC_MAX_PAGES = 20;          // 一次 cron 最多拉 1 万条，剩下的下一轮接着拉
@@ -13021,19 +13023,22 @@ async function enqueueAdPendingDetection(env, kind, payload, reason = 'timeout')
 		// D1 单值有上限；超大现场宁可不入队，也不能让写库失败把整轮 cron 拖死。
 		if (json.length > 900000) { console.warn('[补判] 现场过大，跳过入队 ' + id); return false; }
 		const now = Math.floor(Date.now() / 1000);
-		await env.DB.prepare("INSERT INTO ad_pending_detections(id,kind,chat_id,user_id,payload_json,created_at,next_at,attempts,state) VALUES(?,?,?,?,?,?,?,0,'pending') ON CONFLICT(id) DO UPDATE SET next_at=excluded.next_at,state='pending',payload_json=excluded.payload_json")
+		await env.DB.prepare("INSERT INTO ad_pending_detections(id,kind,chat_id,user_id,payload_json,created_at,next_at,attempts,state) VALUES(?,?,?,?,?,?,?,0,'pending') ON CONFLICT(id) DO UPDATE SET next_at=excluded.next_at,state='pending',payload_json=excluded.payload_json,attempts=CASE WHEN ad_pending_detections.state IN ('done','dropped') THEN 0 ELSE ad_pending_detections.attempts END")
 			.bind(id, kind, chatId, userId, json, now, now).run();
 		console.log('[补判] 超时现场已入队 ' + id + '（' + reason + '）');
 		return true;
 	} catch (error) { console.error('[补判] 入队失败: ' + formatD1SchemaError(error)); return false; }
 }
 
-async function resumeAdPendingDetections(env) {
+async function resumeAdPendingDetections(env, ctx = null) {
 	if (!env?.DB || !await ensureAdPendingDetectionTable(env)) return { checked: 0, resolved: 0 };
 	const now = Math.floor(Date.now() / 1000);
 	// 单轮 5 条并发：每条最慢 20 秒，并发后整轮仍能在一分钟内收口，账本补杀也排得上。
 	const rows = (await env.DB.prepare("SELECT id,kind,payload_json,attempts FROM ad_pending_detections WHERE state='pending' AND next_at<=? ORDER BY next_at LIMIT 5").bind(now).all())?.results || [];
-	let resolved = 0;
+	if (!rows.length) return { checked: 0, resolved: 0 };
+	// 消息/入群重放依赖广告检测表就绪；就绪检查只做一次。未就绪时只顺延不扣次数，
+	// 避免 D1 短暂抖动把待判现场直接烧成 dropped。
+	const ready = await adDetectionReady(env).catch(() => false);
 	const outcomes = await Promise.all(rows.map(async (row) => {
 		let payload = null;
 		try { payload = JSON.parse(row.payload_json || 'null'); } catch (_) { payload = null; }
@@ -13041,32 +13046,50 @@ async function resumeAdPendingDetections(env) {
 			await env.DB.prepare("UPDATE ad_pending_detections SET state='dropped' WHERE id=?").bind(row.id).run();
 			return false;
 		}
+		const attempts = Number(row.attempts) || 0;
+		if ((row.kind === 'join' || row.kind === 'message') && !ready) {
+			await env.DB.prepare("UPDATE ad_pending_detections SET next_at=? WHERE id=?").bind(now + 45, row.id).run();
+			return false;
+		}
 		let handled = false;
 		try {
 			if (row.kind === 'join') {
-				handled = await raceWithTimeout(screenAdJoinMember(env, payload.member || {}, {
+				// screenAdJoinMember 只有 pending / timeout / error 需要重判；clean / cooled /
+				// skipped / whitelisted / dryrun / partial 都是终态。旧实现只认 'banned'，
+				// 把 clean 也重试到上限再 dropped，白烧 3 轮检测和 AI 额度。
+				const verdict = await raceWithTimeout(screenAdJoinMember(env, payload.member || {}, {
 					chatId: String(payload.chatId || ''), chatTitle: payload.chatTitle || '',
 					messageId: payload.messageId || null, source: payload.source || 'chat_member',
 					joinDate: payload.joinDate || 0, joinApprover: payload.joinApprover || null,
 					joinRequest: payload.joinRequest || undefined
-				}), AD_RESUME_DETECT_BUDGET_MS, 'timeout') === 'banned';
+				}), AD_RESUME_DETECT_BUDGET_MS, 'timeout');
+				handled = verdict !== 'pending' && verdict !== 'timeout' && verdict !== 'error';
 			} else if (row.kind === 'body') {
 				// 正文 AI 重判：整段现场都在 payload 里，直接重跑同一入口。
 				// 确定性规则命中时直接作为第二证据送入（不再空耗模型额度）；否则重调模型。
+				// 模型仍失败时 applyAdBodyJudge 会自己把现场重新入队并置 out.requeued，
+				// 这里必须按「待重试」记账，不能把重新入队的 pending 误标成 done。
 				const bodyText = String(payload.bodyText || '');
 				const rule = detectStrongAdRule(bodyText);
 				const judged = rule.hit ? {
 					ok: true, isAd: true, type: rule.type, why: '确定性规则命中：' + rule.reason,
 					confidence: 0.95, ms: 0
 				} : undefined;
-				handled = await raceWithTimeout((async () => { await applyAdBodyJudge(env, bodyText, payload.input || {}, judged); return true; })(), AD_RESUME_DETECT_BUDGET_MS, 'timeout') === true;
+				const out = {};
+				const verdict = await raceWithTimeout((async () => {
+					await applyAdBodyJudge(env, bodyText, payload.input || {}, judged, out);
+					return out.requeued === true ? 'retry' : 'done';
+				})(), AD_RESUME_DETECT_BUDGET_MS, 'timeout');
+				handled = verdict === 'done';
 			} else {
-				handled = await raceWithTimeout(detectAdOnMessage(payload, env, null), AD_RESUME_DETECT_BUDGET_MS, false) === true;
+				// detectAdOnMessage 返回 false 只代表「这次没定罪」，不是失败；
+				// 旧实现只认 true 为完成，把干净的现场也重试到上限再 dropped。
+				const verdict = await raceWithTimeout(detectAdOnMessage(payload, env, ctx), AD_RESUME_DETECT_BUDGET_MS, 'timeout');
+				handled = verdict !== 'timeout';
 			}
 		} catch (error) {
 			console.error('[补判] 重放失败 ' + row.id + ': ' + formatD1SchemaError(error));
 		}
-		const attempts = Number(row.attempts) || 0;
 		if (handled) {
 			await env.DB.prepare("UPDATE ad_pending_detections SET state='done' WHERE id=?").bind(row.id).run();
 			return true;
@@ -13078,8 +13101,7 @@ async function resumeAdPendingDetections(env) {
 		await env.DB.prepare("UPDATE ad_pending_detections SET attempts=?,next_at=? WHERE id=?").bind(attempts + 1, now + 45, row.id).run();
 		return false;
 	}));
-	resolved = outcomes.filter(Boolean).length;
-	return { checked: rows.length, resolved };
+	return { checked: rows.length, resolved: outcomes.filter(Boolean).length };
 }
 
 // 账本补杀：只推进「已经写了黑名单、但逐群处置没跑到」的目标。
@@ -33907,10 +33929,14 @@ function adTraceHighlightText(text) {
 // 返回是否已定罪，供调用方记录。
 // 【2026-11-17】判定结果单独发一条通知（见 notifyAdBodyJudgeResult），
 // 不再往 evaluation.reasons 里掺 AI 行 —— 封禁回执的「判定依据」保持原样。
-async function applyAdBodyJudge(env, bodyText, input, judged) {
+async function applyAdBodyJudge(env, bodyText, input, judged, out) {
+	const strongRule = detectStrongAdRule(bodyText);
 	let verdict = judged;
 	if (!verdict) {
 		// 上下文只在这一步取：测试与兜底调用可以直接传 judged，跳过 D1 读。
+		// 确定性规则只负责「送模型 / 第二证据」，不能在实时链路单独定罪：
+		// 规则是宽进正则（如「代收 + 联系」「OpenAI 账号充值 + 联系客服」都会命中），
+		// 正常提问必须由模型判「不是广告」放行，不能绕过模型直接封。
 		const context = await buildAdBodyJudgeContext(env, input);
 		verdict = await judgeAdWithLLM(env, bodyText, context);
 	}
@@ -33937,7 +33963,6 @@ async function applyAdBodyJudge(env, bodyText, input, judged) {
 	const convictedRaw = record.ok && record.is_ad && record.confidence !== null && record.confidence >= AD_BODY_BAN_LINE;
 	let convicted = convictedRaw;
 	let profileBodyAi = null;
-	const strongRule = detectStrongAdRule(bodyText);
 	record.strongRule = strongRule.hit ? strongRule.type : '';
 	let repeatEligible = false;
 	let repeatBlocked = false;
@@ -34033,8 +34058,10 @@ async function applyAdBodyJudge(env, bodyText, input, judged) {
 	await writeAdScanState(env, adBodyJudgeKey(bodyText), JSON.stringify(record), record.at);
 	// 【2026-11-25 防卡死】模型侧失败（超时/坏 JSON/网络）不落终局：现场入队由每分钟 cron 重判。
 	// empty_text（没正文）与 no_ai_binding（配置缺失）重判也没用，直接放过。
-	if (!record.ok && record.error !== 'empty_text' && record.error !== 'no_ai_binding' && input?.message) {
-		await enqueueAdPendingDetection(env, 'body', { bodyText, input }, 'body_judge_' + String(record.error || 'failed').slice(0, 40));
+	if (!record.ok && record.error !== 'empty_text' && record.error !== 'no_ai_binding') {
+		// 供 cron 重放入口判断「这次是失败重排，不是已完成」，避免把重新入队的现场误标 done。
+		if (out && typeof out === 'object') out.requeued = true;
+		if (input?.message) await enqueueAdPendingDetection(env, 'body', { bodyText, input }, 'body_judge_' + String(record.error || 'failed').slice(0, 40));
 	}
 	if (!convicted) {
 		// 观察态也写审计痕迹：AI 判广告但被扣留/同文案首次出现，都能在 adbody_trace 查到。
@@ -42538,7 +42565,7 @@ async function pruneAdAutomaticCaseTargets(env, nowSeconds = Math.floor(Date.now
 // 扫描状态键：image_content_v* / dynamic_content_v1 / join_mute_restore 等
 // 都是一次性判定结果，60 天后没有价值。线上 4843 行 / 9 MB。
 // 【2026-11-25 防卡死】超时现场队列：cron 每分钟重放，不让现场无限积压。
-// 终态保留 3 天供复查；pending 超过 2 小时且试满 3 次的直接收口，
+// 终态保留 3 天供复查；pending 超过 2 小时且试满上限的直接收口，
 // 否则一条坏现场会每分钟被扫到、永远排在最前，把新现场挤到后面。
 async function pruneAdPendingDetections(env, nowSeconds = Math.floor(Date.now() / 1000)) {
 	if (!env?.DB) return { removed: 0 };
@@ -46631,44 +46658,85 @@ async function screenAdJoinMember(env, member, options = {}) {
     const inspection=adProfileInspectionMessage(member,chatId,options.chatTitle||'');
     if(options.source==='join_request')inspection.adJoinRequest=options.joinRequest||{date:0};
     if(joined){inspection.adJoinApproved=true;inspection.date=Number(options.joinDate)||0;inspection.adJoinApprover=options.joinApprover;}
-    // 【2026-11-25 防卡死】入群链单独预算：资料 + 头像 + 图片 + 模型串起来经常 15 秒以上，
-    // 吃满 25 秒总闸就会把整个 webhook 拖住。超时后底层继续跑（挂 waitUntil），
-    // 现场入队交给每分钟 cron 重判 —— 入群路径的「不卡死」和「不漏」同时保证。
-    const joinCollect=collectGlobalDryRunEvaluation(env,inspection,null,{source:options.source||'join',normalDetection:!drill,scopeChatId:chatId,
-      refreshProfile:true,config:options.config,whitelist:options.whitelist,reviewPool:'join',forceReview:true});
-    if(options.ctx&&typeof options.ctx.waitUntil==='function')options.ctx.waitUntil(Promise.resolve(joinCollect).catch(()=>{}));
-    const result=await raceWithTimeout(joinCollect,12000,null);
-    if(!result){
-      await enqueueAdPendingDetection(env,'join',{chatId:String(chatId||''),chatTitle:options.chatTitle||'',
-        messageId:options.messageId||0,source:options.source||'join',joinDate:Number(options.joinDate)||0,
-        joinApprover:options.joinApprover||null,joinRequest:options.joinRequest||null,
-        member:{id:member.id,first_name:member.first_name||'',last_name:member.last_name||'',username:member.username||'',is_bot:member.is_bot===true}},'join_budget');
-      return 'pending';
+    // 【2026-12-20 入群提速】第一道防线本来只在 quickJoinRequestGate 里做零 AI 资料快筛；
+    // 直接入群（chat_member / new_chat_members）仍要走完整采集（getChat / 头像 / 图片 / 链接），
+    // 且 forceReview:true 每次入群都无条件调一次模型。这里把同一套零 AI 资料判据前置：
+    // 命中直接处置（不再等视觉/链接/模型），未命中则把已取到的资料交给完整链路复用；
+    // 完整链路只按送审门决定是否调模型，干净资料不再每次入群都烧一次 AI。
+    const config=options.config||(options.config=loadAdDetectionConfig(env));
+    const whitelist=options.whitelist instanceof Set?options.whitelist:(options.whitelist=await loadAdDomainWhitelist(env));
+    const quickProfile=options.joinRequest?AD_JOIN_QUICK_PROFILES.get(options.joinRequest):null;
+    let profile=options.quickProfile||options.profile||quickProfile||null;
+    if(!profile){
+      try{profile=await fetchAdUserProfile(userId,member,{forceRefresh:true,timeoutMs:5000,deferRetry:true});}
+      catch(error){console.warn('[广告检测] 入群资料拉取失败，交回完整链路: '+String(error?.message||error));profile=null;}
     }
-    let evaluation=result.evaluation,pending=isAdDrillPendingEvaluation(evaluation,result.llmMemo);
-    // 【2026-11-26 第一道防线重做】昵称/用户名/简介/头像/会员标/个人频道全面分类；
-    // 头像 + 简介 + 个人频道 两处确认是广告 → 直接封禁，不再等后续校验。
-    if(evaluation.verdict!=='ban'&&!evaluation.proxyShareExempt){
-      const joinProfileMulti=judgeAdJoinProfileMulti(classifyAdProfileSlots(result.profile||{}));
-      if(joinProfileMulti.ban){
-        evaluation.verdict='ban';evaluation.positionHardBan=true;evaluation.layer='join_profile_multi';pending=false;
-        evaluation.reasons=markAdConvictLayer((evaluation.reasons||[]).concat(['第一道防线：资料卡多特征命中（'+joinProfileMulti.labels.join('、')+'）']),'第一道防线');
+    let fastEvaluation=null;
+    // 申请快筛已经用同一份资料跑过零 AI 判定（未命中才走到这里），不再重复评一遍。
+    if(profile&&profile.bioFetched===true&&!quickProfile){
+      const requestBio=typeof options.joinRequest?.bio==='string'?options.joinRequest.bio:'';
+      const fastProfile=requestBio.trim()&&requestBio.trim()!==String(profile.bio||'').trim()
+        ?{...profile,bio:requestBio}:profile;
+      try{
+        fastEvaluation=await evaluateAdSuspect(env,{profile:{
+          userId:String(userId||''),
+          firstName:fastProfile.firstName,lastName:fastProfile.lastName,username:fastProfile.username,
+          bio:fastProfile.bio,avatarId:fastProfile.avatarId,badgeId:fastProfile.badgeId,
+          customEmojiIds:fastProfile.customEmojiIds,adLinks:fastProfile.adLinks
+        },text:''},{config:{...config,aiEnabled:false},whitelist,skipMissingBioPenalty:false});
+        if(fastEvaluation.verdict!=='ban'&&!fastEvaluation.proxyShareExempt){
+          const fastMulti=judgeAdJoinProfileMulti(classifyAdProfileSlots(fastProfile));
+          if(fastMulti.ban){
+            fastEvaluation.verdict='ban';fastEvaluation.positionHardBan=true;fastEvaluation.layer='join_profile_multi';
+            fastEvaluation.reasons=markAdConvictLayer((fastEvaluation.reasons||[]).concat(['第一道防线：资料卡多特征命中（'+fastMulti.labels.join('、')+'）']),'第一道防线');
+          }
+        }
+      }catch(error){console.warn('[广告检测] 入群资料快筛异常，交回完整链路: '+String(error?.message||error));fastEvaluation=null;}
+    }
+    let evaluation=null,pending=false,result=null;
+    if(fastEvaluation&&fastEvaluation.verdict==='ban'){
+      evaluation=fastEvaluation;
+      console.log('[入群筛查] 资料零 AI 定罪，直接处置 user='+userId+' chat='+chatId+' layer='+evaluation.layer+' score='+evaluation.score);
+    }else{
+      // 【2026-11-25 防卡死】入群链单独预算：资料 + 头像 + 图片 + 模型串起来经常 15 秒以上，
+      // 吃满 25 秒总闸就会把整个 webhook 拖住。超时后底层继续跑（挂 waitUntil），
+      // 现场入队交给每分钟 cron 重判 —— 入群路径的「不卡死」和「不漏」同时保证。
+      const joinCollect=collectGlobalDryRunEvaluation(env,inspection,null,{source:options.source||'join',normalDetection:!drill,scopeChatId:chatId,
+        refreshProfile:true,config:options.config,whitelist:options.whitelist,reviewPool:'join',profile:profile||undefined});
+      if(options.ctx&&typeof options.ctx.waitUntil==='function')options.ctx.waitUntil(Promise.resolve(joinCollect).catch(()=>{}));
+      result=await raceWithTimeout(joinCollect,12000,null);
+      if(!result){
+        await enqueueAdPendingDetection(env,'join',{chatId:String(chatId||''),chatTitle:options.chatTitle||'',
+          messageId:options.messageId||0,source:options.source||'join',joinDate:Number(options.joinDate)||0,
+          joinApprover:options.joinApprover||null,joinRequest:options.joinRequest||null,
+          member:{id:member.id,first_name:member.first_name||'',last_name:member.last_name||'',username:member.username||'',is_bot:member.is_bot===true}},'join_budget');
+        return 'pending';
+      }
+      evaluation=result.evaluation;pending=isAdDrillPendingEvaluation(evaluation,result.llmMemo);
+      // 【2026-11-26 第一道防线重做】昵称/用户名/简介/头像/会员标/个人频道全面分类；
+      // 头像 + 简介 + 个人频道 两处确认是广告 → 直接封禁，不再等后续校验。
+      if(evaluation.verdict!=='ban'&&!evaluation.proxyShareExempt){
+        const joinProfileMulti=judgeAdJoinProfileMulti(classifyAdProfileSlots(result.profile||{}));
+        if(joinProfileMulti.ban){
+          evaluation.verdict='ban';evaluation.positionHardBan=true;evaluation.layer='join_profile_multi';pending=false;
+          evaluation.reasons=markAdConvictLayer((evaluation.reasons||[]).concat(['第一道防线：资料卡多特征命中（'+joinProfileMulti.labels.join('、')+'）']),'第一道防线');
+        }
       }
     }
     const recordCheck=async()=>{
       // 入群事件不算一次发言：只登记资料与首见时间，msg_count 不加。
       if(configured)await upsertAdGroupMember(env,userId,chatId,member,now,{countMessage:false});
-      if(configured&&result.profile.bioFetched)await markAdBioChecked(env,userId,now);
+      if(configured&&(result?.profile?.bioFetched||profile?.bioFetched))await markAdBioChecked(env,userId,now);
       await recordAdJoinCheck(env,{userId,chatId,evaluation:pending?{...evaluation,verdict:'pending'}:evaluation});
     };
     try {
     if(evaluation.verdict!=='ban'){
-      if(!drill&&pending)await saveAdContentReview(env,inspection,evaluation,{llmMemo:result.llmMemo,automatic:true});
+      if(!drill&&pending)await saveAdContentReview(env,inspection,evaluation,{llmMemo:result?.llmMemo,automatic:true});
       return pending?'pending':evaluation.drillIncomplete?.length?'partial':'clean';
     }
     if(await isAdminInAnyConfiguredGroup(userId,chatId))return 'skipped';
     const enforced=await enforceAdDetectionWithRetry(env,{userId,chatId,chatTitle:options.chatTitle||'',messageId:null,message:inspection},evaluation,
-      {config:result.config,whitelist:result.whitelist,fullEvaluationCollected:true,primaryGroupId:chatId,probeMembership:false});
+      {config:result?.config||config,whitelist:result?.whitelist||whitelist,fullEvaluationCollected:true,primaryGroupId:chatId,probeMembership:false});
     if(enforced?.dryrun)return 'dryrun';
     if(enforced?.complete===false)return 'pending';
     if(enforced?.groupFeedback||enforced?.banned===false)return 'clean';
@@ -47702,19 +47770,19 @@ async function detectAdOnJoin(message, env, ctx) {
 	const whitelist = await loadAdDomainWhitelist(env);
 	const chatId = String(chat.id);
 
-	// 逐个筛查；失败留给 Webhook 重投，不能把未处理的成员确认成已完成。
-	for (const member of newMembers) {
-		await screenAdJoinMember(env, member, {
-			chatId,
-			chatTitle: chat.title || '',
-			messageId: message.message_id,
-			config,
-			whitelist,
-			source: 'new_chat_members',
-			joinDate: Number(message.date) || 0,
-			ctx
-		});
-	}
+	// 同一批进群成员并行筛查：资料拉取 / 头像 / 模型都是网络等待，逐个 await 会让
+	// 一次拉多人进群的耗时线性叠加，后几个人可能撞上 25 秒总闸被推迟到下一分钟补判。
+	// 每个成员仍是独立的 screenAdJoinMember 调用，失败照旧抛出交给 Webhook 重投。
+	await Promise.all(newMembers.map((member) => screenAdJoinMember(env, member, {
+		chatId,
+		chatTitle: chat.title || '',
+		messageId: message.message_id,
+		config,
+		whitelist,
+		source: 'new_chat_members',
+		joinDate: Number(message.date) || 0,
+		ctx
+	})));
 
 	// 纯 D1 没有 TTL，过期剪枝只能搭车执行；进群事件频率低，放这里代价最小。
 	if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(pruneAdDetectionData(env));
@@ -52104,6 +52172,9 @@ async function runSearchQueryAndReply(env, chatId, raw, { scopeChatIds, scopeTok
 // AI 链路 —— 这一层是加速，不是替代。宁可多花一次 AI，也不在这里猜。
 //
 // 返回值：true = 已按广告处置（拒绝申请已通过 query 回答），false = 未命中，继续原流程。
+// 快筛已经 getChat 过的原始资料暂存在这里，screenAdJoinMember 复用同一份资料，
+// 避免申请链路为同一个人连续拉两次 getChat（WeakMap 随请求对象回收，不跨请求泄漏）。
+const AD_JOIN_QUICK_PROFILES = new WeakMap();
 async function quickJoinRequestGate(env, user, chatId, chatTitle, request = {}) {
 	const chatIdStr = String(chatId || ''), userId = String(user?.id || '');
 	if (!chatIdStr || !userId || user?.is_bot) return false;
@@ -52134,6 +52205,11 @@ async function quickJoinRequestGate(env, user, chatId, chatTitle, request = {}) 
 		console.warn('[申请快筛] 资料未取到（bioFetched=' + String(profile?.bioFetched) + '），交回完整链路 user=' + userId);
 		return false;
 	}
+	// 先存原始资料（bio 还是 getChat 当前值）：完整链路要靠它识别「申请后改简介」，
+	// 不能把下面覆盖过的申请 bio 当当前资料传过去。
+	if (request && typeof request === 'object') {
+		try { AD_JOIN_QUICK_PROFILES.set(request, profile); } catch (_) { /* 只做加速复用，失败不影响判定 */ }
+	}
 
 	const config = loadAdDetectionConfig(env);
 	const whitelist = await loadAdDomainWhitelist(env);
@@ -52155,8 +52231,9 @@ async function quickJoinRequestGate(env, user, chatId, chatTitle, request = {}) 
 
 	// aiEnabled:false 是关键 —— 这一层一次模型都不调，全部走规则 / 指纹 / 评分。
 	// 与 collectGlobalDryRunEvaluation 里那条 joinTextEvaluation 用的是同一个口子。
-	const evaluation = await evaluateAdSuspect(env, {
+	let evaluation = await evaluateAdSuspect(env, {
 		profile: {
+			userId: userId,
 			firstName: profile.firstName, lastName: profile.lastName,
 			username: profile.username, bio: profile.bio,
 			avatarId: profile.avatarId, badgeId: profile.badgeId,
@@ -52164,6 +52241,15 @@ async function quickJoinRequestGate(env, user, chatId, chatTitle, request = {}) 
 		},
 		text: ''
 	}, { config: { ...config, aiEnabled: false }, whitelist, skipMissingBioPenalty: false });
+	if (evaluation.verdict !== 'ban' && !evaluation.proxyShareExempt) {
+		const quickMulti = judgeAdJoinProfileMulti(classifyAdProfileSlots(profile));
+		if (quickMulti.ban) {
+			evaluation.verdict = 'ban'; evaluation.positionHardBan = true; evaluation.layer = 'join_profile_multi';
+			evaluation.reasons = markAdConvictLayer((evaluation.reasons || []).concat([
+				'第一道防线：资料卡多特征命中（' + quickMulti.labels.join('、') + '）'
+			]), '第一道防线');
+		}
+	}
 
 	if (evaluation.verdict !== 'ban') return false;
 
