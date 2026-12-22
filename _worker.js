@@ -14219,26 +14219,60 @@ async function executeScopedModeration(message, env, ctx, opts) {
 		const learnLists = new Map();
 		const spamLearnAgg = { added: 0, rejected: [], total: 0 };
 		const replyText = String(replyTarget?.text || '').trim();
+		// 【2026-12-22 引用体学习】命令消息的 reply_to_message 才是本次现场：
+		// 外层引用消息自己的文字（getAdOwnBodyText）与被引用内容（getAdQuotedText）分开取，
+		// 不能再用 getAdDetectionBodyText 拼在一起的整段 —— 那样同款名单学到的会是
+		// 「外层包装字 + 引用广告」，换一条引用文案就匹配不上。
+		const repliedLearningMsg = replyTarget?.messageId ? (message?.reply_to_message || null) : null;
+		const repliedOwnText = repliedLearningMsg ? getAdOwnBodyText(repliedLearningMsg) : '';
+		const repliedQuotedText = repliedLearningMsg ? getAdQuotedText(repliedLearningMsg) : '';
+		const replySeedsFor = (id) => {
+			const quoted = repliedQuotedText && String(repliedLearningMsg?.from?.id || '') === String(id)
+				? repliedQuotedText : '';
+			if (quoted) return [...new Set([repliedOwnText, quoted].filter(Boolean))];
+			return replyText ? [replyText] : (repliedOwnText ? [repliedOwnText] : []);
+		};
 		for (const id of learnTargets) {
 			const cachedList = replyText ? [] : await loadRecentUserAdTextList(env, id);
 			learnLists.set(String(id), cachedList);
-			learnTexts.set(String(id), replyText || cachedList.join('\n').slice(0, 1000));
+			const quoted = repliedQuotedText && String(repliedLearningMsg?.from?.id || '') === String(id)
+				? repliedQuotedText : '';
+			learnTexts.set(String(id), quoted || replyText || cachedList.join('\n').slice(0, 1000));
 		}
 		// 跨目标重复计数同时服务正文模板门槛与同款名单模板旁路。
 		const templateCounts = collectCrossUserTemplateCounts(new Map(learnTargets.map((id) => {
 			const list = learnLists.get(String(id)) || [];
-			return [String(id), replyText ? [replyText] : list];
+			const seeds = replySeedsFor(id);
+			return [String(id), seeds.length ? seeds : list];
 		})));
 		for (const id of learnTargets) {
 			const cachedList = learnLists.get(String(id)) || [];
-			const crossUserCounts = crossUserCountsForTexts(templateCounts, replyText ? [replyText] : cachedList);
-			const gate = await adLearningConfirmedText(env, null, learnTexts.get(String(id)) || '', { crossUserCounts });
+			const seeds = replySeedsFor(id);
+			const crossUserCounts = crossUserCountsForTexts(templateCounts, seeds.length ? seeds : cachedList);
+			const quoted = repliedQuotedText && String(repliedLearningMsg?.from?.id || '') === String(id)
+				? repliedQuotedText : '';
+			const ownText = quoted ? repliedOwnText : (replyText || repliedOwnText);
+			let gate = null;
+			if (quoted) {
+				const quotedGate = await adLearningConfirmedText(env, null, quoted, { crossUserCounts });
+				if (quotedGate?.confirmed) {
+					gate = quotedGate;
+				} else {
+					const quotedKill = judgeAdQuotedKill({
+						quoted,
+						text: ownText,
+						username: String(repliedLearningMsg?.from?.username || '')
+					});
+					if (quotedKill?.guilty) gate = { confirmed: true, text: quoted, code: 'quoted_ad', detail: '引用内容确认广告' };
+				}
+			}
+			if (!gate?.confirmed) gate = await adLearningConfirmedText(env, null, ownText || learnTexts.get(String(id)) || '', { crossUserCounts });
 			const confirmedTexts = gate?.confirmed
 				? [...new Set(String(gate.text || '').split(/\n+/).map((line) => normalizeAdFingerprintValue(line)).filter(Boolean))]
 				: [];
 			try {
 				const learned = await learnSpamTextsFromCache(env, id, {
-					seeds: replyText ? [replyText] : [],
+					seeds,
 					cached: cachedList,
 					templateCounts,
 					trusted: true,
@@ -14256,17 +14290,18 @@ async function executeScopedModeration(message, env, ctx, opts) {
 			for (const id of learnTargets) {
 				try {
 					const cachedList = learnLists.get(String(id)) || [];
+					const seeds = replySeedsFor(id);
 					const learned = await learnAdFromOperatorAction(env, id, message, {
 						source: action, createdBy: by, invocationMessage: message,
 						text: learnTexts.get(String(id)) || '',
-						crossUserCounts: crossUserCountsForTexts(templateCounts, replyText ? [replyText] : cachedList)
+						crossUserCounts: crossUserCountsForTexts(templateCounts, seeds.length ? seeds : cachedList)
 					});
 					// 同步写名单时没有判定链 evaluation，只靠词库可能漏掉需要位置/AI 证据的正文；
 					// 学习链确认出广告正文段后补写一次同款名单（正常聊天段不会被带进去）。
 					const confirmedTexts = Array.isArray(learned?.confirmedBodyLines) ? learned.confirmedBodyLines : [];
 					if (confirmedTexts.length) {
 						await learnSpamTextsFromCache(env, id, {
-							seeds: replyText ? [replyText] : [],
+							seeds,
 							cached: cachedList,
 							templateCounts,
 							trusted: true,
@@ -22719,6 +22754,7 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 			let spamLearnResult = null;
 			// 提到 try 外：下面的同款名单写入要用它，而它由 try 内计算（学习失败时仍要能写名单）。
 			let spamTextForLearn = '';
+			let spamQuotedTextForLearn = '';
 			try {
 			// 学习逻辑已抽成 learnAdFromOperatorAction（/spam /ban /sban 三条命令共用），
 			// 这里只传【引用的那条消息】+ source='spam'，三段内容与改动前逐字一致。
@@ -22734,6 +22770,9 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 			const spamWebPageForLearn = extractAdWebPageText(repliedMsg);
 			spamTextForLearn = [spamOwnTextForLearn, spamWebPageForLearn]
 				.filter(Boolean).join(' ').trim();
+			// 2026-12-22：引用体是被学习的主体；若学习链确认正文来自引用体，
+			// 同款名单也要收录引用内容本身，而不仅是外层「c」这类包装字。
+			spamQuotedTextForLearn = getAdQuotedText(repliedMsg);
 			// 【2026-11-15 流畅性】同 /ban 单条：学习最长等 20 秒，超时先回执、后台续学。
 			const spamLearnTask = learnAdFromOperatorAction(env, repliedUserId, repliedMsg, {
 				source: 'spam',
@@ -22780,8 +22819,16 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 			// 而连带是 20 人 × 14 群的串行 HTTP，正是「/spam 回执很慢」的来源，必须挪到后台。
 			if (isPrimaryOwner(operatorId)) {
 				const spamConfirmedLines = spamLearnResult?.confirmedBodyLines || [];
-				const spamTextLearn = await learnSpamTextsFromCache(env, repliedUserId, { seeds: [spamTextForLearn], trusted: true,
-					confirmedTexts: spamConfirmedLines });
+				const spamQuotedSeed = spamLearnResult?.bodyFromQuoted ? spamQuotedTextForLearn : '';
+				const spamConfirmedSeeds = [...spamConfirmedLines];
+				if (spamQuotedSeed) {
+					const quotedNorm = normalizeAdFingerprintValue(spamQuotedSeed);
+					if (quotedNorm) spamConfirmedSeeds.push(quotedNorm);
+				}
+				const spamTextLearn = await learnSpamTextsFromCache(env, repliedUserId, {
+					seeds: [spamTextForLearn, spamQuotedSeed], trusted: true,
+					confirmedTexts: spamConfirmedSeeds
+				});
 				const spamTextLearnLine = renderSpamTextLearnLine(spamTextLearn);
 				if (spamTextLearnLine) lines.push(spamTextLearnLine);
 				// 与 buildModerationTextKey / spamTextForLearn 同口径：正文 + 清单 + 链接预览卡。
@@ -23894,11 +23941,20 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 				// 引用时用被引用正文，否则用清扫前读走的缓存正文（banIdTextForLearn 可能是多行，
 				// learnSpamTextsFromCache 内部会与缓存列表合并、去重、逐条写）。
 				if (isPrimaryOwner(operatorId)) {
+					// 2026-12-22：引用体广告学习时，同款名单也写入引用内容本身。
+					const banQuotedForSeeds = manualLearn?.bodyFromQuoted
+						? getAdQuotedText(message.reply_to_message || {})
+						: '';
 					const banTextSeeds = replyTarget?.text
-						? [String(replyTarget.text).trim()].filter(Boolean)
+						? [String(replyTarget.text).trim(), banQuotedForSeeds].filter(Boolean)
 						: banIdTextList;
+					const banConfirmedSeeds = [...(manualLearn?.confirmedBodyLines || [])];
+					if (banQuotedForSeeds) {
+						const quotedNorm = normalizeAdFingerprintValue(banQuotedForSeeds);
+						if (quotedNorm) banConfirmedSeeds.push(quotedNorm);
+					}
 					const banTextLearn = await learnSpamTextsFromCache(env, valid[0], { seeds: banTextSeeds, trusted: true,
-						confirmedTexts: manualLearn?.confirmedBodyLines || [] });
+						confirmedTexts: banConfirmedSeeds });
 					const banTextLearnLine = renderSpamTextLearnLine(banTextLearn);
 					if (banTextLearnLine) lines.push(banTextLearnLine);
 				}
@@ -30203,115 +30259,114 @@ function judgeAdBodyWithBio(payload) {
 }
 
 // ===== 通道 quoted：引用体查杀 =====
-// 2026-09-08 主人选定「两条都要（最严也最安全）」后新增。
+// 【2026-12-22 第一主人明确口径】引用体只要检测是广告，就直接封发出引用消息的人，
+// 不再看他自己的正文写了什么 —— 短字母、长评论、「广告 / 垃圾 / 骗子」等举报语义
+// 一律不再是本通道的放行条件。理由：正常群友不会平白无故引用广告内容去回复，
+// 这种引用行为本身按广告处置。
 //
-// 抓的形态是【他自己几乎什么都没说，却引用了一整条广告】：
-// 主人给的实例是昵称 Maybell Tillman、正文只有一个字母 `c`、引用块里是
-// 「操逼赚钱，招探花9000一单，提供设备」。这也是线上漏放 50+ 个号的共同长相
-// （正文全是 v / z / n / x / c 一个字母）—— 广告词一个都不在他自己的正文里，
-// 所以评分层、card、body 三条路全都看不见，一路 0 分走到底。
+// 仍然保留的两条边界：
+//   1) 被引用内容必须经广告判据确认；普通闲聊引用一律不定罪。
+//   2) 处置目标永远是发出引用消息的人（外层消息 from.id），不是被引用的原作者。
+//      本通道只产出「引用体是否广告」的结论，外层按当前消息发送者执行封禁。
 //
-// 【为什么不能直接把引用体当成他自己的正文】
-// 引用体是【别人】写的。正常用户引用一条广告然后吐槽「这什么垃圾」，
-// 引用体里照样全是广告词 —— 直接并入判定等于把举报的人和发广告的人一起封。
-// 管理员不受影响（isPrivilegedManager 在 detectAdOnMessage 入口就 return 了），
-// 但普通群友天天这么干，这是本通道最大的误封面。
-//
-// 所以定罪要【同时】过两道门槛（主人选的就是这一档，最严）：
-//   门槛一 自己正文近乎为空（≤ AD_QUOTED_KILL_MAX_OWN_TEXT 个字符）
-//          —— 正常人引用别人的消息一定会说点什么（吐槽 / 提醒 / 追问），
-//             只发一个字母的唯一动机就是「让引用的广告露出来」，靠引用体蹭曝光。
-//   门槛二 自己正文不含举报 / 吐槽语义
-//          —— 与门槛一并不冗余：「广告」「垃圾」「骗子」都只有 2 个字，
-//             照样能过门槛一。群友引用广告只回「广告」两个字是最常见的举报方式，
-//             这一档必须放行。复用 AD_REPLY_LEARN_TRIGGERS 正合适 ——
-//             那张表的语义本来就是「这个人在说：这是广告」。
-//
-// 判据本体直接复用 judgeAdStructure（招揽 ∧ 行业 两类同现），不另立标准：
-// 那个函数的 solicit / biz 已经把两张构词表与两张关键词表都并进去了。
-// 实例验算：「提供设备」在 AD_TRADE_VERBS → solicit 成立；
-//          「赚钱」在 AD_BIZ_PATTERNS → biz 成立；形态 A 定罪。
-//
-// 【绕过成本】：广告号只要在正文里多打几个正常字（「看看」「哈哈」）就能过门槛一。
-// 这是主人认可的兜底分工 —— 那种变体交给 /spam 手动学成指纹（命中即封，比正则精准）。
-// 刻意不去追那条尾巴：把门槛一放宽到十几个字，就会开始误封「@某人 你看这个广告」。
+// 判据：保留 judgeAdStructure（招揽∧行业 / 引流矩阵 / 色情引流），并并入
+// detectStrongAdRule、detectGrayIndustryAd、广告分类高危硬词（要求推广/交易语境），
+// 让已知广告分类体系都能进入引用体查杀。技术/正常语义豁免闸门保留：引用技术讨论
+// 不因分类/强规则误杀（仍按强交易动词决定是否豁免）。
 const AD_QUOTED_KILL_MAX_OWN_TEXT = 4;
-
-// 纯 ASCII 正文的放宽档（2026-09-09 方案 B）。来源是旧代码 isShortQuoteWrapperText
-//（e80658e^:6393-6411）的双档设计：它对 ASCII 用 ≤8、对含中日韩的用 ≤4。
-//
-// 为什么 ASCII 可以比中文松一倍：`h` `t` `k` `ok` `hello` `123456` `laowang` 这种
-// 纯字母数字外壳在中文群里【没有任何正常语义】—— 真人用中文聊天，不会突然回一串拼音或随机字母。
-// 而中文短回复（好的 / 谢谢 / 卧槽 / 牛逼）恰恰是最常见的正常反应，所以中文档一个字都不敢放。
-//
-// 主人的实战情报（原话）：「现在这个引用广告带短字符是只有广告才会这样做。而且大部分都是
-// 这样的内容。它不会加多个字符 它最多就是单个字符。也就是我截图的那样。」
-// 截图实物：正文只有一个 `h`，引用框是 ungrf 频道的「招募探花，提供设备，收探花视频9000一部」。
-// 那条 1 字符的 `h` 现在这套代码已经能杀（1 ≤ 4）；放宽到 8 是把 `hello` / `123456` /
-// `laowang` 这类 5~8 字的同类外壳一起收进来，属于同一形态的尾巴。
-//
-// 【刻意不做的两件事】：
-//   1. 不引入旧代码的 HARMLESS_SHORT_REPLY_PATTERN 白名单 —— 那是门槛二的职责，
-//      本次改动只动门槛一的阈值，判据与门槛二一律不动。
-//   2. 不动中文档 —— 含任何非 ASCII 字符（中日韩 / emoji / 全角标点）时，
-//      连长度算法都走原来的 own.length，行为与改动前【逐字节一致】，零回归风险。
 const AD_QUOTED_KILL_MAX_OWN_TEXT_ASCII = 8;
 
-// 举报 / 吐槽语义。命中即放行本通道。
-// 前半段复用回复学习触发词（广告 / 垃圾 / 封了 / 封他 / 该封 …），
-// 后半段补的是「不说封、只表态」的常见短回复 —— 举报的人未必用得上「封」字。
-// 【2026-09-11 与 AD_REPLY_LEARN_TRIGGERS 解耦】这里原本写 ...AD_REPLY_LEARN_TRIGGERS 展开复用，
-// 但两张表的语义【方向相反】，共用一张必然有一边出错：
-//   AD_REPLY_LEARN_TRIGGERS 是【封禁指令】，误触发的代价是封错人 → 必须【严】，只认完整短语；
-//   本表是【举报者保护名单】，用于识别「引用广告 + 回一句『广告』警示他人」的群友并放行，
-//   漏收词的代价是把举报者当广告号杀掉 → 必须【宽】，单词、短语都要收。
-// 收紧触发词那次连带把本表也收窄了，直接打穿举报者保护（测试里 4 条门槛二断言当场变红）。
-// 现在本表独立维护、刻意保留全部单词形态，与触发词表各自演进、互不影响。
+// 举报 / 吐槽语义。2026-12-22 起不再作为引用体查杀放行条件；
+// 仅保留给手动学习的样本/正文取材兜底（避免把举报者的话当广告样本），不要在本通道 gate 上复用。
 const AD_QUOTED_KILL_NEGATORS = [
-	// 举报语义单词与短语：与封禁触发词刻意重叠，但这里【只用于放行】，不会导致任何封禁。
 	'广告', '垃圾', '封了', '封他', '封她', '封掉', '该封', '要封', '封禁',
 	'这是广告', '这条广告', '是广告', '广告号', '广告狗', '垃圾广告',
 	'骗子', '骗人', '诈骗', '假的', '割韭菜', '别信', '不要信', '小心', '警惕', '注意',
 	'举报', '拉黑', '屏蔽', '踢了', '踢他', '什么鬼', '什么玩意', '傻逼', '滚'
 ];
 
+// 引用体技术语境豁免：旧逻辑只看「命中豁免词且无强交易动词」，但 t.me / 私聊 / api
+// 这类词几乎每条广告都会带，照字面放行会把真广告引用全部放过。这里要求确实存在
+// 代理 / 节点 / 协议 / TLS 等技术语义词，才允许走技术豁免；普通广告里的 t.me 不算。
+function hasAdQuotedTechnicalVocabulary(text) {
+	const source = String(text || '');
+	if (!source) return false;
+	if (/代理|反代|回源|分流|节点|订阅转换|订阅链接|优选(?:ip|域名)|令牌|访问密钥|接口密钥/i.test(source)) return true;
+	return /(?:^|[^a-z0-9_])(?:token|proxy|socks[45]?|vless|vmess|trojan|shadowsocks|ssr|hysteria[2]?|tuic|wireguard|openvpn|anytls|reality|xhttp|xtls|xray|sing[- ]?box|clash|mihomo|v2ray|v2fly|hiddify|cloudflare|nginx|caddy|tls|utls|sni|ech|grpc|quic)(?=$|[^a-z0-9_])/i.test(source);
+}
+
+// 引用体内容是否构成广告（纯同步、零请求）。返回与 judgeAdStructure 同形的 verdict，
+// 供自动引用体查杀、频道身份消息查杀与手动学习共用。
+function detectAdQuotedContent(text, selfUsername) {
+	const source = String(text || '').trim();
+	if (!source) return { guilty: false, channel: 'quoted', form: '', reasons: [] };
+	const structure = judgeAdStructure(source, selfUsername, 'quoted');
+	if (structure.guilty) return structure;
+
+	const gray = detectGrayIndustryAd(source);
+	if (gray?.hit) {
+		const labels = (gray.labels || gray.hits || []).slice(0, 2).join('/');
+		return {
+			guilty: true,
+			channel: 'quoted',
+			form: 'gray',
+			reasons: ['引用体查杀：灰产专线命中' + (labels ? '（' + labels + '）' : '')]
+		};
+	}
+
+	const strong = detectStrongAdRule(source);
+	if (strong?.hit) {
+		const question = AD_LEARNING_BODY_INTERROGATIVE_RE.test(source);
+		const normalLife = AD_LEARNING_BODY_NORMAL_LIFE_RE.test(source);
+		if (!question && !normalLife) {
+			return {
+				guilty: true,
+				channel: 'quoted',
+				form: 'strong',
+				reasons: ['引用体查杀：强广告规则命中（' + String(strong.type || '广告') + '）']
+			};
+		}
+	}
+
+	const tx = classifyAdTaxonomy(source);
+	const hardTax = tx.hard && (Number(tx.severity) >= AD_TAXONOMY_HARD_SEVERITY || Number(tx.hardCount) >= 2);
+	const question = AD_LEARNING_BODY_INTERROGATIVE_RE.test(source);
+	const normalLife = AD_LEARNING_BODY_NORMAL_LIFE_RE.test(source);
+	if (hardTax && !question && !normalLife
+		&& (hasAdExplicitPromotion(source) || AD_TAXONOMY_GUIDE_RE.test(source)
+			|| countAdKeywordHits(source, AD_TRADE_VERBS).length > 0)) {
+		const labels = (tx.labels && tx.labels.length ? tx.labels : tx.categories || []).slice(0, 2).join('/');
+		return {
+			guilty: true,
+			channel: 'quoted',
+			form: 'taxonomy',
+			reasons: ['引用体查杀：广告分类硬词命中' + (labels ? '（' + labels + '）' : '')]
+		};
+	}
+
+	return structure;
+}
+
 function judgeAdQuotedKill(payload) {
 	const quoted = String(payload?.quoted || '').trim();
 	if (!quoted) return { guilty: false, channel: 'quoted', form: '', reasons: [] };
 
 	const own = String(payload?.text || '').trim();
-
-	// 门槛一：自己正文必须近乎为空。阈值按语种分档（见两个常量的注释）：
-	//   纯 ASCII 可打印字符 → 剥掉非字母数字后 ≤8，且原文 ≤16（原文上限沿用旧代码的 16）
-	//   含任何非 ASCII（中日韩 / emoji / 全角标点）→ 原封不动走 own.length ≤ 4
-	// ownAsciiCore === null 就是「不是纯 ASCII」，此时长度算法与阈值都与改动前完全一致。
-	const ownAsciiCore = /^[\x20-\x7E]*$/.test(own) ? own.replace(/[^A-Za-z0-9]+/g, '') : null;
-	const ownWeight = ownAsciiCore === null ? own.length : ownAsciiCore.length;
-	const ownLimit = ownAsciiCore === null ? AD_QUOTED_KILL_MAX_OWN_TEXT : AD_QUOTED_KILL_MAX_OWN_TEXT_ASCII;
-	if (ownWeight > ownLimit || own.length > AD_QUOTED_KILL_MAX_OWN_TEXT_ASCII * 2) {
-		return { guilty: false, channel: 'quoted', form: '', reasons: [] };
-	}
-	// 门槛二：自己正文一旦带举报 / 吐槽语义就放行 —— 那是群友在举报，不是广告号在引流。
-	const negatorHits = countAdKeywordHits(own, AD_QUOTED_KILL_NEGATORS);
-	if (negatorHits.length) {
-		return {
-			guilty: false,
-			channel: 'quoted',
-			form: '',
-			reasons: ['（引用体含广告词，但本人正文是举报语义 ' + negatorHits.slice(0, 2).join('/') + '，放行）']
-		};
-	}
-
-	const verdict = judgeAdStructure(quoted, payload?.username, 'quoted');
+	const verdict = detectAdQuotedContent(quoted, payload?.username);
 	if (!verdict.guilty) return verdict;
 
 	// 豁免闸门与 scoreAdMessageText 保持同一套不对称口径：
 	// 引用体命中技术豁免词【且没有强交易动词】才放行 —— 纯技术贴被引用不该定罪；
-	// 一旦出现强动词（收购 / 代付 / 提供设备 / 秒结），塞几个术语也不免死，
-	// 否则「收购 vless 账号 USDT 日结」这种夹带术语的广告会整条溜过去。
+	// 一旦出现强动词（收购 / 代付 / 提供设备 / 秒结），塞几个术语也不免死。
+	// 【2026-12-22】还必须真的带技术语义词（vless / 节点 / 代理 / token 等）：
+	// 广告常见词 t.me / 私聊 / api / 客服 本身不能再给引用体广告发免死金牌；
+	// 高 severity 分类硬词（赌博 / 毒品 / 假钞等）也不吃技术豁免。
 	const exemptHits = countAdKeywordHits(quoted, AD_EXEMPT_KEYWORDS);
 	const tradeHits = countAdKeywordHits(quoted, AD_TRADE_VERBS);
-	if (exemptHits.length && !tradeHits.length) {
+	const quotedTax = classifyAdTaxonomy(quoted);
+	const harmfulHardTax = quotedTax.hard && Number(quotedTax.severity) >= AD_TAXONOMY_HARD_SEVERITY;
+	if (exemptHits.length && !tradeHits.length && !harmfulHardTax
+		&& (hasAdProtectedTechnicalContext(quoted) || hasAdQuotedTechnicalVocabulary(quoted))) {
 		return {
 			guilty: false,
 			channel: 'quoted',
@@ -30321,14 +30376,14 @@ function judgeAdQuotedKill(payload) {
 		};
 	}
 
-	// reasons 里带上引用体片段：主人拿 /pending 复核时要能直接看到「他引的到底是什么」，
-	// 否则封禁通知里只有一个字母 `c`，完全无法判断封得对不对。
+	// reasons 里带上引用体片段：主人拿 /pending 复核时要能直接看到「他引的到底是什么」。
 	return {
 		...verdict,
 		reasons: [
 			...verdict.reasons,
-			'引用体查杀：本人正文仅 ' + (own.length ? '「' + own + '」' : '空')
-				+ '，广告词全在引用的那条消息里 —— 「' + quoted.slice(0, 60).replace(/\s+/g, ' ') + '」'
+			'引用体查杀：引用内容为广告，按主人口径直接处置引用消息发送者（本人正文「'
+				+ (own ? own.slice(0, 40) : '空') + '」不作放行条件）—— 「'
+				+ quoted.slice(0, 80).replace(/\s+/g, ' ') + '」'
 		]
 	};
 }
@@ -32794,6 +32849,7 @@ async function learnAdOperatorSnapshot(env, targetUserId, message, options = {})
 		// 第一主人手判的是「这个账号是广告号」，正文仍需独立确认是广告内容才学：
 		// 缓存里可能混着正常聊天，正文一旦学错会进指纹 / 语义样本 / 同款直封名单。
 		const rawSnapshotText = String(collected.evaluation.snapshot.text || '');
+		const quotedText = getAdQuotedText(quoted);
 		const crossUserCounts = options.crossUserCounts && typeof options.crossUserCounts === 'object'
 			? options.crossUserCounts
 			: (options.progress?.crossUserCounts && typeof options.progress.crossUserCounts === 'object' ? options.progress.crossUserCounts : null);
@@ -32801,26 +32857,51 @@ async function learnAdOperatorSnapshot(env, targetUserId, message, options = {})
 		// 所以步骤键带上采集完成度 / 正文位置分 / 正文 AI 类型等证据状态。
 		const bodyEvidenceKey = [
 			rawSnapshotText,
+			adTextHash(quotedText),
 			collected.evaluation.globalDrill?.complete === true ? '1' : '0',
 			Number(collected.evaluation.positionEvidence?.text?.grade) || 0,
 			adBehaviorBodyJudgeType(collected.evaluation.bodyJudge) || '',
 			Array.isArray(collected.evaluation.fingerprintHits) ? collected.evaluation.fingerprintHits.length : 0
 		].join('|');
 		const bodyGate = await step('body_gate:'+adTextHash(bodyEvidenceKey), async () => {
-			let res = await adLearningConfirmedText(env, collected.evaluation, rawSnapshotText, { crossUserCounts });
+			let res = null;
+			let fromQuoted = false;
+			// 【2026-12-22 第一主人口径】第一主人手动判定的正是这条引用消息：
+			// 引用体检测为广告时，学习对象优先取引用内容（不是外层吐槽/单字母正文）；
+			// 引用体是普通闲聊时才回落到本人正文，避免把正常引用学成广告。
+			if (quotedText) {
+				const quotedGate = await adLearningConfirmedText(env, collected.evaluation, quotedText, { crossUserCounts });
+				if (quotedGate?.confirmed) {
+					res = quotedGate;
+					fromQuoted = true;
+				} else {
+					const quotedKill = judgeAdQuotedKill({
+						quoted: quotedText,
+						text: rawSnapshotText,
+						username: String(quoted?.from?.username || collected.profile?.username || '')
+					});
+					if (quotedKill?.guilty) {
+						res = { confirmed: true, text: quotedText, code: 'quoted_ad', detail: '引用内容确认广告' };
+						fromQuoted = true;
+					}
+				}
+			}
+			if (!res?.confirmed) res = await adLearningConfirmedText(env, collected.evaluation, rawSnapshotText, { crossUserCounts });
 			// 正文里的自定义表情已被独立核验为广告素材时，含该表情的正文（如「点⚔️查」）
 			// 也属于广告正文；仍过滤纯寒暄行，避免把「你好」当正文学习。
-			if (!res?.confirmed && hasVerifiedBodyEmoji && rawSnapshotText.trim()) {
+			if (!res?.confirmed && !fromQuoted && hasVerifiedBodyEmoji && rawSnapshotText.trim()) {
 				const kept = rawSnapshotText.split(/\n+/).map((line) => line.trim()).filter(Boolean)
 					.filter((line) => !/^(?:签到|打卡|收到|在吗|冒泡|你好|您好|早上好|晚上好|大家好|来了|谢谢|好的|好|ok|okay)[\s!！。.]*$/i.test(normalizeAdFingerprintValue(line)));
 				if (kept.length) res = { confirmed: true, text: kept.join('\n'), code: 'body_emoji', detail: '正文自定义表情已核实为广告素材' };
 			}
 			return { ok: true, confirmed: res?.confirmed === true, text: String(res?.text || ''),
-				code: String(res?.code || ''), detail: String(res?.detail || '') };
+				code: String(res?.code || ''), detail: String(res?.detail || ''), fromQuoted };
 		});
 		const bodyConfirmed = bodyGate?.confirmed === true;
+		const bodyFromQuoted = bodyConfirmed && bodyGate?.fromQuoted === true;
 		const text = bodyConfirmed ? String(bodyGate.text || '') : '';
 		out.bodyConfirmed = bodyConfirmed;
+		out.bodyFromQuoted = bodyFromQuoted;
 		out.bodySignal = String(bodyGate?.code || '');
 		out.confirmedBodyLines = text
 			? [...new Set(text.split(/\n+/).map((line) => normalizeAdFingerprintValue(line)).filter(Boolean))].slice(0, 12)
@@ -33057,20 +33138,11 @@ async function learnAdOperatorSnapshot(env, targetUserId, message, options = {})
 			await confirmManualImage(item,item.row);
 		}
 
-		// 语义样本：正文已确认是广告时才用正文/引用块；未确认的正文不进样本库。
-		// 线上漏放 50+ 个号的共同形态是「正文只有一个字母 c、广告全在引用块里」——
-		// 引用块同样必须通过广告正文确认门槛才收录。
-		const quotedText = getAdQuotedText(quoted);
+		// 语义样本：正文/引用内容确认是广告时才收录；未确认的正文不进样本库。
+		// 2026-12-22 起 bodyGate 已优先学习引用内容（bodyFromQuoted），
+		// 因此引用体广告直接进 AI 样本，来源仍标 *-quoted。
 		let sampleBody = text;
-		let useQuoted = false;
-		if (quotedText && !countAdKeywordHits(text, AD_QUOTED_KILL_NEGATORS).length
-			&& (!bodyConfirmed || text.trim().length <= AD_QUOTED_KILL_MAX_OWN_TEXT)) {
-			const quotedGate = await adLearningConfirmedText(env, collected.evaluation, quotedText, { crossUserCounts });
-			if (quotedGate?.confirmed) {
-				useQuoted = true;
-				sampleBody = String(quotedGate.text || quotedText);
-			}
-		}
+		let useQuoted = bodyFromQuoted;
 		const sampleText = buildAdSampleText({ name:nameFields.name, bio: learningBio, text: sampleBody });
 		if (sampleText.length >= 4) {
 			const sample = await step('sample:'+adTextHash(sampleText),async()=>{
@@ -34398,9 +34470,11 @@ async function buildAdBodyJudgeContext(env, input) {
 	const lines = [];
 	const message = input?.message || {};
 	if (message.reply_to_message || message.external_reply || message.quote) {
-		lines.push(input?.quotedOnly
-			? '本条正文为空，送判的是被引用内容；引用内容不是发送者写的'
-			: '本条是回复/引用别人的消息；只判发送者自己写的正文，不判引用内容');
+		if (input?.quotedContentForJudge === true || input?.quotedOnly === true) {
+			lines.push('本条引用了别人的消息；引用内容也是判定对象（按群规引用广告即封发出本条引用消息的人，不封被引用的原作者）');
+		} else {
+			lines.push('本条是回复/引用别人的消息；只判发送者自己写的正文，不判引用内容');
+		}
 	}
 	const uid = String(input?.userId || '');
 	if (env?.DB && uid) {
@@ -34632,12 +34706,6 @@ async function applyAdBodyJudge(env, bodyText, input, judged, out) {
 			// 带催促的不算：催促本身就是「围绕这个码在做什么」的答案，模型结论与它互相印证。
 			convicted = false;
 			record.withheld = '纯邀请码短句，缺第二证据';
-		} else if (input?.quotedOnly === true && input?.quotedFromOther === true) {
-			// 【2026-11-26 误封修复】送审的是被引用内容，作者不是发送者。
-			// 模型看到的「广告」属于被引用者，不能按 from.id 封回复者。
-			convicted = false;
-			repeatBlocked = true;
-			record.withheld = '引用的是别人的消息，不归责发送者';
 		} else if (input?.forwardedFromOther === true) {
 			convicted = false;
 			repeatBlocked = true;
@@ -34661,15 +34729,22 @@ async function applyAdBodyJudge(env, bodyText, input, judged, out) {
 			const marker = await adBodyHardMarker(env, bodyText, input?.evaluation);
 			record.secondEvidence = marker.reason;
 			if (!marker.ok) {
-				// 【2026-12-19 行为画像 ① 异步分支】资料卡在 30 天内改过 + 资料卡侧已明确确认广告
-				// + 正文 AI 给出了具体广告类型（非「正常」）→ 两侧都确认，按行为画像层硬封。
-				// env 无 D1 / 无行为画像状态时返回 null，仍走原有「缺第二证据不封」。
-				profileBodyAi = adBehaviorProfileChangeBodyAiMatch(input, record, bodyText);
-				if (profileBodyAi) {
-					record.secondEvidence = 'behavior_profile:' + profileBodyAi.profileConfirm + ':' + profileBodyAi.type;
+				// 【2026-12-22 第一主人引用体口径】引用内容被送进 AI 判定且模型明确判为广告时，
+				// 引用体本身就是处置对象：按「引用广告即封发出引用消息的人」直接采信，
+				// 不再要求额外的代码硬标记；被引用原作者永不被封（处置目标仍是 input.userId）。
+				if (input?.quotedContentForJudge === true) {
+					record.secondEvidence = 'quoted_content_ai';
 				} else {
-					convicted = false;
-					record.withheld = '正文 AI 缺第二证据（' + marker.reason + '）';
+					// 【2026-12-19 行为画像 ① 异步分支】资料卡在 30 天内改过 + 资料卡侧已明确确认广告
+					// + 正文 AI 给出了具体广告类型（非「正常」）→ 两侧都确认，按行为画像层硬封。
+					// env 无 D1 / 无行为画像状态时返回 null，仍走原有「缺第二证据不封」。
+					profileBodyAi = adBehaviorProfileChangeBodyAiMatch(input, record, bodyText);
+					if (profileBodyAi) {
+						record.secondEvidence = 'behavior_profile:' + profileBodyAi.profileConfirm + ':' + profileBodyAi.type;
+					} else {
+						convicted = false;
+						record.withheld = '正文 AI 缺第二证据（' + marker.reason + '）';
+					}
 				}
 			}
 		}
@@ -34771,8 +34846,9 @@ async function applyAdBodyJudge(env, bodyText, input, judged, out) {
 	} else {
 		evaluation.layer = 'ai_body';
 		markAdConvictedBy(evaluation, 'body_ai');
-		evaluation.reasons = markAdConvictLayer((evaluation.reasons || []).concat(['正文 AI 判定：'
-			+ (record.type || '广告') + '（置信度 ' + (record.confidence === null ? '-' : record.confidence) + '）']), '正文 AI 判定');
+		const judgeLabel = input?.quotedContentForJudge === true ? '引用体 AI 判定' : '正文 AI 判定';
+		evaluation.reasons = markAdConvictLayer((evaluation.reasons || []).concat([judgeLabel + '：'
+			+ (record.type || '广告') + '（置信度 ' + (record.confidence === null ? '-' : record.confidence) + '）']), judgeLabel);
 	}
 	let action = '处置中';
 	let banned = false;
@@ -44860,11 +44936,14 @@ async function evaluateAdSuspect(env, input, options = {}) {
 	//   card     昵称 + @handle + 简介，两类同现（证据最全，优先）
 	//   identity 昵称 + 简介，单类命中即封（2026-09-08 主人新增，只认强构词模式）
 	//   body     简介 + 本条正文，两类同现（资料卡侥幸过关的在这里收网）
-	//   quoted   引用体正文，两类同现 + 本人正文近乎为空且非举报语义（2026-09-08 新增）
+	//   quoted   引用体正文，经结构 / 灰产 / 强规则 / 分类硬词确认即定罪（2026-12-22 口径）
+	// 【2026-12-22 第一主人改口径】引用体只要检测是广告就直接定罪，不再看本人正文长短/
+	// 是否举报语义；quoted 通道独立于 body 弱档，body 弱命中时也必须继续看引用体。
+	// 【目标边界】quoted 只回答「被引用的内容是不是广告」，处置对象永远是发出本条引用
+	// 消息的 from.id，绝不封被引用的原作者。
 	// identity 排在 card 之后：两者判定域重叠，card 命中时 reasons 更具体（带形态 A/B），
 	// 没必要再跑一遍单类判据；card 不中才轮到 identity 用更宽的门槛兜。
-	// quoted 排在最后：它的判定域（别人写的那段话）与前三条完全不重叠，是纯增量的一路，
-	// 而且门槛最特殊（要求本人正文近乎为空），前三条任一命中就没必要再看引用体。
+	// quoted 排在最后：它的判定域（别人写的那段话）与前三条完全不重叠，是纯增量的一路。
 	let structure = { guilty: false, channel: '', form: '', reasons: [] };
 	if (config.structureKill !== 'off') {
 		const card = judgeAdProfileCard(detectionPayload);
@@ -44879,10 +44958,15 @@ async function evaluateAdSuspect(env, input, options = {}) {
 				// 弱档（形态 B 弱档，guilty=false 但 weak=true）必须一并带出来：
 				// 旧写法只在 body.guilty 时取 body，弱档会被 judgeAdQuotedKill 的结果
 				// 覆盖，weak 标记与 reasons 就此丢失 —— 上层既看不到也加不上分。
-				if (body.guilty || body.weak) structure = body;
-				else structure = judgeAdQuotedKill(normalTextFeedback ? { ...detectionPayload, text: payload.text } : detectionPayload);
-				// 引用体查杀被门槛二 / 豁免词放行时留一行记录 —— 主人复核时要能看出
-				// 「引用的确实是广告，但本人是在举报」，否则这条放行路径完全不可观测。
+				const quoted = body.guilty ? null : judgeAdQuotedKill(
+					normalTextFeedback ? { ...detectionPayload, text: payload.text } : detectionPayload
+				);
+				// 引用体罪名优先于 body 弱档：只要引用内容被检测为广告，直接按引用体定罪。
+				if (quoted?.guilty) structure = quoted;
+				else if (body.guilty || body.weak) structure = body;
+				else structure = quoted || { guilty: false, channel: 'quoted', form: '', reasons: [] };
+				// 引用体查杀被豁免词放行时留一行记录 —— 主人复核时要能看出
+				// 「引用的确实是广告，但被技术豁免放行」，否则这条路径完全不可观测。
 				if (!structure.guilty && structure.reasons.length) reasons.push(...structure.reasons);
 			}
 			// 身份查杀被豁免词放行时也留一行记录 —— 主人复核误封/漏放时要能看出
@@ -48243,7 +48327,8 @@ function detectGrayIndustryAd(text) {
 	const goodsDigitalHit = (goodsDigitalStrong.length > 0 && (price || contact || goodsOffer || goodsBulk || traffic || deal || promise))
 		|| goodsDigitalStrong.length >= 2
 		|| (goodsDigitalCondition.length > 0 && (contact || goodsOffer || goodsBulk || traffic || deal || promise || (goodsActionAdjacent && price)))
-		|| (goodsActionAdjacent && (contact || price || goodsOffer || goodsBulk || traffic || deal || promise))
+		|| (goodsActionAdjacent && goodsDigitalAsset.length > 0
+			&& (contact || price || goodsOffer || goodsBulk || traffic || deal || promise))
 		|| (goodsDigitalAsset.length >= 3 && (contact || goodsOffer || goodsBulk || traffic));
 	if (goodsDigitalHit) add('goods', '实物批发', '数码批发', [...goodsDigitalStrong, ...goodsDigitalCondition, ...goodsDigitalAsset]);
 
@@ -48535,7 +48620,9 @@ async function detectAdOnMessage(message, env, ctx) {
 	// 主人指定的特例群例外：照常走完整检测，处置仍按杀手群口径。
 	if (isKillerModeGroup(chat.id) && !await isAdJoinGuardKillerExceptionGroup(env, chat.id)) return false;
 	if (chat.type === 'private' || !isConfiguredGroup(chat.id) && !isKillerModeGroup(chat.id) || isTelegramServiceMessage(message) || !hasAdMessageContent(message)
-		|| isTelegramSlashCommand(message.text) || classifyAdReplyIntent(message.text)) return false;
+		// 引用体是广告时，本人正文哪怕是「广告/垃圾/封了」这类回复学习触发词，也不能跳过检测；
+		// 新口径要按引用体直接封引用消息发送者。只有无引用体的回复语义才继续短路。
+		|| isTelegramSlashCommand(message.text) || (classifyAdReplyIntent(message.text) && !getAdQuotedText(message))) return false;
 	if (isAdDetectionExemptUser(userId) || await isAdUserWhitelisted(env, userId)
 		|| await resolveLocalAdDetectionSkip(env, chat.id, userId)) return false;
 	if (!(await adDetectionReady(env))) return false;
@@ -48582,23 +48669,22 @@ async function detectAdOnMessage(message, env, ctx) {
 	if (evaluation.verdict !== 'ban') {
 		// 【2026-11-26 豁免词前置】正文 AI 送审前先跑豁免词：只剥离命中的豁免词/类型，
 		// 剩余正文照常送判，绝不因为出现一个豁免词就放过整段。
-		// 【2026-11-26 误封修复】正文 AI 只判发送者自己写的正文。
-		// 引用体是别人的话，拼进来再按 from.id 定罪，就是把被引用者的广告算到回复者头上。
-		// 正文为空/过短时，只有「自己引用自己」或「作者不可见的频道引用」才把引用体送判。
+		// 【2026-12-22 第一主人新口径】引用内容也是判定对象：引用体检测为广告时，
+		// 直接封发出本条引用消息的人，不论他本人正文写了什么；被引用的原作者永不被封。
+		// 因此把引用体（去掉技术豁免词后）并入送审文本，供正文 AI 补规则漏掉的新写法；
+		// 技术/正常内容仍由 AI 判正常，不因引用体本身存在就定罪。
 		const quoteInfo = getAdQuoteAttribution(message);
 		const scopedBody = adExemptScopedText(ownBodyForJudge);
+		const quoteScoped = quoteInfo.text ? adExemptScopedText(quoteInfo.text) : null;
 		let bodyTextForJudge = scopedBody.text;
 		let quotedOnly = false;
-		if (bodyTextForJudge.length < 4 && quoteInfo.text) {
-			const quoteScoped = adExemptScopedText(quoteInfo.text);
-			// 只认两种可归责的引用：自己引用自己；跨聊天频道引用且拿不到作者。
-			// 普通 quote 片段拿不到作者，一律不送正文 AI（结构查杀 judgeAdQuotedKill 仍会看）。
-			if (quoteInfo.selfQuote || (quoteInfo.external && !quoteInfo.authorId)) {
-				bodyTextForJudge = quoteScoped.text;
-				quotedOnly = true;
-			}
+		let quotedContentForJudge = false;
+		if (quoteInfo.text && quoteScoped?.text) {
+			quotedOnly = !bodyTextForJudge;
+			bodyTextForJudge = [bodyTextForJudge, quoteScoped.text].filter(Boolean).join('\n');
+			quotedContentForJudge = true;
 		}
-		const quotedFromOther = quotedOnly && Boolean(quoteInfo.authorId) && !quoteInfo.selfQuote;
+		const quotedFromOther = quotedContentForJudge && Boolean(quoteInfo.authorId) && !quoteInfo.selfQuote;
 		const forwardedFromOther = quoteInfo.forwarded && ownBodyForJudge.length < 4;
 		// 【2026-11-17 去掉词表门，改由模型自己判】旧的 looksLikeAdShape 用词表/形态决定
 		// 「要不要送模型」：`💋上头电子烟 原料 成品油 依托 @kahbjuugvz0` 强信号词零命中、
@@ -48623,7 +48709,6 @@ async function detectAdOnMessage(message, env, ctx) {
 		}
 		if (bodyJudgeGate
 			&& bodyTextForJudge
-			&& !quotedFromOther
 			&& !forwardedFromOther
 			&& !isIndependentGroup(chat.id)
 			&& !(await isIndependentGroupCurrent(env, chat.id))) {
@@ -48636,7 +48721,7 @@ async function detectAdOnMessage(message, env, ctx) {
 			const judgeInput = {
 				userId, chatId: chat.id, chatTitle: chat.title || '',
 				originalBodyText: ownBodyForJudge || quoteInfo.text,
-				quotedOnly, quotedFromOther, forwardedFromOther,
+				quotedOnly, quotedFromOther, quotedContentForJudge, forwardedFromOther,
 				message, evaluation: { ...evaluation, reasons: Array.isArray(evaluation.reasons) ? evaluation.reasons.slice() : [] }
 			};
 			// 有 ctx 走 waitUntil，不占 webhook 预算（单条 60 秒硬超时 → 全群积压）；
@@ -51580,18 +51665,17 @@ async function handleAdReplyLearning(message, env, ctx) {
 	// 离线实测确认过库里真的存着这条。学一堆人名进 AI 样本库不但没有召回价值，
 	// 还会把「英文人名 + 单字母」这个模式推成广告特征，反过来误伤正常外国用户。
 	//
-	// 换用引用体的两个前提，缺一不可：
-	//   1) 本人正文短到没有语义（≤ AD_QUOTED_KILL_MAX_OWN_TEXT）—— 正文有内容时那才是他自己写的东西；
-	//   2) 本人正文不含举报 / 吐槽语义 —— 这是 judgeAdQuotedKill 的门槛二，防止管理员
-	//      误举报「引用广告并回一句『骗子』」的群友时，把那段广告记成【举报者】的特征。
-	// 刻意【不要求】引用体过构词判据：/spam 是人工确认路径，主人的口径是
-	// 「有权限的人使用这个指令去提交就绝对是广告」，新型广告本来就抓不到构词，
-	// 要是这里再卡一道判据，最该学的新变体反而学不到。
+	// 2026-12-22：引用体被检测为广告时优先学引用内容（不再要求本人正文短/无举报词）；
+	// 普通引用仍只在本人正文为空/极短时兜底使用，避免把正常被引用内容记成广告样本。
 	const ownSnapshotText = String(evaluation.snapshot.text || '').trim();
 	const quotedForSample = String(targetQuotedText || '').trim();
+	const quotedVerdictForSample = quotedForSample
+		? judgeAdQuotedKill({ quoted: quotedForSample, text: ownSnapshotText, username: profile.username || '' })
+		: null;
 	const useQuotedForSample = Boolean(quotedForSample)
-		&& ownSnapshotText.length <= AD_QUOTED_KILL_MAX_OWN_TEXT
-		&& !countAdKeywordHits(ownSnapshotText, AD_QUOTED_KILL_NEGATORS).length;
+		&& (quotedVerdictForSample?.guilty === true
+			|| (!ownSnapshotText || ownSnapshotText.length <= AD_QUOTED_KILL_MAX_OWN_TEXT
+				&& !countAdKeywordHits(ownSnapshotText, AD_QUOTED_KILL_NEGATORS).length));
 	const semanticText = buildAdSampleText({
 		name: evaluation.snapshot.name,
 		bio: evaluation.snapshot.bio,
