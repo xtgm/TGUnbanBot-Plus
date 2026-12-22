@@ -113,6 +113,8 @@ const TG_MUTATION_RETRY_DELAY_MS = 350;
 // 第一主人 /sban 的全群封禁标记。只有 reason=sban 且操作人是第一主人的全局记录
 // 才允许跨群生效；其它历史全局记录一律降级为只查询，不再参与群拦截。
 const GLOBAL_SBAN_REASON = 'sban';
+// 第一主人 /sban 封禁是永久锁：任何人（含第一主人本人）都无权解封，也无权删除指纹学习。
+const SBAN_LOCKED_UNBAN_TEXT = '此人由第一主人 /sban 封禁，任何人无权限解封';
 
 // 7) /blacklist 列表中"原因"字段的中文映射。
 //    spam 表示 /spam 举报，manual 表示 /ban 手动添加；历史 reason=sa 继续按 /spam 展示。
@@ -2602,6 +2604,10 @@ async function miniAppBlacklistList(env, payload) {
 async function miniAppUnban(env, payload, operatorId) {
 	const userId = String(payload.userId || '').trim();
 	if (!/^\d{1,20}$/.test(userId)) throw new MiniAppError(400, '用户 ID 必须是纯数字');
+	let lockEntry = null;
+	try { lockEntry = await readD1BlacklistEntry(env, userId); }
+	catch (error) { throw new MiniAppError(503, '无法确认封禁状态：' + String(error?.message || error).slice(0, 80)); }
+	if (isGlobalSbanEntry(lockEntry)) throw new MiniAppError(403, SBAN_LOCKED_UNBAN_TEXT + '，任何人无权限解封或删除指纹学习');
 	// 与 /ignore 同一顺序：先确认黑名单已清（或本就不在），再解 Telegram 封禁，
 	// 避免解完又被复入群拦截按旧记录踢回去。
 	const removed = await removeFromBlacklist(userId, env);
@@ -4790,6 +4796,13 @@ function isGlobalSbanEntry(entry) {
 	return String(entry?.reason || '') === GLOBAL_SBAN_REASON && isPrimaryOwner(entry?.by);
 }
 
+// 第一主人 /sban 封禁用户：任何人（含第一主人）都不得解封或删除其指纹学习。
+async function isSbanLockedUser(env, userId) {
+	const id = String(userId || '').trim();
+	if (!id || !env?.DB) return false;
+	return isGlobalSbanEntry(await readD1BlacklistEntry(env, id));
+}
+
 function isEnforcedGlobalBlacklistEntry(entry) {
 	return Boolean(entry) && (entry.federated === true || isGlobalSbanEntry(entry));
 }
@@ -5385,6 +5398,12 @@ async function removeFromBlacklistCore(userId, env) {
 
 	try {
 		await ensureD1Table(env);
+		let entry = null;
+		try { entry = await readD1BlacklistEntry(env, userIdStr); }
+		catch (error) { return { success: false, code: 'ERROR', message: '❌ 无法确认黑名单记录: ' + String(error?.message || error) }; }
+		if (isGlobalSbanEntry(entry)) {
+			return { success: false, code: 'SBAN_LOCKED', message: '⛔ ' + SBAN_LOCKED_UNBAN_TEXT + '，黑名单记录保持不变' };
+		}
 		const result = await env.DB
 			.prepare('DELETE FROM blacklist WHERE id = ?')
 			.bind(userIdStr)
@@ -6766,7 +6785,7 @@ async function checkManyUnbanEligibility(ids, env, options = {}) {
 }
 
 async function checkManyUnbanEligibilityCore(ids, env, options = {}) {
-	const results = { eligible: [], blacklisted: [], failed: [], d1Removed: [], d1RemovalFailed: [], primaryLocked: [] };
+	const results = { eligible: [], blacklisted: [], failed: [], d1Removed: [], d1RemovalFailed: [], primaryLocked: [], sbanLocked: [] };
 	const uniqueIds = normalizeBatchMutationIds(ids);
 	if (!env.DB) {
 		results.failed.push(...uniqueIds.map((id) => ({ id, msg: '❌ 未绑定 D1 存储空间，无法确认解封资格' })));
@@ -6798,9 +6817,9 @@ async function checkManyUnbanEligibilityCore(ids, env, options = {}) {
 			results.failed.push(...chunk.map((id) => ({ id, msg: `❌ 无法确认 D1 黑名单状态: ${toChineseErrorText(error?.message || error)}` })));
 		}
 	}
-	// 第一主人封的人只有第一主人能解：别人发的 /unban（含管理层）一律拒，D1 记录不动。
-	// 逐条读记录而不是在上面的 IN 查询里带 by_user —— 只有命中黑名单的才多读一条，未命中零开销。
-	if (results.blacklisted.length && runtime().OWNER_IDS.length && !isPrimaryOwner(options.operatorId)) {
+	// 第一主人 /sban 封的人永久锁：任何人（含第一主人）都无权解封，D1 记录不动。
+	// 其它第一主人封禁（非 /sban）：仍然只有第一主人能解，其他权限一律拒绝。
+	if (results.blacklisted.length) {
 		const stillBlocked = [];
 		for (const id of results.blacklisted) {
 			let entry = null;
@@ -6810,8 +6829,15 @@ async function checkManyUnbanEligibilityCore(ids, env, options = {}) {
 				results.failed.push({ id, msg: `❌ 无法确认 D1 黑名单状态: ${toChineseErrorText(error?.message || error)}` });
 				continue;
 			}
-			if (entry && isPrimaryOwner(entry.by)) results.primaryLocked.push(id);
-			else stillBlocked.push(id);
+			if (isGlobalSbanEntry(entry)) {
+				results.sbanLocked.push(id);
+				continue;
+			}
+			if (entry && isPrimaryOwner(entry.by) && !isPrimaryOwner(options.operatorId)) {
+				results.primaryLocked.push(id);
+				continue;
+			}
+			stillBlocked.push(id);
 		}
 		results.blacklisted = stillBlocked;
 	}
@@ -6848,12 +6874,22 @@ async function removeManyFromBlacklist(ids, env) {
 	for (const chunk of chunkBatchItems(uniqueIds)) {
 		try {
 			const placeholders = chunk.map(() => '?').join(', ');
+			// 第一主人 /sban 记录是永久锁：即使绕过资格检查直接调批量移除也不允许删。
+			const entries = await env.DB.prepare(`SELECT id,reason,by_user FROM blacklist WHERE id IN (${placeholders})`)
+				.bind(...chunk).all();
+			const locked = new Set((entries?.results || [])
+				.filter((row) => isGlobalSbanEntry({ reason: row?.reason, by: row?.by_user }))
+				.map((row) => String(row.id)));
+			for (const id of locked) results.failed.push({ id, msg: '⛔ ' + SBAN_LOCKED_UNBAN_TEXT + '，未移除黑名单记录' });
+			const removable = chunk.filter((id) => !locked.has(id));
+			if (!removable.length) continue;
+			const removablePlaceholders = removable.map(() => '?').join(', ');
 			const response = await env.DB
-				.prepare(`DELETE FROM blacklist WHERE id IN (${placeholders}) RETURNING id`)
-				.bind(...chunk)
+				.prepare(`DELETE FROM blacklist WHERE id IN (${removablePlaceholders}) RETURNING id`)
+				.bind(...removable)
 				.all();
 			const removed = new Set((response?.results || []).map((row) => String(row.id)));
-			for (const id of chunk) {
+			for (const id of removable) {
 				if (removed.has(id)) results.success.push(id);
 				else results.notFound.push(id);
 			}
@@ -6942,6 +6978,15 @@ async function purgeAdLearningForUser(env, userId) {
 	const out = { userId: id, avatars: 0, images: 0, badges: 0, fingerprints: 0, sharedFingerprints: 0,
 		candidates: 0, shapes: 0, skeletons: 0, samples: 0, screening: 0, snapshots: 0, members: 0, errors: [] };
 	if (!id || !/^\d{3,20}$/.test(id) || !env?.DB) return out;
+	// 第一主人 /sban 封禁用户：永久锁，任何入口都不得删除其指纹/学习内容。
+	let lockEntry = null;
+	try { lockEntry = await readD1BlacklistEntry(env, id); }
+	catch (error) { out.errors.push('封禁状态核对失败：' + String(error?.message || error || '').slice(0, 80)); return out; }
+	if (isGlobalSbanEntry(lockEntry)) {
+		out.skipped = 'sban_locked';
+		out.sbanLocked = true;
+		return out;
+	}
 	const attempt = async (label, work, fallback = 0) => {
 		try { return await work(); } catch (error) {
 			out.errors.push(label + '：' + String(error?.message || error || '').slice(0, 80));
@@ -7106,6 +7151,7 @@ function renderBatchUnbanEligibilityResult(results, invalid, userProfiles = null
 	const lines = ['🔎 <b>批量解封资格检查完成</b>', ''];
 	lines.push(`✅ 可执行 Telegram 解封: ${results.eligible.length}`);
 	if (results.blacklisted.length) lines.push(`⛔ D1 黑名单拒绝: ${results.blacklisted.length}`);
+	if (results.sbanLocked?.length) lines.push(`⛔ ${SBAN_LOCKED_UNBAN_TEXT}: ${results.sbanLocked.length}`);
 	if (results.primaryLocked?.length) lines.push(`⛔ ${PRIMARY_LOCKED_UNBAN_TEXT}: ${results.primaryLocked.length}`);
 	if (invalid.length) lines.push(`❌ 格式错误: ${invalid.length}`);
 	if (results.failed.length) lines.push(`❌ D1 检查失败: ${results.failed.length}`);
@@ -7122,6 +7168,7 @@ function renderBatchUnbanEligibilityResult(results, invalid, userProfiles = null
 		lines.push(`✅ ${formatBatchUserTarget(id, userProfiles)} ${status}${fedExemptedIds.has(id) ? '；' + FED_EXEMPT_NOTICE : ''}`);
 	}
 	for (const id of results.blacklisted) lines.push(`⛔ ${formatBatchUserTarget(id, userProfiles)} 在 D1 黑名单，拒绝解封（记录已保留）`);
+	for (const id of results.sbanLocked || []) lines.push(`⛔ ${formatBatchUserTarget(id, userProfiles)} ${SBAN_LOCKED_UNBAN_TEXT}，拒绝解封（记录已保留）`);
 	for (const id of results.primaryLocked || []) lines.push(`⛔ ${formatBatchUserTarget(id, userProfiles)} ${PRIMARY_LOCKED_UNBAN_TEXT}，拒绝解封`);
 	for (const id of invalid) lines.push(`❌ <code>${escapeHtml(id)}</code> 格式错误`);
 	for (const f of results.failed) lines.push(`❌ ${formatBatchUserTarget(f.id, userProfiles)} ${escapeHtml(f.msg)}`);
@@ -7456,6 +7503,9 @@ function formatBulkJobFailureLine(failure) {
 	if (failure.phase === 'unban_blocked') {
 		return `⛔ <code>${escapeHtml(failure.userId || '')}</code>: D1 黑名单拒绝解封，记录已保留，未调用 Telegram`;
 	}
+	if (failure.phase === 'unban_sban_locked') {
+		return `⛔ <code>${escapeHtml(failure.userId || '')}</code>: ${SBAN_LOCKED_UNBAN_TEXT}，已拒绝解封，未调用 Telegram`;
+	}
 	if (failure.phase === 'unban_primary_locked') {
 		return `⛔ <code>${escapeHtml(failure.userId || '')}</code>: ${PRIMARY_LOCKED_UNBAN_TEXT}，已拒绝解封，未调用 Telegram`;
 	}
@@ -7704,9 +7754,14 @@ async function performBulkJobD1Mutation(job, env, ids) {
 					reason: job.reason || 'local', by: job.createdBy, note: job.note,
 					chatTitle: job.sourceChatTitle || '', detail: localDetail
 				});
-			if (!lastResults.failed.length) {
-				// 学习权限仍只限第一主人：本群批量 /ban /spam 也要把正文+资料卡学进去。
-				if (job.action !== 'unban' && isPrimaryOwner(String(job.createdBy || ''))) {
+				if (!lastResults.failed.length) {
+					if (job.action === 'unban' && Array.isArray(lastResults.sbanLocked) && lastResults.sbanLocked.length) {
+						for (const id of lastResults.sbanLocked) {
+							pushBulkJobFailure(job, { userId: String(id), phase: 'unban_sban_locked' });
+						}
+					}
+					// 学习权限仍只限第一主人：本群批量 /ban /spam 也要把正文+资料卡学进去。
+					if (job.action !== 'unban' && isPrimaryOwner(String(job.createdBy || ''))) {
 					const learnIds = [...(lastResults.success || []), ...(lastResults.exists || [])].slice(0, 20);
 					const textLists = new Map();
 					for (const uid of learnIds) textLists.set(String(uid), await loadRecentUserAdTextList(env, uid));
@@ -7924,6 +7979,12 @@ async function prepareBulkJobActiveBatch(job, env) {
 			pushBulkJobFailure(job, {
 				userId: id,
 				phase: 'unban_blocked'
+			});
+		}
+		for (const id of results.sbanLocked || []) {
+			pushBulkJobFailure(job, {
+				userId: id,
+				phase: 'unban_sban_locked'
 			});
 		}
 		for (const id of results.primaryLocked || []) {
@@ -8904,6 +8965,7 @@ async function dispatchWebAdminAction(action, body, env, auth, ctx, url) {
 				users.push({ userId, removed: eligibility.d1Removed.includes(userId), ok: results.every((r) => r.ok) });
 			}
 			const failed = eligibility.failed.map((f) => ({ userId: f.id, error: miniAppPlainText(f.msg) }));
+			for (const id of eligibility.sbanLocked || []) failed.push({ userId: String(id), error: SBAN_LOCKED_UNBAN_TEXT + '，任何人无权限解封' });
 			return { chatId, users, failed, complete: !failed.length && users.every((u) => u.ok),
 				message: '本群解封 ' + users.length + ' 人' + (failed.length ? '，失败 ' + failed.length + ' 人' : '') };
 		}
@@ -13422,13 +13484,13 @@ function newAutomaticAdCaseId() {
 		? crypto.randomUUID() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
 }
 
-// 第一主人封的人只有第一主人能解：单条回执、批量失败行、按钮回执共用这一句。
+// 第一主人 /sban 封禁是永久锁（任何人都无权限解封/删除学习）；其它第一主人封禁只有第一主人能解。
 const PRIMARY_LOCKED_UNBAN_TEXT = '此人由第一主人封杀';
 
-// 本群黑名单的解封资格：历史全局记录不再挡路；只有第一主人 /sban 的全群记录
-// 需要第一主人本人解除。本群记录直接移除。返回形状与 checkManyUnbanEligibility 一致。
+// 本群黑名单的解封资格：历史全局记录不再挡路；第一主人 /sban 的全群记录永久锁定，
+// 任何人（含第一主人）都不能解除，也不能删指纹学习。本群记录直接移除。
 async function checkLocalUnbanEligibility(env, chatId, ids, operatorId, options = {}) {
-	const results = { eligible: [], blacklisted: [], failed: [], d1Removed: [], d1RemovalFailed: [], primaryLocked: [], globalSbanRemoved: [], fedExempted: [], killerBlacklistRemoved: [] };
+	const results = { eligible: [], blacklisted: [], failed: [], d1Removed: [], d1RemovalFailed: [], primaryLocked: [], sbanLocked: [], globalSbanRemoved: [], fedExempted: [], killerBlacklistRemoved: [] };
 	// 【2026-11-26 主人口径】第一主人与本群群主解封时清学习；超管 / 普通群管理员不清。
 	const purgeLearning = options.purgeLearning === true || isPrimaryOwner(operatorId);
 	const uniqueIds = normalizeBatchMutationIds(ids);
@@ -13437,7 +13499,6 @@ async function checkLocalUnbanEligibility(env, chatId, ids, operatorId, options 
 		return results;
 	}
 	const candidates = [];
-	const globalSbanIds = new Set();
 	for (const id of uniqueIds) {
 		let entry = null;
 		try {
@@ -13447,11 +13508,8 @@ async function checkLocalUnbanEligibility(env, chatId, ids, operatorId, options 
 			continue;
 		}
 		if (isGlobalSbanEntry(entry)) {
-			if (!isPrimaryOwner(operatorId)) {
-				results.primaryLocked.push(id);
-				continue;
-			}
-			globalSbanIds.add(id);
+			results.sbanLocked.push(id);
+			continue;
 		}
 		// 历史 manual / ad_auto / spam 等全局记录只查询，不再阻断本群解封。
 		candidates.push(id);
@@ -13462,21 +13520,6 @@ async function checkLocalUnbanEligibility(env, chatId, ids, operatorId, options 
 	for (const failure of removal.failed) results.failed.push({ id: String(failure.id), msg: failure.msg });
 	const failedSet = new Set(removal.failed.map((f) => String(f.id)));
 	results.eligible = candidates.filter((id) => !failedSet.has(id));
-	// 第一主人解全群 sban：先删全局记录，再放开所有群的 Telegram 封禁。
-	if (globalSbanIds.size) {
-		const stillEligible = [];
-		for (const id of results.eligible) {
-			if (!globalSbanIds.has(id)) { stillEligible.push(id); continue; }
-			const removed = await removeFromBlacklist(id, env);
-			if (removed.success || removed.code === 'NOT_FOUND') {
-				results.globalSbanRemoved.push(id);
-				stillEligible.push(id);
-			} else {
-				results.failed.push({ id, msg: '❌ 第一主人全群封禁记录移除失败：' + String(removed.message || '未知错误') });
-			}
-		}
-		results.eligible = stillEligible;
-	}
 	// 已核实 TG 群主在杀手群内解封：只移出杀手黑名单并解除本群封禁，不触碰其他杀手群的 Telegram 解封。
 	if (options.removeKillerBlacklist === true && results.eligible.length) {
 		const killerRemoval = await removeFromKillerBlacklist(env, results.eligible);
@@ -16670,6 +16713,7 @@ async function handleAdContentReviewCallback(callback,env) {
 }
 
 async function finishAdNormalReview(env,row) {
+	if (await isSbanLockedUser(env, row.user_id)) throw new Error(SBAN_LOCKED_UNBAN_TEXT + '，任何人无权限解封或删除指纹学习');
 	const access=await adContentReviewAccess(env,row.decision_by,row);if(!access.write)throw new Error('判断权限或群模式已变化，未扩展原处理范围');
 	const evaluation=JSON.parse(row.evaluation||'{}'),snapshot=evaluation.snapshot||{},message=JSON.parse(row.message_json||'{}');
 	const key=snapshot.groupAdContextKey||await buildGroupAdContextKey({message},evaluation);
@@ -24077,6 +24121,18 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 					'',
 				];
 
+				if ((eligibility.sbanLocked || []).includes(targetId)) {
+					lines.push(`⛔ <b>${SBAN_LOCKED_UNBAN_TEXT}，已拒绝解封</b>`, 'ℹ️ 第一主人 /sban 封禁为永久锁，任何人无权限解封，也不能删除指纹学习；D1 记录保持不变，未调用 Telegram 解封接口。');
+					await replyToModerationAdmin(message, ctx, {
+						flashText: `⛔ <code>${targetId}</code> ${SBAN_LOCKED_UNBAN_TEXT}，已拒绝解封`,
+						groupText: `⛔ ${targetMention} ${SBAN_LOCKED_UNBAN_TEXT}，已拒绝解封`,
+						detailText: lines.join('\n'),
+						groupMode: 'recall',
+						isInGroup
+					});
+					return;
+				}
+
 				if ((eligibility.primaryLocked || []).includes(targetId)) {
 					lines.push(`⛔ <b>${PRIMARY_LOCKED_UNBAN_TEXT}，已拒绝解封</b>`, 'ℹ️ 只有第一主人能解除；D1 记录保持不变，未调用 Telegram 解封接口。');
 					await replyToModerationAdmin(message, ctx, {
@@ -24195,8 +24251,9 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 				else unbanSummary.partial += 1;
 			}
 			const failedCount = invalid.length + results.failed.length;
+			const sbanLockedCount = (results.sbanLocked || []).length;
 			const lockedCount = (results.primaryLocked || []).length;
-			const flashText = `🔓 批量解封：允许 ${results.eligible.length}${results.blacklisted.length ? ` / D1拒绝 ${results.blacklisted.length}` : ''}${lockedCount ? ` / ${PRIMARY_LOCKED_UNBAN_TEXT} ${lockedCount}` : ''}${failedCount ? ` / 失败 ${failedCount}` : ''}`;
+			const flashText = `🔓 批量解封：允许 ${results.eligible.length}${results.blacklisted.length ? ` / D1拒绝 ${results.blacklisted.length}` : ''}${sbanLockedCount ? ` / ${SBAN_LOCKED_UNBAN_TEXT} ${sbanLockedCount}` : ''}${lockedCount ? ` / ${PRIMARY_LOCKED_UNBAN_TEXT} ${lockedCount}` : ''}${failedCount ? ` / 失败 ${failedCount}` : ''}`;
 			let detailText = renderBatchUnbanEligibilityResult(results, invalid, userProfiles);
 			if (purgeNotice) detailText = purgeNotice + '\n\n' + detailText;
 			if (idsToUnban.length > 0) {
@@ -24225,6 +24282,7 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 			await replyToModerationAdmin(message, ctx, {
 				flashText,
 				groupText: `🔓 批量解封完成\n✅ 解封 ${results.eligible.length}　⛔ D1拒绝 ${results.blacklisted.length}　❌ 失败 ${failedCount}`
+					+ (sbanLockedCount ? `\n⛔ ${SBAN_LOCKED_UNBAN_TEXT}: ${sbanLockedCount}` : '')
 					+ (lockedCount ? `\n⛔ ${PRIMARY_LOCKED_UNBAN_TEXT}: ${lockedCount}` : '')
 					+ ((results.fedExempted || []).length ? `\n🌐 ${FED_EXEMPT_NOTICE}: ${results.fedExempted.length}` : '')
 					+ (idsToUnban.length ? '\n' + idsToUnban.map((id) => `· ${formatBatchUserTarget(id, userProfiles)}`).join('\n') : '')
@@ -42624,6 +42682,13 @@ async function clearAdImageOwnerLearning(env, { userId, chatId, fileUniqueId, ev
 	const fid = String(fileUniqueId || review.fileUniqueId || '');
 	const out = { ok: false, imageMarked: false, rolledBack: 0, errors: [] };
 	if (!ownerId || !uid || !fid || !env?.DB) { out.errors.push('缺少图片现场'); return out; }
+	let lockEntry = null;
+	try { lockEntry = await readD1BlacklistEntry(env, uid); }
+	catch (error) { out.errors.push('无法确认封禁状态'); return out; }
+	if (isGlobalSbanEntry(lockEntry)) {
+		out.errors.push(SBAN_LOCKED_UNBAN_TEXT + '，任何人无权限解封或删除指纹学习');
+		return out;
+	}
 	// 先封住旧图片标签和后台重学，再逐项清理现场。失败时保留通知按钮供重试。
 	out.imageMarked = await clearAdImageOnIgnore(env, fid);
 	if (!out.imageMarked) { out.errors.push('图片纠错失败'); return out; }
@@ -45490,7 +45555,9 @@ async function handleAdFixButtonCallback(callbackQuery, env) {
 	const eligibility = await checkManyUnbanEligibility([uid], env, { allowD1Removal: true, operatorId: fromId });
 	if (!eligibility.eligible.includes(uid)) {
 		const failure = (eligibility.failed || []).find((item) => String(item.id) === uid);
-		await answerAdVoteCallback(callbackQuery?.id, failure?.msg || '解封未执行：无法确认 D1 黑名单状态', true);
+		const lockedText = (eligibility.sbanLocked || []).includes(uid) ? SBAN_LOCKED_UNBAN_TEXT
+			: (eligibility.primaryLocked || []).includes(uid) ? PRIMARY_LOCKED_UNBAN_TEXT : '';
+		await answerAdVoteCallback(callbackQuery?.id, lockedText ? '⛔ ' + lockedText : (failure?.msg || '解封未执行：无法确认 D1 黑名单状态'), true);
 		return;
 	}
 	let results = [];
@@ -45779,6 +45846,16 @@ async function pushAdDryRunNotice(env, context) {
 async function revertDryRunLearning(env, evaluation, options = {}) {
 	const payload = evaluation?.learningPayload || evaluation?.payload || {};
 	const out = { avatar: null, badge: null, image: null, shape: false, fp: null, sample: null, links: 0, dequeued: false, errors: [] };
+	if (options.userId) {
+		let lockEntry = null;
+		try { lockEntry = await readD1BlacklistEntry(env, options.userId); }
+		catch (error) { out.errors.push('封禁状态核对失败'); return out; }
+		if (isGlobalSbanEntry(lockEntry)) {
+			out.sbanLocked = true;
+			out.errors.push(SBAN_LOCKED_UNBAN_TEXT + '，未撤销学习');
+			return out;
+		}
+	}
 	const attempt = async (label, action, fallback = null) => {
 		try { return await action(); } catch (_) { out.errors.push(label); return fallback; }
 	};
@@ -49571,6 +49648,10 @@ async function rollbackIndependentAdPendingSnapshot(env, access) {
 	const { snapshot, ownerId, actorId, seq, chatId } = access;
 	const targetId = snapshot.userId;
 	const result = { targetId, unbanResults: [], unbanSummary: '未执行', snapshotProcessed: false, complete: false, errors: [] };
+	if (await isSbanLockedUser(env, targetId)) {
+		result.errors.push(SBAN_LOCKED_UNBAN_TEXT + '，任何人无权限解封');
+		return result;
+	}
 	try {
 		if (access.ok !== true || access.role !== 'independentCreator' || !(await readFreshAdIgnoreGroupMode(env, chatId))) throw new Error('群模式已变化');
 		result.removed = await removeAutomaticGroupBan(env, chatId, targetId, snapshot.snapshot.autoCaseId);
@@ -49603,6 +49684,18 @@ async function rollbackIndependentAdPendingSnapshot(env, access) {
 
 async function rollbackAdPendingSnapshot(env, ownerId, seq, snapshot, options = {}) {
 	const targetId = snapshot.userId;
+	// 第一主人 /sban 封禁用户：永久锁，任何纠错/回滚入口都不得解封或删除学习内容。
+	let sbanEntry = null;
+	try { sbanEntry = await readD1BlacklistEntry(env, targetId); }
+	catch (error) {
+		return { targetId, removed: { success: false, code: 'ERROR' }, unbanSummary: '未执行', unbanResults: [],
+			snapshotProcessed: false, complete: false, errors: ['无法确认封禁状态，未执行解封和学习纠错'] };
+	}
+	if (isGlobalSbanEntry(sbanEntry)) {
+		return { targetId, removed: { success: false, code: 'SBAN_LOCKED' }, unbanSummary: SBAN_LOCKED_UNBAN_TEXT,
+			unbanResults: [], snapshotProcessed: false, complete: false,
+			errors: [SBAN_LOCKED_UNBAN_TEXT + '，未执行解封和学习纠错'] };
+	}
 	const frozen = snapshot?.snapshot || {};
 	const localAutomatic = frozen.automatic === true && frozen.punishmentScope === 'local';
 	const ownedAutomatic = frozen.automatic === true && Boolean(frozen.autoCaseId)
@@ -51335,6 +51428,13 @@ async function handleAdReplyLearning(message, env, ctx) {
 
 	// 纠错分支：不判定、不评分，直接回滚 + 给命中的指纹记误判。
 	if (intent === 'negative') {
+		let lockEntry = null;
+		try { lockEntry = await readD1BlacklistEntry(env, targetId); }
+		catch (error) { await sendTelegramMessage(chat.id, '❌ 无法确认封禁状态，未执行解封和判据回滚'); return true; }
+		if (isGlobalSbanEntry(lockEntry)) {
+			await sendTelegramMessage(chat.id, '⛔ ' + SBAN_LOCKED_UNBAN_TEXT + '，任何人无权限解封或删除指纹学习');
+			return true;
+		}
 		const displayName = [profile.firstName, profile.lastName].filter(Boolean).join(' ').trim();
 		const payload = {
 			name: displayName,
