@@ -27605,6 +27605,9 @@ const AD_TAXONOMY = [
 ];
 
 const AD_TAXONOMY_HARD_SEVERITY = 4;
+// 分类硬词必须和可见的引导/交易动作同现，才算招揽；单独一个「USDT」「高仿」
+// 不能送模型也不能当识图证据，避免把正常讨论/展示图误判成广告。
+const AD_TAXONOMY_GUIDE_RE = /(?:私聊|私信|加v|加微|加薇|联系|扫码|点击|点我|点此|进群|加群|入群|主页|简介|频道|领取|购买|下单|了解|查看|咨询|出售|收购|回收|批发|货源|现货|有货|价格|报价|包邮|快递|到付)/i;
 
 // 繁体广告词在样本里成片出现（「點我進裙」「看我簡介」「賺錢進群」「聯繫」），
 // 而全部词表都是简体 —— 不做归一，这批号在词表层等于隐身。
@@ -29571,6 +29574,11 @@ function normalizeAdVariantText(text) {
 	if (!source) return '';
 	const result = source
 		.replace(/來/g, '来')
+		// 【2026-12-22 线上漏放】「六彩合」是「六合彩」的倒序规避写法。
+		// 放在统一变体入口，让正文/资料卡/灰产专线/识图 OCR/强规则共用一份还原，
+		// 不再出现「只补了某一张词表，另一条通道仍漏」的分叉。
+		// 同时覆盖同一组三个字的其余错序排列，避免广告号继续换序绕过。
+		.replace(/(?:六彩合|合六彩|合彩六|彩六合|彩合六)/g, '六合彩')
 		.replace(AD_VARIANT_DIGIT_RE, (ch) => AD_VARIANT_DIGIT_MAP[ch] || ch)
 		.replace(AD_VARIANT_ZHENG_RE, '赚')
 		.replace(AD_VARIANT_MA_RE, '$1码')
@@ -33844,7 +33852,7 @@ const AD_BODY_JUDGE_STRONG_PATTERNS = [
 	/\+?\d[\d\s\-]{6,}\d/,
 	/(?:t\.me|telegram\.me|wa\.me)\//i,
 	/一单|一天[赚挣入到]|日入|月入|包赚|稳赚|日结|刷单|返利/,
-	/跑分|洗钱|代收|代付|下注|带单|博彩|盘口|六合|百家乐|狗庄|上岸|黑分|负号|输钱|水房/,
+	/跑分|洗钱|代收|代付|下注|带单|博彩|盘口|六合|六彩合|百家乐|狗庄|上岸|黑分|负号|输钱|水房/,
 	/裸聊|约炮|包夜|上门服务|探花|操逼|會操|会操|招嫖|色粉|色量|收色量/,
 	/解封|开盒|查档|代实名|接码|卡密|开卡|KYC|3DS|API\s*Key/i,
 	/USDT|泰达币|虚拟币|跑U/i,
@@ -34108,8 +34116,32 @@ function detectStrongAdRule(text) {
 	return { hit: false };
 }
 
+// 【2026-12-22 严格审查】已知广告分类体系里的高危硬词，不能因为「不在
+// AD_BODY_JUDGE_STRONG_PATTERNS 那张窄表里」就一次 AI 都不送。
+// 之前「六彩合 + 找靠谱庄」的漏放就是：分类表/灰产线/结构线各自维护词表，
+// 新变体只补了一张表，正文 AI 的送审门仍按旧表放行，模型根本没被调用。
+// 这里把 AD_TAXONOMY 作为统一送审信号：高危类（severity>=4）或同槽多硬词直接送；
+// 低危类仍要求有明确推广/灰产命中，避免把日常讨论 USDT、兼职等全送模型。
+function adTaxonomyBodySuspect(text) {
+	const tx = classifyAdTaxonomy(text);
+	if (!tx.hard) return false;
+	if (Number(tx.severity) >= AD_TAXONOMY_HARD_SEVERITY || Number(tx.hardCount) >= 2) return true;
+	return hasAdExplicitPromotion(text) || detectGrayIndustryAd(text).hit || AD_TAXONOMY_GUIDE_RE.test(text);
+}
+
 function shouldSendBodyToAdJudge(evaluation, bodyText) {
 	const text = String(bodyText || '').trim();
+	if (!text) return false;
+	// 【2026-12-22 严格审查】第⑥层深度 AI 已经判了广告（只在采信线以上才写这行），
+	// 但被「独立证据不足」拦下时，不能让这条线索就此消失。正文 AI 是独立的一次判定，
+	// 应该接手复核；否则「模型看到了、规则没看到」的消息会永久停在 pass。
+	// 587188 的 0.90 就是在这一层被拦下，而正文 AI 因为词表门压根没被调用。
+	if (Array.isArray(evaluation?.reasons)
+		&& evaluation.reasons.some((line) => String(line || '').includes('AI 深度判定命中'))) return true;
+	// 已知广告分类体系硬词：即使强规则/评分/弱信号都没命中，也送正文 AI 兜底。
+	// 放在长度门槛之前：分类表里大量高危词只有 2~3 个字（假钞 / 冰毒 / 六合彩），
+	// 先把它们挡在 4 字门槛外，等于分类表写了也永远送不到模型。
+	if (adTaxonomyBodySuspect(text)) return true;
 	if (text.length < 4) return false;
 	// 确定性广告规则先行：命中即送 AI 复核，不被词表门挡在外面。
 	if (detectStrongAdRule(text).hit) return true;
@@ -41015,6 +41047,19 @@ function hasAdVisibleSolicitEvidence(text) {
 	const cta = /(?:点我|点此|点这|点击|扫码|长按|戳).{0,16}(?:进群|加群|入群|领取|领红包|领彩金|领佣金|观看|看片|下载|注册|了解|查看|咨询)/i.test(source)
 		|| /(?:进群|加群|入群).{0,12}(?:免费领|领红包|领彩金|领佣金|领福利|领取)/i.test(source);
 	if (cta) return true;
+	// 【2026-12-22 严格审查】已知广告分类体系（10 大类 / 28 小类）的高危硬词
+	// 也要能作为识图可见证据，不能只认「有促销词」的窄 CTA。
+	// 仍要求同时存在可见的引导/交易动作，避免把一张单纯展示违禁品的图片当成广告。
+	// 例：假钞贴纸 OCR「精仿母板假钞 私聊」此前分类表已命中，但识图只走 CTA/促销词，
+	// 结果停在 pending；这里把分类表和可见动作合取，补上这条分叉。
+	const tx = classifyAdTaxonomy(source);
+	// 识图签名已经由模型给出 ad:true + promotion:true + 可核对引文，这里分类表
+	// 只需再证明画面文字确实落在已知广告类别，且有可见引导/交易动作。
+	// 用 severity>=3 而不是 >=4：高仿/精仿/未拆封这类 severity 3 的批发广告，
+	// 正是贴纸广告的常见标的，不能因为级别低就放过。
+	const taxonomyHard = tx.hard
+		&& (Number(tx.severity) >= 3 || Number(tx.hardCount) >= 2);
+	if (taxonomyHard && AD_TAXONOMY_GUIDE_RE.test(source)) return true;
 	// 【2026-11-19】成人内容招揽：危害词表里没有「淫趴」这类黑话，「点我一下免费观看 +
 	// 游艇淫趴图片」整张图会被判成「可见文字零招揽」而落到 pending。
 	// 判据与 isReliableAdImageTextSignature 的 porn+watch 同源：成人内容 + 引导点击即招揽。
@@ -41038,6 +41083,11 @@ function isReliableAdImageContentSignature(signature) {
 	if (!citations.length || !hasAdVisibleSolicitEvidence(visible)) return false;
 	const cited = citations.join(' ');
 	if (hasAdVisibleSolicitEvidence(cited) || hasAdExplicitPromotion(cited)) return true;
+	// 【2026-12-22 严格审查】分类表硬词本身可以是指控对象（引文只写「假钞」「精仿」，
+	// 引导动作「私聊」留在画面其余文字里）。只要引文落在已知广告类别、画面里又有
+	// 可见引导/交易动作，就不能因为引文碎片短而把整张图留在 pending。
+	const citedTax = classifyAdTaxonomy(cited);
+	if (citedTax.hard && Number(citedTax.severity) >= 3 && AD_TAXONOMY_GUIDE_RE.test(visible)) return true;
 	// 引文可能只是碎片：「色情直播 点我观看」里模型只引了「点我观看」，成人定性词留在正文，
 	// 整段可见文字已确认是招揽，引文只要点到引流/成人关键词就算指出了广告话术；
 	// 而「Clash 立即购买 扫码下单」里只引「Clash」这种中性技术词仍然不算。
@@ -47911,14 +47961,14 @@ const GRAY_INDUSTRY_RECENT_KILL_TTL_MS = 15 * 1000;
 const GRAY_INDUSTRY_RECENT_KILLS = new Map();
 const GRAY_INDUSTRY_CONTACT_RE = /(?:@[a-z][a-z0-9_]{3,}|t\.me\/|telegram\.me\/|https?:\/\/|私聊|私信|加我|加v|加微|加薇|联系(?!上下文)|详聊|咨询|滴滴|找我|扫码|二维码)/i;
 const GRAY_INDUSTRY_PRICE_RE = /(?:\d+(?:\.\d+)?\s*(?:元|块|刀|米|万|千|k|w|油|u|usdt|r|rmb|美元|人民币|一单|一部|一次|一晚|一天|一月)|[一二三四五六七八九十百千万两]+\s*(?:元|块|刀|万|千|油|米)|一单|一部|日结|日薪|时薪|包夜|价格|报价|低价|高价|优惠|折扣|包邮|免费|押金|定金|收费|费用|返点|点位|佣金|工资|待遇)/i;
-const GRAY_INDUSTRY_DEAL_RE = /(?:出售|收购|回收|求购|转售|出租|批发|代发|代充|代开|代办|办理|定制|定做|供应|拿货|出货|现货|有货|发货|供货|下单|交易|转让|买卖|接单|来单|可做|安排|包过|可过|保过|秒到|秒结|现结|低价出|高价收|大量收|长期收|长期出|走货|一手|渠道|货源|库存|批量|大量|长期|专业|稳定|招代理|招商|合作|对接|返点|点位|佣金|返利|返佣|提成)/i;
+const GRAY_INDUSTRY_DEAL_RE = /(?:出售|收购|回收|求购|转售|出租|批发|代发|代充|代开|代办|办理|定制|定做|供应|拿货|出货|现货|有货|发货|供货|下单|交易|转让|买卖|接单|来单|可做|安排|包过|可过|保过|秒到|秒结|现结|低价出|高价收|大量收|长期收|长期出|走货|一手|渠道|货源|库存|批量|大量|长期|专业|稳定|招代理|招商|合作|对接|返点|点位|佣金|返利|返佣|提成|找庄|找靠谱庄|求庄|接庄)/i;
 const GRAY_INDUSTRY_BULK_RE = /(?:长期|大量|批量|一手|专业|稳定|现货|库存|货源|渠道|供货|供应|批发|秒结|现结|高价|低价|可挑|量大|接单|代发|招代理|招商|合作|团队|对接)/i;
 const GRAY_INDUSTRY_TRAFFIC_RE = /(?:进群|加群|入群|群聊|群组|频道|邀请链接|joinchat|t\.me\/|telegram\.me\/|点我|看我简介|主页|简介|了解详情|点击|关注|订阅|领取|领福利|上车|报名|私聊|私信|加v|加微|加薇)/i;
 const GRAY_INDUSTRY_RECRUIT_RE = /(?:招聘|招收|招募|招人|招代理|招商|诚招|急招|急需|高薪|兼职|副业|日结|日薪|时薪|工资|待遇|包吃住|包住宿|有意者|报名|来干|就能做|无需经验|不用经验|小白可做|宝妈|学生党|空闲时间|一部手机|在家做|手机操作|轻松赚|躺赚)/i;
 const GRAY_INDUSTRY_PROMISE_RE = /(?:日入|日赚|月入|月赚|日结|日薪|时薪|返利|返佣|佣金|回血|上岸|翻倍|暴富|躺赚|轻松赚|被动收入|收益|高回报|高收益|零风险|内幕|带赚|包赔|盈利|胜率|免费带|带你|包下款|下款|秒批|无视征信|工资|待遇)/i;
 const GRAY_INDUSTRY_QUESTION_RE = /(?:吗|么|？|\?|怎么|如何|为什么|什么|是否|有没有|求推荐|靠谱|安全|风险|真假|骗局|违法|合法|哪里|在哪|哪个好|能不能|可不可以|是不是|求助|请问|科普|区别|危害|案例|新闻|判刑|处罚)/i;
 const GRAY_INDUSTRY_WARNING_RE = /(?:反诈|防骗|警惕|谨防|骗局|曝光|举报|报警|违法|犯罪|危害|打击|警方|判刑|处罚|抵制|风险提示|新闻|报道|大家小心|提醒大家|不要相信|切勿|别信|避雷|案例|科普)/i;
-const GRAY_INDUSTRY_STRONG_OFFER_RE = /(?:出售|收购|批发|招聘|招收|招募|诚招|急招|低价出|高价收|加v|加微|私聊|报名|点击|进群|加群|领取|代发|代充|接单|收u|出u|收usdt|出usdt|收币|出币|收trx|出trx|收号|出号|代实名|过人脸|收微信号|出微信号|收谷歌号|出谷歌号|接码平台)/i;
+const GRAY_INDUSTRY_STRONG_OFFER_RE = /(?:出售|收购|批发|招聘|招收|招募|诚招|急招|低价出|高价收|加v|加微|私聊|报名|点击|进群|加群|领取|代发|代充|接单|收u|出u|收usdt|出usdt|收币|出币|收trx|出trx|收号|出号|代实名|过人脸|收微信号|出微信号|收谷歌号|出谷歌号|接码平台|找庄|找靠谱庄|求庄|接庄)/i;
 
 function grayIndustryKillKey(chatId, userId) {
 	return String(chatId || '') + ':' + String(userId || '');
