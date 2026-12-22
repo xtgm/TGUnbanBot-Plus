@@ -41005,6 +41005,12 @@ function hasAdVisibleSolicitEvidence(text) {
 	const trade = countAdKeywordHits(source, AD_TRADE_VERBS).length > 0;
 	const business = countAdKeywordHits(source, AD_BUSINESS_KEYWORDS).length > 0;
 	if (trade && business || scoreAdMoneySolicit(source)) return true;
+	// 【2026-12-22】贴纸广告常见 CTA：「点击表情包进群」「进群免费领红包」。
+	// 旧判据只把「点击+进群」和色情词绑在一起，纯博彩/引流贴纸（足球红单 百家乐 进群免费领）
+	// 会被判成「可见文字零招揽」而停在 pending，第一主人 /spam 也学不进图库。
+	const cta = /(?:点我|点击|扫码|长按|戳).{0,16}(?:进群|加群|入群|领取|领红包|领彩金|领佣金|观看|看片|下载|注册)/i.test(source)
+		|| /(?:进群|加群|入群).{0,12}(?:免费领|领红包|领彩金|领佣金|领福利|领取)/i.test(source);
+	if (cta) return true;
 	// 【2026-11-19】成人内容招揽：危害词表里没有「淫趴」这类黑话，「点我一下免费观看 +
 	// 游艇淫趴图片」整张图会被判成「可见文字零招揽」而落到 pending。
 	// 判据与 isReliableAdImageTextSignature 的 porn+watch 同源：成人内容 + 引导点击即招揽。
