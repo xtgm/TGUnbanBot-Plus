@@ -22223,7 +22223,7 @@ async function handleAdCallbackQuery(callbackQuery, env, ctx) {
 		return;
 	}
 	if (data.startsWith(DRYRUN_BUTTON_PREFIX)) {
-		await handleDryRunButtonCallback(callbackQuery, env);
+		await handleDryRunButtonCallback(callbackQuery, env, ctx);
 		return;
 	}
 	if (data.startsWith('adbody:')) {
@@ -46365,14 +46365,14 @@ function adDryRunCaseText(row) {
 	return lines.join('\n');
 }
 
-async function renderAdDryRunCase(env,row,callbackMessage=null,page=1) {
+async function renderAdDryRunCase(env,row,callbackMessage=null,page=1,knownSession=null) {
 	const owner=String(runtime().OWNER_IDS[0] || '');
 	if (!owner) return {ok:false};
 	const sources=adDryRunSources(row),selected=JSON.parse(row.review_sources || '[]');
 	const pages=adReviewTextPages(adDryRunCaseText(row),3000);
 	while (pages.length<Math.ceil(sources.length/6)) pages.push('本条素材选择续页');
 	page=Math.max(1,Math.min(Number(page)||1,pages.length));
-	const session=await env.DB.prepare('SELECT status FROM ad_dryrun_sessions WHERE id=?').bind(Number(row.session_id)).first();
+	const session=knownSession || await env.DB.prepare('SELECT status FROM ad_dryrun_sessions WHERE id=?').bind(Number(row.session_id)).first();
 	const writable=session?.status==='open' && !row.decision;
 	const keyboard=[];
 	for (const source of sources.slice((page-1)*6,page*6)) {
@@ -46640,7 +46640,7 @@ function prepareAdDryRunDecision(row, decision, selected) {
 	return evaluation;
 }
 
-async function handleDryRunButtonCallback(callbackQuery, env) {
+async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
 	const match=String(callbackQuery?.data||'').match(/^dry:(ok|no|pick|open|page|asset|profile):(\+?\d+)(?::([a-z0-9]+))?$/);
 	if(!match){await answerAdVoteCallback(callbackQuery?.id);return;}
 	const [,action,id,key]=match,rowId=Number(id),actor=String(callbackQuery?.from?.id||'');
@@ -46651,12 +46651,22 @@ async function handleDryRunButtonCallback(callbackQuery, env) {
 	if(!Number.isSafeInteger(rowId)||!(await ensureAdDryRunCloseTables(env)))return;
 	let row=await readAdDryRunRow(env,rowId);
 	if(!row){await answerAdVoteCallback(callbackQuery.id,'演练流水不存在',true);return;}
+	const schedule = (work) => {
+		const task = Promise.resolve().then(work);
+		if (ctx && typeof ctx.waitUntil === 'function') {
+			ctx.waitUntil(task.catch((error) => console.error('[演练按钮后台] ' + formatD1SchemaError(error))));
+			return Promise.resolve();
+		}
+		return task;
+	};
 	try {
 		if(['open','page','asset','profile'].includes(action)){
 			await answerAdVoteCallback(callbackQuery.id);
-			if(action==='asset')await sendAdDryRunMaterial(env,row,key);
-			else if(action==='profile')await renderAdDryRunProfile(env,row,callbackQuery.message,Number(key)||1);
-			else await renderAdDryRunCase(env,row,callbackQuery.message,action==='page'?Number(key):1);
+			await schedule(async()=>{
+				if(action==='asset')await sendAdDryRunMaterial(env,row,key);
+				else if(action==='profile')await renderAdDryRunProfile(env,row,callbackQuery.message,Number(key)||1);
+				else await renderAdDryRunCase(env,row,callbackQuery.message,action==='page'?Number(key):1);
+			});
 			return;
 		}
 		const session=await readAdDryRunSession(env,true);
@@ -46676,21 +46686,27 @@ async function handleDryRunButtonCallback(callbackQuery, env) {
 				.bind(JSON.stringify(next),rowId,row.review_sources||'').run();
 			if(Number(changed?.meta?.changes)!==1)throw new Error('本轮已冻结或选择刚刚变化，请刷新');
 			await answerAdVoteCallback(callbackQuery.id,'选择已保存');
-			await renderAdDryRunCase(env,{...row,review_sources:JSON.stringify(next)},callbackQuery.message,Math.floor(sources.findIndex(source=>source.key===key)/6)+1);return;
+			await schedule(()=>renderAdDryRunCase(env,{...row,review_sources:JSON.stringify(next)},callbackQuery.message,Math.floor(sources.findIndex(source=>source.key===key)/6)+1,session));
+			return;
 		}
 		if(action==='ok'&&!selected.length)throw new Error('请先勾选实际广告位置，避免把普通头像、图片或贴纸一起学黑');
 		if(selected.some(value=>!sources.some(source=>source.key===value)))throw new Error('所选位置已变化，请重新核对');
 		const decision=action==='ok'?'ad':'normal',evaluation=prepareAdDryRunDecision(row,decision,selected);
+		const evaluationJson=serializeAdDryRunEvaluation(evaluation);
 		const saved=await env.DB.prepare("UPDATE ad_dryrun_log SET decision=?,decision_by=?,decision_at=?,verdict=?,fp=?,evaluation=?,capture_status='decided',learning_next=0 WHERE id=? AND decision='' AND done=0 AND review_sources=? AND EXISTS(SELECT 1 FROM ad_dryrun_sessions s WHERE s.id=ad_dryrun_log.session_id AND s.status='open')")
 			.bind(decision,actor,evaluation.drillDecision.at,evaluation.verdict,decision==='normal'?1:0,
-				serializeAdDryRunEvaluation(evaluation),rowId,row.review_sources||'').run();
+				evaluationJson,rowId,row.review_sources||'').run();
 		if(Number(saved?.meta?.changes)!==1)throw new Error('标注未接受：本轮已关闭或另一条操作已先完成');
-		if(decision==='normal'&&evaluation.snapshot.groupAdContextKey){
-			await recordAdNormalContextFeedback(env,evaluation.snapshot.groupAdContextKey);
-		}
 		await answerAdVoteCallback(callbackQuery.id,decision==='ad'?'广告判定已保存并开始学习；关闭演练后处罚':'正常判定已保存，开始纠错并写入反例池');
-		if(!(await queueAdDryRunTask(env,'drill_learn',rowId)))await processAdDryRunDecision(env,rowId);
-		await renderAdDryRunCase(env,await readAdDryRunRow(env,rowId),callbackQuery.message);
+		const updatedRow={...row,decision,decision_by:actor,decision_at:evaluation.drillDecision.at,verdict:evaluation.verdict,
+			fp:decision==='normal'?1:0,evaluation:evaluationJson};
+		await schedule(async()=>{
+			if(decision==='normal'&&evaluation.snapshot.groupAdContextKey){
+				await recordAdNormalContextFeedback(env,evaluation.snapshot.groupAdContextKey);
+			}
+			if(!(await queueAdDryRunTask(env,'drill_learn',rowId)))await processAdDryRunDecision(env,rowId);
+			await renderAdDryRunCase(env,updatedRow,callbackQuery.message,1,session);
+		});
 	} catch(error) { await answerAdVoteCallback(callbackQuery.id,String(error?.message||error).slice(0,180),true); }
 }
 
