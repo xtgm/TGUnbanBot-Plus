@@ -16309,10 +16309,25 @@ function adReviewNameLearningFields(snapshot,evaluation={}) {
 	return fields;
 }
 
+// 第一主人手动确认「昵称」位置是广告时：只学习昵称，不学用户名。
+// 昵称走弱指纹（nickname weight 0.3，整名精确匹配只加 1 分，永不单独定罪）；
+// 西方英文名作为弱特征记录（westernName），不作为单特征封禁依据。
+function adOwnerConfirmedNicknameLearning(snapshot) {
+	const raw = String(snapshot?.name || '').trim();
+	const nickname = raw && !containsAdProtectedUsername(raw) ? raw : '';
+	return {
+		name: nickname,
+		nickname,
+		username: '',
+		nicknameOnly: true,
+		westernName: Boolean(nickname) && isAdGeneratedWesternName(nickname)
+	};
+}
+
 function adReviewSources(row) {
 	const s=JSON.parse(row.evaluation||'{}').snapshot||{},m=JSON.parse(row.message_json||'{}');
 	const result=[];const add=(key,label,value)=>{if(value)result.push({key,label,value});};
-	add('name','昵称/用户名（仅学习明显广告特征）',[s.name,s.username].filter(Boolean).join(' '));add('bio','简介',s.bio);add('text','正文',s.text);
+	add('name','昵称（仅学习昵称，不学用户名）',s.name);add('bio','简介',s.bio);add('text','正文',s.text);
 	add('avatar','头像',s.avatarId);add('badge','会员表情状态',s.badgeId);
 	const media=s.originalMedia||extractAdMedia(m);
 	if(media)add(m.sticker?'sticker':'image',m.sticker?'贴纸':'图片/视频',media.fileUniqueId||s.imageId);
@@ -16712,10 +16727,6 @@ async function handleAdContentReviewCallback(callback,env) {
 		if(!['ad','normal','ad_all','normal_all'].includes(action))return;
 		const decision=action.startsWith('normal')?'normal':'ad',together=action.endsWith('_all');
 		if(decision==='ad'&&!JSON.parse(row.review_sources||'[]').length)throw new Error('先勾选实际含广告的位置');
-		if(decision==='ad'){
-			const selected=JSON.parse(row.review_sources||'[]'),e=JSON.parse(row.evaluation||'{}'),names=adReviewNameLearningFields(e.snapshot||{},e);
-			if(selected.every(key=>key==='name')&&!names.name&&!names.username)throw new Error('所选昵称和用户名没有明确广告内容，请核查正文、头像、会员表情或简介；普通姓名不写入广告指纹');
-		}
 		if(row.decision)throw new Error('该现场已确认，无需重复点击');
 		if(together){
 			const group=await registerAdReviewDuplicateDecision(env,actor,row,decision,access);
@@ -16783,11 +16794,10 @@ async function buildHumanAdReview(env,row) {
 	const access=await adContentReviewAccess(env,row.decision_by,row);if(!access.write)throw new Error('判断权限或群模式已变化');
 	const evaluation=JSON.parse(row.evaluation||'{}'),snapshot=evaluation.snapshot||{},selected=JSON.parse(row.review_sources||'[]');
 	if(!selected.length||selected.some(key=>!adReviewSources(row).some(source=>source.key===key)))throw new Error('广告位置缺少实际现场');
-	const names=adReviewNameLearningFields(snapshot,evaluation),effective=selected.filter(key=>key!=='name'||names.name||names.username);
-	if(!effective.length)throw new Error('普通昵称和用户名不作为广告学习依据，请重新核查实际广告内容');
+	const effective=selected.slice();
 	const learning={...snapshot,name:'',username:'',bio:'',text:'',avatarId:'',badgeId:'',imageId:'',customEmojiIds:[],customEmojiMedia:[],verifiedCustomEmojiIds:[]};
 	for(const key of effective){
-		if(key==='name'){learning.name=names.name;learning.username=names.username;}
+		if(key==='name')Object.assign(learning,adOwnerConfirmedNicknameLearning(snapshot));
 		if(key==='bio')learning.bio=snapshot.bio||'';
 		if(key==='text')learning.text=snapshot.text||'';
 		if(key==='avatar')learning.avatarId=snapshot.avatarId||'';
@@ -16805,7 +16815,7 @@ async function buildHumanAdReview(env,row) {
 	}
 	evaluation.verdict='ban';evaluation.positionHardBan=true;evaluation.positionHardBase=true;
 	evaluation.reasons=(evaluation.reasons||[]).concat(['人工确认实际广告位置：'+effective.map(key=>adReviewSources(row).find(source=>source.key===key)?.label||key).join('、')]);
-	evaluation.learningPayload=learning;evaluation.learningSnapshot={...snapshot,name:learning.name,username:learning.username};
+	evaluation.learningPayload=learning;evaluation.learningSnapshot={...snapshot,name:learning.name,username:learning.username,nickname:learning.nickname,westernName:learning.westernName};
 	evaluation.snapshot={...snapshot,humanReviewed:true,reviewScope:access.local?'local':'global'};
 	evaluation.globalDrillAssets={avatarAd:Boolean(learning.avatarId),imageAd:Boolean(learning.imageId),badgeIds:learning.verifiedCustomEmojiIds.concat(learning.badgeId?[learning.badgeId]:[])};
 	return {evaluation,local:access.local};
@@ -32510,7 +32520,7 @@ function extractAdFingerprintCandidates(payload, whitelistSet) {
 	}
 
 	const name = String(payload?.name ?? '').trim();
-	if (name && (AD_SYMMETRIC_EMOJI_RE.test(name) || AD_NUMERIC_PREFIX_RE.test(name))) push('keyword', name, 1);
+	if (name && payload?.nicknameOnly !== true && (AD_SYMMETRIC_EMOJI_RE.test(name) || AD_NUMERIC_PREFIX_RE.test(name))) push('keyword', name, 1);
 	// 【资料卡昵称 / 西方英文名】只由第一主人手动判定写入弱指纹（weight 0.3）：
 	// 普通用户也会叫 Michael / Jason，整名相等只加 1 分、不给位置强证据、不参与单条封禁。
 	// 自动学习路径不带 payload.nickname，不受影响。
@@ -46023,7 +46033,10 @@ async function renderAdDryRunCase(env,row,callbackMessage=null,page=1) {
 		}
 		if(line.length)keyboard.push(line);
 	}
-	keyboard.push([{text:'👤 查看资料卡',callback_data:'dry:profile:'+row.id},
+	const profileUrl=adDryRunProfileUrl(row);
+	keyboard.push([profileUrl
+		?{text:'👤 查看资料卡',url:profileUrl}
+		:{text:'👤 查看资料卡',callback_data:'dry:profile:'+row.id},
 		{text:'📋 复制 TGID',copy_text:{text:String(row.user_id)}}]);
 	if(writable)keyboard.push([{text:'✅ 确认所选位置是广告',callback_data:'dry:ok:'+row.id},
 		{text:'❌ 确认正常 / 误判',callback_data:'dry:no:'+row.id}]);
@@ -46031,7 +46044,8 @@ async function renderAdDryRunCase(env,row,callbackMessage=null,page=1) {
 	if(page>1)navigation.push({text:'上一页',callback_data:'dry:page:'+row.id+':'+(page-1)});
 	if(page<pages.length)navigation.push({text:'下一页',callback_data:'dry:page:'+row.id+':'+(page+1)});
 	if(navigation.length)keyboard.push(navigation);
-	keyboard.push([{text:'刷新学习状态',callback_data:'dry:open:'+row.id}]);
+	keyboard.push([{text:'🪪 资料卡快照',callback_data:'dry:profile:'+row.id},
+		{text:'刷新学习状态',callback_data:'dry:open:'+row.id}]);
 	const text='第 '+page+'/'+pages.length+' 页 · 已选 '+selected.length+' 个位置\n\n'+pages[page-1];
 	return renderAdReviewPage(owner,callbackMessage,text,keyboard);
 }
@@ -46244,8 +46258,7 @@ function prepareAdDryRunDecision(row, decision, selected) {
 	const keys=new Set(selected);
 	// 正常判定否证当前文字现场；素材只有被第一主人单独勾选，才作为全局素材反例。
 	if(decision==='normal')for(const key of ['name','bio','text','quoted'])keys.add(key);
-	const names=adReviewNameLearningFields(snapshot,evaluation);
-	if(keys.has('name')){learning.name=names.name;learning.username=names.username;}
+	if(decision==='ad'&&keys.has('name'))Object.assign(learning,adOwnerConfirmedNicknameLearning(snapshot));
 	if(keys.has('bio'))learning.bio=String(snapshot.bio||'');
 	if(keys.has('text'))learning.text=String(snapshot.text||'');
 	if(keys.has('quoted'))learning.text=[learning.text,snapshot.quotedText].filter(Boolean).join('\n');
@@ -46318,8 +46331,6 @@ async function handleDryRunButtonCallback(callbackQuery, env) {
 		if(action==='ok'&&!selected.length)throw new Error('请先勾选实际广告位置，避免把普通头像、图片或贴纸一起学黑');
 		if(selected.some(value=>!sources.some(source=>source.key===value)))throw new Error('所选位置已变化，请重新核对');
 		const decision=action==='ok'?'ad':'normal',evaluation=prepareAdDryRunDecision(row,decision,selected);
-		if(decision==='ad'&&selected.every(value=>value==='name')&&!evaluation.learningPayload.name&&!evaluation.learningPayload.username)
-			throw new Error('普通姓名不是广告证据，请勾选实际广告内容');
 		const saved=await env.DB.prepare("UPDATE ad_dryrun_log SET decision=?,decision_by=?,decision_at=?,verdict=?,fp=?,evaluation=?,capture_status='decided',learning_next=0 WHERE id=? AND decision='' AND done=0 AND review_sources=? AND EXISTS(SELECT 1 FROM ad_dryrun_sessions s WHERE s.id=ad_dryrun_log.session_id AND s.status='open')")
 			.bind(decision,actor,evaluation.drillDecision.at,evaluation.verdict,decision==='normal'?1:0,
 				serializeAdDryRunEvaluation(evaluation),rowId,row.review_sources||'').run();
