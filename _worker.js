@@ -4079,6 +4079,8 @@ async function readOwnerPrivateMenu(env) {
 	}
 }
 
+const OWNER_MENU_SYNC_CACHE = new WeakMap();
+
 async function syncOwnerPrivateCommandMenu(env, request) {
 	const owner = String(runtime().OWNER_IDS[0] || '');
 	if (!owner) return { ok: false, error: '未配置 OWNER_IDS' };
@@ -4095,6 +4097,20 @@ async function syncOwnerPrivateCommandMenu(env, request) {
 	} catch (error) {
 		return { ok: false, error: error?.message || '请求失败' };
 	}
+}
+
+async function maybeSyncOwnerPrivateMenu(env) {
+	if (!env?.DB) return;
+	const owner = String(runtime().OWNER_IDS[0] || '');
+	if (!owner) return;
+	let cache = OWNER_MENU_SYNC_CACHE.get(env.DB);
+	if (!cache) { cache = new Set(); OWNER_MENU_SYNC_CACHE.set(env.DB, cache); }
+	if (cache.has(owner)) return;
+	cache.add(owner);
+	try {
+		const result = await syncOwnerPrivateCommandMenu(env, null);
+		if (!result?.ok) cache.delete(owner);
+	} catch (_) { cache.delete(owner); }
 }
 
 async function handleInitialization(request, env) {
@@ -25111,6 +25127,7 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 		// 回调端 handleMenuCallback 还会复查一次 isPrimaryOwner —— 按钮消息被转发出去也进不去。
 		if (isPrimaryOwner(userId)) {
 			try {
+				if (message.chat.type === 'private') await maybeSyncOwnerPrivateMenu(env);
 				const home = await renderOwnerHome(env);
 				await sendTelegramMessage(chatId, home.text, home.keyboard);
 			} catch (error) {
