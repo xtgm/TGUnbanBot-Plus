@@ -491,7 +491,7 @@ export default {
 		}
 
 		// 网页管理后台：登录页与鉴权不需要动态群；接口内部按本请求重建群列表（同小程序）。
-		if ((url.pathname === '/admin' || url.pathname.startsWith('/admin/api/')) && path !== runtime().TOKEN) {
+		if ((url.pathname === '/admin' || url.pathname.startsWith('/admin/api/') || url.pathname.startsWith('/admin/dryrun/')) && path !== runtime().TOKEN) {
 			return await handleWebAdmin(request, env, ctx, url);
 		}
 
@@ -8810,7 +8810,7 @@ async function webAdminLogins(env) {
 	]);
 	return { total: Number(total?.n) || 0, ips: ips?.results || [], logs: logs?.results || [] };
 }
-const WEB_ADMIN_ACTIONS = new Set(['web/exec', 'web/groupmode', 'web/localset', 'web/localwl', 'web/localbans', 'web/localunban', 'web/dryrun', 'web/stats', 'web/defense-stats', 'web/exportpass', 'web/logins', 'web/loginip-del', 'web/logout', 'web/fedkeys', 'web/fedkey-add', 'web/fedkey-del', 'web/fedlist', 'web/fedexempt']);
+const WEB_ADMIN_ACTIONS = new Set(['web/exec', 'web/groupmode', 'web/localset', 'web/localwl', 'web/localbans', 'web/localunban', 'web/dryrun', 'web/dryrun-report', 'web/dryrun-report-detail', 'web/stats', 'web/defense-stats', 'web/exportpass', 'web/logins', 'web/loginip-del', 'web/logout', 'web/fedkeys', 'web/fedkey-add', 'web/fedkey-del', 'web/fedlist', 'web/fedexempt']);
 const WEB_ADMIN_REPLY_LIMIT = 30;
 // 命令台回执镜像：执行期间发给第一主人私聊的消息同时记一份文本。
 // 捕获容器随命令上下文传递，结束后关闭，避免并发命令和后台通知串入。
@@ -8837,20 +8837,29 @@ function webAdminJson(data, status = 200, extraHeaders = {}) {
 
 async function handleWebAdmin(request, env, ctx, url) {
 	if (url.pathname.startsWith('/admin/api/')) return handleWebAdminApi(request, env, ctx, url);
-	if (url.pathname !== '/admin') return new Response('Not Found', { status: 404 });
+	const reportMatch = url.pathname.match(/^\/admin\/dryrun\/(\d+)(?:\/export\.(csv|jsonl))?$/);
+	const reportSessionId = reportMatch ? Number(reportMatch[1]) : 0;
+	const reportExportFormat = reportMatch?.[2] || '';
+	if (url.pathname !== '/admin' && !reportMatch) return new Response('Not Found', { status: 404 });
 	if (!env.DB) return new Response('❌ 未绑定 D1 存储空间', { status: 400 });
 	if (!runtime().OWNER_IDS.length) return new Response('❌ 未配置 OWNER_IDS，后台无人可用', { status: 503 });
+	const loginPage = reportMatch ? { ...ADMIN_LOGIN_PAGE, action: url.pathname } : ADMIN_LOGIN_PAGE;
 	if (request.method === 'POST') {
 		if (adminLoginFromForeignSite(request, url)) return new Response('Forbidden', { status: 403, headers: EXPORT_PRIVATE_HEADERS });
 		let password = '';
 		try { password = String((await request.formData()).get('password') || ''); } catch (_) { password = ''; }
 		const result = await redeemAdminLogin(env, request, password);
-		if (!result.token) return renderExportLoginPage(result.error, ADMIN_LOGIN_PAGE, result.status);
-		return new Response(null, { status: 303, headers: { ...EXPORT_PRIVATE_HEADERS, Location: '/admin',
+		if (!result.token) return renderExportLoginPage(result.error, loginPage, result.status);
+		return new Response(null, { status: 303, headers: { ...EXPORT_PRIVATE_HEADERS, Location: url.pathname,
 			'Set-Cookie': 'admin_session=' + result.token + '; Path=/admin; HttpOnly; Secure; SameSite=Strict' } });
 	}
 	if (request.method !== 'GET') return new Response('Method Not Allowed', { status: 405 });
-	if (!(await adminSessionValid(env, request))) return renderExportLoginPage('', ADMIN_LOGIN_PAGE);
+	if (!(await adminSessionValid(env, request))) {
+		if (reportExportFormat) return new Response(null, { status: 303, headers: { ...EXPORT_PRIVATE_HEADERS, Location: '/admin/dryrun/' + reportSessionId } });
+		return renderExportLoginPage('', loginPage);
+	}
+	if (reportMatch && reportExportFormat) return handleWebAdminDryRunReportExport(env, reportSessionId, reportExportFormat, url);
+	if (reportMatch) return webAdminDryRunReportResponse(env, reportSessionId);
 	return webAdminHtmlResponse();
 }
 
@@ -8890,6 +8899,363 @@ async function handleWebAdminApi(request, env, ctx, url) {
 		console.error('[网页后台] 接口失败:', error?.message || error);
 		return webAdminJson({ success: false, error: '操作暂未完成，请稍后重试' }, 503);
 	}
+}
+
+// ===== 演练完整结果浏览器报告页 =====
+// Telegram 只发汇总 + 一个按钮；页面按需从 D1 查询、筛选、展开完整证据，避免自动分片附件。
+function webAdminDryRunReportSafeJson(path) {
+	return "COALESCE(CASE WHEN json_valid(l.evaluation) THEN json_extract(l.evaluation,'" + path + "') ELSE '' END,'')";
+}
+
+function webAdminDryRunReportFilters(payload, sessionId) {
+	const where = ['c.session_id=?'];
+	const args = [Number(sessionId)];
+	const decision = String(payload?.decision || '').trim();
+	if (decision === 'ad' || decision === 'normal') { where.push('l.decision=?'); args.push(decision); }
+	else if (decision === 'unjudged') where.push("COALESCE(l.decision,'')=''");
+	const status = String(payload?.status || '').trim();
+	if (['done', 'failed', 'skipped', 'pending'].includes(status)) { where.push('c.status=?'); args.push(status); }
+	const chatId = String(payload?.chatId || '').trim();
+	if (/^-100\d+$/.test(chatId)) { where.push('l.chat_id=?'); args.push(chatId); }
+	const q = String(payload?.query || '').trim().slice(0, 120);
+	if (q) {
+		const fields = [
+			webAdminDryRunReportSafeJson('$.snapshot.name'),
+			webAdminDryRunReportSafeJson('$.snapshot.username'),
+			webAdminDryRunReportSafeJson('$.snapshot.bio'),
+			webAdminDryRunReportSafeJson('$.snapshot.text'),
+			webAdminDryRunReportSafeJson('$.snapshot.dryRunChatTitle'),
+			'l.user_id', 'l.chat_id'
+		];
+		where.push('(' + fields.map((field) => field + ' LIKE ?').join(' OR ') + ')');
+		const like = '%' + q + '%';
+		for (const _ of fields) args.push(like);
+	}
+	return { where: where.join(' AND '), args };
+}
+
+function webAdminDryRunParseJson(value, fallback) {
+	try { const parsed = JSON.parse(String(value || '')); return parsed == null ? fallback : parsed; }
+	catch (_) { return fallback; }
+}
+
+function webAdminDryRunReportRow(row) {
+	return {
+		id: Number(row.id) || 0,
+		userId: String(row.user_id || ''),
+		chatId: String(row.chat_id || ''),
+		chatTitle: String(row.chat_title || ''),
+		messageDate: Number(row.message_date) || 0,
+		decision: row.decision === 'ad' ? 'ad' : row.decision === 'normal' ? 'normal' : 'unjudged',
+		decisionBy: String(row.decision_by || ''),
+		decisionAt: Number(row.decision_at) || 0,
+		positions: webAdminDryRunParseJson(row.review_sources, []),
+		modelVerdict: String(row.model_verdict || ''),
+		learningDone: Boolean(Number(row.learning_done)),
+		learningError: String(row.learning_error || ''),
+		learned: {
+			fingerprints: Number(row.learned) || 0, samples: Number(row.sample) || 0,
+			avatars: Number(row.avatars) || 0, images: Number(row.images) || 0,
+			badges: Number(row.badges) || 0, shapes: Number(row.shapes) || 0,
+			links: Number(row.links) || 0, packs: Number(row.packs) || 0,
+			skeletons: Number(row.skeletons) || 0
+		},
+		result: {
+			status: String(row.status || ''), deleteState: String(row.delete_state || ''),
+			deleteDone: Number(row.delete_done) || 0, banDone: Number(row.ban_done) || 0,
+			requestDone: Number(row.request_done) || 0, normalDone: Number(row.normal_done) || 0,
+			error: String(row.error || ''), attempts: Number(row.attempts) || 0,
+			policy: String(row.ban_policy || '')
+		},
+		name: String(row.name || ''), username: String(row.username || ''),
+		bio: String(row.bio || ''), text: String(row.text || ''),
+		quotedText: String(row.quoted_text || '')
+	};
+}
+
+async function webAdminDryRunReport(env, payload) {
+	await ensureAdDryRunCloseTables(env);
+	const sessionId = Number(payload?.sessionId);
+	if (!Number.isSafeInteger(sessionId) || sessionId <= 0) throw new MiniAppError(400, '演练轮次 ID 无效');
+	const session = await env.DB.prepare('SELECT id,status,opened_at,closed_at,start_row_id,cutoff_row_id,report_version,report_final,report_sent FROM ad_dryrun_sessions WHERE id=?').bind(sessionId).first();
+	if (!session) throw new MiniAppError(404, '演练轮次不存在');
+	const counts = await env.DB.prepare("SELECT COUNT(*) AS total,COUNT(DISTINCT l.user_id) AS users,COUNT(DISTINCT l.chat_id) AS groups,SUM(CASE WHEN l.decision='ad' THEN 1 ELSE 0 END) AS ads,SUM(CASE WHEN l.decision='normal' THEN 1 ELSE 0 END) AS normal,SUM(CASE WHEN COALESCE(l.decision,'')='' THEN 1 ELSE 0 END) AS unjudged,SUM(CASE WHEN c.status='done' THEN 1 ELSE 0 END) AS done,SUM(CASE WHEN c.status='failed' THEN 1 ELSE 0 END) AS failed,SUM(CASE WHEN c.status='skipped' THEN 1 ELSE 0 END) AS skipped,SUM(CASE WHEN c.delete_state='deleted' THEN 1 ELSE 0 END) AS deleted,SUM(CASE WHEN c.delete_state='gone' THEN 1 ELSE 0 END) AS gone,SUM(CASE WHEN c.delete_state='batch_deleted_or_absent' THEN 1 ELSE 0 END) AS batch_cleared,SUM(CASE WHEN c.delete_state='failed' THEN 1 ELSE 0 END) AS delete_failed,SUM(CASE WHEN l.learning_done=1 THEN 1 ELSE 0 END) AS learned,COALESCE(SUM(l.learned),0) AS fingerprints,COALESCE(SUM(l.sample),0) AS samples,COALESCE(SUM(l.images),0) AS images,COALESCE(SUM(l.avatars),0) AS avatars,COALESCE(SUM(l.badges),0) AS badges FROM ad_dryrun_close_cases c JOIN ad_dryrun_log l ON l.id=c.row_id WHERE c.session_id=?").bind(sessionId).first() || {};
+	const targets = (await env.DB.prepare('SELECT status,COUNT(*) AS n FROM ad_dryrun_close_bans WHERE session_id=? GROUP BY status').bind(sessionId).all()).results || [];
+	const filter = webAdminDryRunReportFilters(payload, sessionId);
+	const from = ' FROM ad_dryrun_close_cases c JOIN ad_dryrun_log l ON l.id=c.row_id WHERE ';
+	const totalRow = await env.DB.prepare('SELECT COUNT(*) AS n' + from + filter.where).bind(...filter.args).first();
+	const total = Number(totalRow?.n) || 0;
+	const pageSize = Math.max(1, Math.min(100, Number(payload?.pageSize) || 25));
+	const totalPages = Math.max(1, Math.ceil(total / pageSize));
+	const page = Math.max(1, Math.min(Number(payload?.page) || 1, totalPages));
+	const select = 'SELECT l.id,l.user_id,l.chat_id,l.message_date,l.decision,l.decision_by,l.decision_at,l.review_sources,l.learning_done,l.learning_error,l.learned,l.sample,l.avatars,l.images,l.badges,l.shapes,l.links,l.packs,l.skeletons,c.status,c.delete_state,c.delete_done,c.ban_done,c.request_done,c.normal_done,c.normal_tally,c.error,c.attempts,c.next_at,c.ban_policy,c.target_group_ids,'
+		+ webAdminDryRunReportSafeJson('$.snapshot.name') + ' AS name,'
+		+ webAdminDryRunReportSafeJson('$.snapshot.username') + ' AS username,'
+		+ webAdminDryRunReportSafeJson('$.snapshot.bio') + ' AS bio,'
+		+ webAdminDryRunReportSafeJson('$.snapshot.text') + ' AS text,'
+		+ webAdminDryRunReportSafeJson('$.snapshot.quotedText') + ' AS quoted_text,'
+		+ webAdminDryRunReportSafeJson('$.snapshot.dryRunChatTitle') + ' AS chat_title,'
+		+ webAdminDryRunReportSafeJson('$.modelVerdict') + ' AS model_verdict';
+	const rows = (await env.DB.prepare(select + from + filter.where + ' ORDER BY l.id DESC LIMIT ? OFFSET ?')
+		.bind(...filter.args, pageSize, (page - 1) * pageSize).all()).results || [];
+	return {
+		session: {
+			id: Number(session.id), status: String(session.status || ''), openedAt: String(session.opened_at || ''),
+			closedAt: String(session.closed_at || ''), reportVersion: Number(session.report_version) || 1,
+			reportFinal: Boolean(Number(session.report_final)), reportSent: Boolean(Number(session.report_sent))
+		},
+		summary: {
+			total: Number(counts.total) || 0, users: Number(counts.users) || 0, groups: Number(counts.groups) || 0,
+			ads: Number(counts.ads) || 0, normal: Number(counts.normal) || 0, unjudged: Number(counts.unjudged) || 0,
+			done: Number(counts.done) || 0, failed: Number(counts.failed) || 0, skipped: Number(counts.skipped) || 0,
+			deleted: Number(counts.deleted) || 0, gone: Number(counts.gone) || 0,
+			batchCleared: Number(counts.batch_cleared) || 0, deleteFailed: Number(counts.delete_failed) || 0,
+			learned: Number(counts.learned) || 0, fingerprints: Number(counts.fingerprints) || 0,
+			samples: Number(counts.samples) || 0, images: Number(counts.images) || 0,
+			avatars: Number(counts.avatars) || 0, badges: Number(counts.badges) || 0,
+			targets: targets.map((item) => ({ status: String(item.status || ''), n: Number(item.n) || 0 }))
+		},
+		items: rows.map(webAdminDryRunReportRow),
+		page, pageSize, total, totalPages
+	};
+}
+
+async function webAdminDryRunReportDetail(env, payload) {
+	await ensureAdDryRunCloseTables(env);
+	const sessionId = Number(payload?.sessionId);
+	const rowId = Number(payload?.rowId);
+	if (!Number.isSafeInteger(sessionId) || sessionId <= 0 || !Number.isSafeInteger(rowId) || rowId <= 0)
+		throw new MiniAppError(400, '演练流水参数无效');
+	const row = await env.DB.prepare('SELECT l.id,l.user_id,l.chat_id,l.message_date,l.delete_deadline,l.decision,l.decision_by,l.decision_at,l.review_sources,l.evaluation,l.learning_done,l.learning_error,l.learned,l.sample,l.avatars,l.images,l.badges,l.shapes,l.links,l.packs,l.skeletons,c.status,c.delete_state,c.delete_done,c.ban_done,c.request_done,c.normal_done,c.normal_tally,c.error,c.attempts,c.next_at,c.ban_policy,c.target_group_ids FROM ad_dryrun_close_cases c JOIN ad_dryrun_log l ON l.id=c.row_id WHERE c.session_id=? AND l.id=?').bind(sessionId, rowId).first();
+	if (!row) throw new MiniAppError(404, '演练流水不存在');
+	const evaluation = webAdminDryRunParseJson(row.evaluation, {});
+	const snapshot = { ...(evaluation.payload || {}), ...(evaluation.snapshot || {}) };
+	const targetIds = webAdminDryRunParseJson(row.target_group_ids, []);
+	const targets = targetIds.length
+		? (await env.DB.prepare('SELECT target_chat_id,source_row_id,status,error,automatic_case_id FROM ad_dryrun_close_bans WHERE session_id=? AND user_id=? AND target_chat_id IN (SELECT value FROM json_each(?)) ORDER BY target_chat_id').bind(sessionId, row.user_id, JSON.stringify(targetIds)).all()).results || []
+		: [];
+	return {
+		...webAdminDryRunReportRow({ ...row, chat_title: snapshot.dryRunChatTitle || '', model_verdict: evaluation.modelVerdict || '' }),
+		messageDate: Number(row.message_date) || 0,
+		deleteDeadline: Number(row.delete_deadline) || 0,
+		snapshot,
+		evaluation,
+		targets
+	};
+}
+
+async function buildWebAdminDryRunExportRecords(env, sessionId, payload) {
+	const session = await env.DB.prepare('SELECT id,opened_at,closed_at,start_row_id,cutoff_row_id,report_version,report_final FROM ad_dryrun_sessions WHERE id=?').bind(sessionId).first();
+	if (!session) throw new MiniAppError(404, '演练轮次不存在');
+	const filter = webAdminDryRunReportFilters(payload, sessionId);
+	const targetRows = (await env.DB.prepare('SELECT target_chat_id,source_row_id,status,error,automatic_case_id FROM ad_dryrun_close_bans WHERE session_id=? ORDER BY target_chat_id').bind(sessionId).all()).results || [];
+	const targetsByRow = new Map();
+	for (const target of targetRows) {
+		const key = String(target.source_row_id || '');
+		if (!targetsByRow.has(key)) targetsByRow.set(key, []);
+		targetsByRow.get(key).push(target);
+	}
+	const from = ' FROM ad_dryrun_close_cases c JOIN ad_dryrun_log l ON l.id=c.row_id WHERE ';
+	const select = 'SELECT l.id,l.user_id,l.chat_id,l.message_date,l.delete_deadline,l.decision,l.decision_by,l.decision_at,l.review_sources,l.evaluation,l.learning_done,l.learning_error,l.learned,l.sample,l.avatars,l.images,l.badges,l.shapes,l.links,l.packs,l.skeletons,c.status,c.delete_state,c.delete_done,c.ban_done,c.request_done,c.normal_done,c.normal_tally,c.error,c.attempts,c.next_at,c.ban_policy,c.target_group_ids';
+	const records = [];
+	const batch = 200;
+	for (let offset = 0; ; offset += batch) {
+		const rows = (await env.DB.prepare(select + from + filter.where + ' ORDER BY l.id ASC LIMIT ? OFFSET ?').bind(...filter.args, batch, offset).all()).results || [];
+		if (!rows.length) break;
+		for (const row of rows) {
+			const evaluation = webAdminDryRunParseJson(row.evaluation, {});
+			const targetIds = webAdminDryRunParseJson(row.target_group_ids, []);
+			const targets = (targetsByRow.get(String(row.id)) || []).filter((item) => targetIds.map(String).includes(String(item.target_chat_id)));
+			records.push({
+				id: row.id, sessionId, userId: row.user_id, chatId: row.chat_id, messageDate: row.message_date, deleteDeadline: row.delete_deadline,
+				decision: row.decision || 'unjudged', decisionBy: row.decision_by, decisionAt: row.decision_at,
+				positions: webAdminDryRunParseJson(row.review_sources, []),
+				reportVersion: Number(session.report_version) || 1, finalReport: Boolean(Number(session.report_final)),
+				learningDone: Boolean(Number(row.learning_done)), learningError: row.learning_error,
+				learned: Object.fromEntries(['learned', 'sample', 'avatars', 'images', 'badges', 'shapes', 'links', 'packs', 'skeletons'].map((key) => [key, Number(row[key]) || 0])),
+				round: { openedAt: session.opened_at, closedAt: session.closed_at, startRowId: session.start_row_id, cutoffRowId: session.cutoff_row_id },
+				reportedAt: new Date().toISOString(),
+				result: { status: row.status, delete_state: row.delete_state, delete_done: row.delete_done, ban_done: row.ban_done, request_done: row.request_done,
+					normal_done: row.normal_done, normal_tally: row.normal_tally, error: row.error, attempts: row.attempts, next_at: row.next_at, policy: row.ban_policy },
+				frozenTargets: targetIds, targets, evaluation
+			});
+		}
+		if (rows.length < batch) break;
+	}
+	return records;
+}
+
+async function handleWebAdminDryRunReportExport(env, sessionId, format, url) {
+	try {
+		await ensureAdDryRunCloseTables(env);
+		const payload = {};
+		for (const [key, value] of url.searchParams.entries()) payload[key] = value;
+		const records = await buildWebAdminDryRunExportRecords(env, sessionId, payload);
+		if (format === 'csv') {
+			return new Response('\uFEFF' + adDryRunReportCsv(records), { headers: {
+				...EXPORT_PRIVATE_HEADERS,
+				'Content-Type': 'text/csv; charset=UTF-8',
+				'Content-Disposition': 'attachment; filename="tc033-dryrun-' + sessionId + '-all.csv"',
+				'X-Content-Type-Options': 'nosniff'
+			} });
+		}
+		return new Response(records.map((record) => JSON.stringify(record)).join('\n') + (records.length ? '\n' : ''), { headers: {
+			...EXPORT_PRIVATE_HEADERS,
+			'Content-Type': 'application/x-ndjson; charset=UTF-8',
+			'Content-Disposition': 'attachment; filename="tc033-dryrun-' + sessionId + '-all.jsonl"',
+			'X-Content-Type-Options': 'nosniff'
+		} });
+	} catch (error) {
+		return new Response('导出失败：' + toChineseErrorText(error?.message || error), { status: error instanceof MiniAppError ? error.status : 500, headers: EXPORT_PRIVATE_HEADERS });
+	}
+}
+
+function webAdminDryRunReportResponse(env, sessionId) {
+	const nonce = crypto.randomUUID().replace(/-/g, '');
+	const sid = Number(sessionId) || 0;
+	const html = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow"><title>演练完整结果 #${sid}</title><style>
+*{box-sizing:border-box}body{margin:0;background:#f3f4f6;color:#111827;font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+header{background:#111827;color:#fff;padding:18px 22px;display:flex;gap:14px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+header h1{font-size:20px;margin:0}header a{color:#bfdbfe;text-decoration:none;font-size:13px}
+main{max-width:1400px;margin:0 auto;padding:18px}
+.card{background:#fff;border:1px solid #e5e7eb;border-radius:10px;padding:16px;margin-bottom:14px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
+.stat{background:#f9fafb;border:1px solid #e5e7eb;border-radius:8px;padding:10px 12px}.stat b{display:block;font-size:20px;margin-top:2px}.muted{color:#6b7280;font-size:12px}
+.filters{display:flex;gap:8px;flex-wrap:wrap;align-items:end}.filters label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:#6b7280}
+input,select,button{font:inherit;padding:8px 10px;border:1px solid #d1d5db;border-radius:6px;background:#fff}button{cursor:pointer}button.primary{background:#2563eb;border-color:#2563eb;color:#fff}button:disabled{opacity:.45;cursor:default}
+.toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px}.downloads a{display:inline-block;padding:8px 12px;border:1px solid #d1d5db;border-radius:6px;color:#1d4ed8;text-decoration:none;background:#fff}
+.table-wrap{overflow:auto;border:1px solid #e5e7eb;border-radius:8px}table{width:100%;border-collapse:collapse;min-width:1100px}th,td{padding:9px 10px;border-bottom:1px solid #e5e7eb;text-align:left;vertical-align:top}
+th{background:#f9fafb;font-size:12px;color:#4b5563;position:sticky;top:0}tr:hover td{background:#f9fafb}.mono{font-family:ui-monospace,Consolas,monospace;font-size:12px}.strong{font-weight:600}
+.badge{display:inline-block;padding:1px 7px;border-radius:999px;font-size:12px;background:#e5e7eb}.badge.ad{background:#fee2e2;color:#991b1b}.badge.normal{background:#dcfce7;color:#166534}.badge.failed{background:#fee2e2;color:#991b1b}.badge.done{background:#dcfce7;color:#166534}.badge.pending{background:#fef3c7;color:#92400e}
+.pager{display:flex;gap:10px;align-items:center;margin-top:12px}.detail{margin-top:14px}.kv{display:grid;grid-template-columns:120px 1fr;gap:6px 12px}.kv dt{color:#6b7280}.kv dd{margin:0;word-break:break-word}
+pre{background:#111827;color:#e5e7eb;padding:12px;border-radius:8px;overflow:auto;max-height:520px;font:12px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word}
+@media(max-width:700px){main{padding:10px}.kv{grid-template-columns:90px 1fr}}
+</style></head><body>
+<header><h1>🧪 全局演练完整结果 #${sid}</h1><a href="/admin">← 返回管理后台</a></header>
+<main>
+<section class="card"><div id="session-info" class="muted">读取中…</div><div id="summary" class="stats" style="margin-top:12px"></div></section>
+<section class="card"><div class="filters">
+<label>搜索<input id="q" placeholder="昵称 / 用户名 / TGID / 群 / 正文"></label>
+<label>判定<select id="decision"><option value="">全部</option><option value="ad">广告</option><option value="normal">正常</option><option value="unjudged">未判定</option></select></label>
+<label>处理状态<select id="status"><option value="">全部</option><option value="done">完成</option><option value="failed">失败</option><option value="skipped">跳过</option><option value="pending">待处理</option></select></label>
+<label>来源群 ID<input id="chatId" placeholder="-100..."></label>
+<button id="apply" class="primary">筛选</button><button id="reset">重置</button></div>
+<div class="toolbar"><div class="downloads"><a id="csv" href="/admin/dryrun/${sid}/export.csv">下载全部 CSV</a>　<a id="jsonl" href="/admin/dryrun/${sid}/export.jsonl">下载完整证据 JSONL</a></div><span id="total" class="muted"></span></div>
+<div class="table-wrap" style="margin-top:12px"><table><thead><tr><th>流水</th><th>用户</th><th>来源群</th><th>判定</th><th>勾选位置</th><th>处理</th><th>删除</th><th>学习</th><th>模型</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table></div>
+<div class="pager"><button id="prev">上一页</button><span id="pageinfo"></span><button id="next">下一页</button></div>
+</section>
+<section id="detail" class="card detail" hidden></section>
+</main>
+<script nonce="${nonce}">
+var SID = ${sid};
+var state = { page: 1, pageSize: 25, totalPages: 1, query: '', decision: '', status: '', chatId: '' };
+function $(id){ return document.getElementById(id); }
+function el(tag, cls, text){ var node=document.createElement(tag); if(cls) node.className=cls; if(text!==undefined&&text!==null) node.textContent=String(text); return node; }
+function fmtTime(sec){ var n=Number(sec)||0; if(!n) return '—'; if(n>1e12) n=Math.floor(n/1000); var d=new Date(n*1000); function p(x){return (x<10?'0':'')+x;} return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes()); }
+function api(action, body){
+  return fetch('/admin/api/'+action,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})}).then(function(res){
+    return res.text().then(function(txt){
+      var data=null; try{ data=txt?JSON.parse(txt):null; }catch(_){}
+      if(res.status===401){ location.reload(); throw new Error('登录已失效'); }
+      if(!res.ok||!data||data.success===false) throw new Error((data&&(data.error||data.message))||('请求失败 '+res.status));
+      return data.data;
+    });
+  });
+}
+function decisionText(v){ return v==='ad'?'广告':v==='normal'?'正常':'未判定'; }
+function statusText(v){ return ({done:'完成',failed:'失败',skipped:'跳过',pending:'待处理'})[v]||v||'—'; }
+function deleteText(v){ return ({deleted:'已删除',gone:'已不存在',batch_deleted_or_absent:'批量清除/已不存在',failed:'删除失败'})[v]||v||'—'; }
+function addStat(box,label,value){ var n=el('div','stat'); n.appendChild(el('span','muted',label)); n.appendChild(el('b','',value)); box.appendChild(n); }
+function renderSummary(summary, session){
+  $('session-info').textContent = '轮次 #'+session.id+' · '+(session.status==='closed'?'已关闭':session.status)+' · 开启 '+fmtTime(Date.parse(session.openedAt)/1000)+' → 关闭 '+fmtTime(Date.parse(session.closedAt)/1000)+' · 报告版本 v'+session.reportVersion+(session.reportFinal?' · 最终版':'');
+  var box=$('summary'); box.textContent='';
+  addStat(box,'总现场',summary.total); addStat(box,'用户',summary.users); addStat(box,'来源群',summary.groups);
+  addStat(box,'广告判定',summary.ads); addStat(box,'正常判定',summary.normal); addStat(box,'未判定',summary.unjudged);
+  addStat(box,'处理完成',summary.done); addStat(box,'处理失败',summary.failed); addStat(box,'合法跳过',summary.skipped);
+  addStat(box,'删除成功',summary.deleted); addStat(box,'已不存在',summary.gone); addStat(box,'批量清除',summary.batchCleared);
+  addStat(box,'学习完成',summary.learned); addStat(box,'广告指纹',summary.fingerprints); addStat(box,'语义样本',summary.samples);
+  addStat(box,'头像',summary.avatars); addStat(box,'图片',summary.images); addStat(box,'会员标/表情',summary.badges);
+}
+function renderRows(data){
+  var body=$('rows'); body.textContent='';
+  (data.items||[]).forEach(function(item){
+    var tr=document.createElement('tr');
+    function td(text,cls){ var c=el('td',cls||'',text==null?'':String(text)); tr.appendChild(c); return c; }
+    td(item.id,'mono');
+    var u=td(''); u.appendChild(el('div','strong',item.name||'（无昵称）')); if(item.username) u.appendChild(el('div','muted','@'+String(item.username).replace(/^@/,''))); u.appendChild(el('div','mono',item.userId));
+    td(item.chatTitle||item.chatId);
+    var db=td(''); db.appendChild(el('span','badge '+item.decision,decisionText(item.decision)));
+    td((item.positions||[]).join('、'));
+    var sb=td(''); sb.appendChild(el('span','badge '+item.result.status,statusText(item.result.status))); if(item.result.error) sb.appendChild(el('div','muted',item.result.error));
+    td(deleteText(item.result.deleteState));
+    td(item.learningDone?'完成':(item.learningError?'待续接':'未完成'));
+    td(item.modelVerdict||'—');
+    var act=td(''); var btn=el('button','','查看详情'); btn.addEventListener('click',function(){ loadDetail(item.id); }); act.appendChild(btn);
+    body.appendChild(tr);
+  });
+  $('total').textContent='筛选结果 '+Number(data.total||0)+' 条';
+  state.page=data.page; state.totalPages=data.totalPages;
+  $('pageinfo').textContent='第 '+data.page+' / '+data.totalPages+' 页';
+  $('prev').disabled=data.page<=1; $('next').disabled=data.page>=data.totalPages;
+}
+function updateExportLinks(){
+  var params=new URLSearchParams();
+  if(state.query)params.set('query',state.query); if(state.decision)params.set('decision',state.decision); if(state.status)params.set('status',state.status); if(state.chatId)params.set('chatId',state.chatId);
+  var qs=params.toString()?'?'+params.toString():'';
+  $('csv').href='/admin/dryrun/'+SID+'/export.csv'+qs;
+  $('jsonl').href='/admin/dryrun/'+SID+'/export.jsonl'+qs;
+}
+function loadReport(page){
+  state.query=$('q').value.trim(); state.decision=$('decision').value; state.status=$('status').value; state.chatId=$('chatId').value.trim();
+  updateExportLinks();
+  api('web/dryrun-report',{sessionId:SID,page:page||1,pageSize:state.pageSize,query:state.query,decision:state.decision,status:state.status,chatId:state.chatId}).then(function(data){
+    renderSummary(data.summary||{}, data.session||{}); renderRows(data);
+  }).catch(function(err){ $('rows').textContent=''; $('rows').appendChild(el('tr','',err.message)); });
+}
+function renderDetail(d){
+  var box=$('detail'); box.hidden=false; box.textContent='';
+  box.appendChild(el('h2','','流水 #'+d.id+' · 用户 '+d.userId));
+  var dl=document.createElement('dl'); dl.className='kv';
+  function kv(k,v){ dl.appendChild(el('dt','',k)); dl.appendChild(el('dd','',v==null||v===''?'—':String(v))); }
+  var snap=d.snapshot||{};
+  kv('用户', (snap.name||'（无昵称）')+(snap.username?' @'+String(snap.username).replace(/^@/,''):'')+' · '+d.userId);
+  kv('来源群', (d.chatTitle||'')+'（'+d.chatId+'）');
+  kv('原消息', d.snapshot&&d.snapshot.dryRunMessageId?d.snapshot.dryRunMessageId:'—');
+  kv('人工判定', decisionText(d.decision)+(d.positions&&d.positions.length?' · 勾选 '+d.positions.join('、'):''));
+  kv('模型参考', d.modelVerdict||'—');
+  kv('处理结果', statusText(d.result.status)+(d.result.error?' · '+d.result.error:''));
+  kv('删除结果', deleteText(d.result.deleteState));
+  kv('学习', d.learningDone?'完成':(d.learningError?'待续接：'+d.learningError:'未完成'));
+  kv('昵称', d.snapshot&&d.snapshot.name); kv('用户名', d.snapshot&&d.snapshot.username);
+  kv('简介', d.snapshot&&d.snapshot.bio); kv('正文', d.snapshot&&d.snapshot.text); kv('引用', d.snapshot&&d.snapshot.quotedText);
+  kv('头像 ID', d.snapshot&&d.snapshot.avatarId); kv('会员标 ID', d.snapshot&&d.snapshot.badgeId);
+  box.appendChild(dl);
+  if(d.targets&&d.targets.length){
+    box.appendChild(el('h3','','逐群处罚'));
+    var t=document.createElement('table'); var thead=document.createElement('thead'); var trh=document.createElement('tr');
+    ['目标群','状态','错误','来源流水'].forEach(function(x){ trh.appendChild(el('th','',x)); }); thead.appendChild(trh); t.appendChild(thead);
+    var tb=document.createElement('tbody'); d.targets.forEach(function(x){ var tr=document.createElement('tr'); [x.target_chat_id,x.status,x.error||'',x.source_row_id].forEach(function(v){ tr.appendChild(el('td','',v==null?'':String(v))); }); tb.appendChild(tr); }); t.appendChild(tb); box.appendChild(t);
+  }
+  var det=document.createElement('details'); det.style.marginTop='12px'; det.appendChild(el('summary','','完整 JSON 证据')); var pre=document.createElement('pre'); pre.textContent=JSON.stringify({evaluation:d.evaluation,snapshot:d.snapshot,targets:d.targets},null,2); det.appendChild(pre); box.appendChild(det);
+  box.scrollIntoView({behavior:'smooth',block:'start'});
+}
+function loadDetail(rowId){
+  api('web/dryrun-report-detail',{sessionId:SID,rowId:rowId}).then(renderDetail).catch(function(err){ alert(err.message); });
+}
+$('apply').addEventListener('click',function(){ loadReport(1); });
+$('reset').addEventListener('click',function(){ $('q').value=''; $('decision').value=''; $('status').value=''; $('chatId').value=''; loadReport(1); });
+$('prev').addEventListener('click',function(){ if(state.page>1) loadReport(state.page-1); });
+$('next').addEventListener('click',function(){ if(state.page<state.totalPages) loadReport(state.page+1); });
+$('q').addEventListener('keydown',function(e){ if(e.key==='Enter') loadReport(1); });
+loadReport(1);
+</script></body></html>`;
+	return new Response(html, { headers: {
+		...EXPORT_PRIVATE_HEADERS,
+		'Content-Type': 'text/html; charset=UTF-8',
+		'X-Content-Type-Options': 'nosniff',
+		'Content-Security-Policy': "default-src 'none'; script-src 'nonce-" + nonce + "'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+	} });
 }
 
 // 群级接口的群 ID：必须是当前配置群；requireIndependent = 只对独立群生效的设置（与 /localset 同口径）。
@@ -8972,6 +9338,8 @@ async function dispatchWebAdminAction(action, body, env, auth, ctx, url) {
 		case 'web/dryrun': {
 			throw new MiniAppError(403, '演练不支持单群开关；请由第一主人在 Telegram 私聊或后台命令台使用 /dryrun on、/dryrun off 控制');
 		}
+		case 'web/dryrun-report': return webAdminDryRunReport(env, payload);
+		case 'web/dryrun-report-detail': return webAdminDryRunReportDetail(env, payload);
 		case 'web/stats': {
 			const chatId = webAdminGroupArg(payload);
 			const range = ['day', 'week', 'month'].includes(payload.range) ? payload.range : String(payload.range || 'day').trim().slice(0, 40);
@@ -15317,6 +15685,7 @@ async function ensureAdDryRunCloseTables(env) {
 	if (!(await d1ColumnExists(env,'ad_dryrun_sessions','boundary_note'))) await env.DB.prepare("ALTER TABLE ad_dryrun_sessions ADD COLUMN boundary_note TEXT NOT NULL DEFAULT ''").run();
 	if (!(await d1ColumnExists(env,'ad_dryrun_sessions','normal_attempts'))) await env.DB.prepare('ALTER TABLE ad_dryrun_sessions ADD COLUMN normal_attempts INTEGER NOT NULL DEFAULT 0').run();
 	if (!(await d1ColumnExists(env,'ad_dryrun_sessions','ban_scope_snapshot'))) await env.DB.prepare("ALTER TABLE ad_dryrun_sessions ADD COLUMN ban_scope_snapshot TEXT NOT NULL DEFAULT ''").run();
+	if (!(await d1ColumnExists(env,'ad_dryrun_sessions','web_origin'))) await env.DB.prepare("ALTER TABLE ad_dryrun_sessions ADD COLUMN web_origin TEXT NOT NULL DEFAULT ''").run();
 	await env.DB.prepare("CREATE TABLE IF NOT EXISTS ad_dryrun_close_cases (session_id INTEGER NOT NULL, row_id INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', ban_done INTEGER NOT NULL DEFAULT 0, delete_done INTEGER NOT NULL DEFAULT 0, normal_done INTEGER NOT NULL DEFAULT 0, normal_anchor INTEGER NOT NULL DEFAULT 0, revert_done INTEGER NOT NULL DEFAULT 0, normal_tally TEXT NOT NULL DEFAULT '', delete_state TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', PRIMARY KEY(session_id,row_id))").run();
 	if (!(await d1ColumnExists(env,'ad_dryrun_close_cases','normal_tally'))) await env.DB.prepare("ALTER TABLE ad_dryrun_close_cases ADD COLUMN normal_tally TEXT NOT NULL DEFAULT ''").run();
 	for(const column of ['normal_anchor','revert_done'])if(!(await d1ColumnExists(env,'ad_dryrun_close_cases',column)))await env.DB.prepare('ALTER TABLE ad_dryrun_close_cases ADD COLUMN '+column+' INTEGER NOT NULL DEFAULT 0').run();
@@ -15350,10 +15719,27 @@ async function isAdDryRunClosing(env) {
 	return session?.status === 'closing';
 }
 
-async function startAdDryRunSession(env, at, legacy = false) {
+function adDryRunOrigin(env, requestUrl, session = null) {
+	const stored = String(session?.web_origin || '').trim().replace(/\/+$/, '');
+	if (stored) return stored;
+	try {
+		const parsed = new URL(String(requestUrl || ''));
+		if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return parsed.origin;
+	} catch (_) {}
+	return String(env?.PUBLIC_ORIGIN || env?.WEB_ORIGIN || env?.WORKER_URL || '').trim().replace(/\/+$/, '');
+}
+
+async function startAdDryRunSession(env, at, legacy = false, requestUrl = '') {
 	if (!(await ensureAdDryRunCloseTables(env))) throw new Error('演练会话存储未就绪');
 	const current = await readAdDryRunSession(env,true);
-	if (current && ['open','closing','processing'].includes(current.status)) return current;
+	if (current && ['open','closing','processing'].includes(current.status)) {
+		const origin = adDryRunOrigin(env, requestUrl, current);
+		if (origin && String(current.web_origin || '') !== origin) {
+			await env.DB.prepare('UPDATE ad_dryrun_sessions SET web_origin=? WHERE id=?').bind(origin, current.id).run();
+			return { ...current, web_origin: origin };
+		}
+		return current;
+	}
 	let first, boundaryNote = '新开启按流水ID建立精确边界';
 	if (legacy) {
 		const timestamp = Date.parse(at), seconds = Math.floor(timestamp / 1000);
@@ -15363,8 +15749,9 @@ async function startAdDryRunSession(env, at, legacy = false) {
 		boundaryNote = '旧演练依现有全局开启时间恢复；流水只有秒级时间，无法复原此前已清理的记录。'
 			+ (Number(ambiguous.n)?'开启同秒有 '+ambiguous.n+' 条无法证明属于本轮，未自动处理，流水ID：'+ambiguous.ids:'');
 	} else first = await env.DB.prepare('SELECT COALESCE(MAX(id),0)+1 AS id FROM ad_dryrun_log').first();
-	await env.DB.prepare("INSERT INTO ad_dryrun_sessions(start_row_id,opened_at,owner_id,boundary_note,auto_close_at) SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM ad_dryrun_sessions WHERE status IN ('open','closing','processing'))")
-		.bind(Number(first.id), String(at), String(runtime().OWNER_IDS[0] || ''),boundaryNote,Math.floor(Date.parse(at)/1000)+AD_DRYRUN_MAX_OPEN_SECONDS).run();
+	const origin = adDryRunOrigin(env, requestUrl);
+	await env.DB.prepare("INSERT INTO ad_dryrun_sessions(start_row_id,opened_at,owner_id,boundary_note,auto_close_at,web_origin) SELECT ?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM ad_dryrun_sessions WHERE status IN ('open','closing','processing'))")
+		.bind(Number(first.id), String(at), String(runtime().OWNER_IDS[0] || ''),boundaryNote,Math.floor(Date.parse(at)/1000)+AD_DRYRUN_MAX_OPEN_SECONDS,origin).run();
 	return await readAdDryRunSession(env,true);
 }
 
@@ -15425,7 +15812,7 @@ function isPrimaryOwnerDryRunInvocation(message) {
 		&& isPrimaryOwner(actor) && message.from.is_bot !== true;
 }
 
-async function setGlobalDryRun(env, on, message) {
+async function setGlobalDryRun(env, on, message, requestUrl = '') {
 	if (!isPrimaryOwnerDryRunInvocation(message)) return { ok: false, error: '演练仅限第一主人私聊或已验证后台命令台控制' };
 	if (!env.DB) return { ok: false, error: '未绑定 D1 存储空间' };
 	if (!(await ensureDryRunTable(env))) return { ok: false, error: 'D1 演练模式表初始化失败' };
@@ -15433,11 +15820,11 @@ async function setGlobalDryRun(env, on, message) {
 		await ensureAdDryRunCloseTables(env);
 		const existing = await readGlobalDryRunState(env,{strict:true});
 		let session = await readAdDryRunSession(env,true);
-		if (!on) return await closeGlobalDryRun(env, message, existing, session);
+		if (!on) return await closeGlobalDryRun(env, message, existing, session, requestUrl);
 		if (session && ['closing','processing'].includes(session.status)) return { ok: false, error: '本轮演练仍在收尾，请先查看 /dryrun status' };
-		if (existing.on) { session = await startAdDryRunSession(env, existing.at, true); return { ok: true, on: true, sessionId: session.id }; }
+		if (existing.on) { session = await startAdDryRunSession(env, existing.at, true, requestUrl); return { ok: true, on: true, sessionId: session.id }; }
 		const at = new Date().toISOString();
-		session = await startAdDryRunSession(env, at);
+		session = await startAdDryRunSession(env, at, false, requestUrl);
 		await env.DB.batch([
 			env.DB.prepare('UPDATE dryrun_groups SET enabled = 0'),
 			env.DB.prepare('INSERT OR REPLACE INTO dryrun_groups (chat_id, enabled, by_user, at) VALUES (?, ?, ?, ?)')
@@ -23074,7 +23461,7 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 	// /dryrun 演练模式切换（仅第一主人；任意配置群内有效）。其他人一律静默。
 	// 必须排在广告检测分发【之前】：演练是判定之后的处置开关，命令本身不该被检测吃掉。
 	if (isDryRunCommand(text)) {
-		if (await handleDryRunCommand(message, env, ctx)) return;
+		if (await handleDryRunCommand(message, env, ctx, requestUrl)) return;
 	}
 
 	if (isCheckCommand(text)) {
@@ -38364,11 +38751,12 @@ async function freezeAdDryRunCloseScope(env) {
 	return JSON.stringify(scopes);
 }
 
-async function freezeAdDryRunSession(env,session,reason='第一主人关闭') {
+async function freezeAdDryRunSession(env,session,reason='第一主人关闭',requestUrl='') {
 	const scope=await freezeAdDryRunCloseScope(env);
+	const origin=adDryRunOrigin(env,requestUrl,session);
 	const results=await env.DB.batch([
-		env.DB.prepare("UPDATE ad_dryrun_sessions SET cutoff_row_id=(SELECT COALESCE(MAX(id),0) FROM ad_dryrun_log),closed_at=?,ban_scope_snapshot=?,status='closing',init_cursor=start_row_id-1,report_cursor=start_row_id-1,report_sent=0,next_at=0,boundary_note=boundary_note || ? WHERE id=? AND status='open'")
-			.bind(new Date().toISOString(),scope,'；'+reason,Number(session.id)),
+		env.DB.prepare("UPDATE ad_dryrun_sessions SET cutoff_row_id=(SELECT COALESCE(MAX(id),0) FROM ad_dryrun_log),closed_at=?,ban_scope_snapshot=?,web_origin=CASE WHEN web_origin='' THEN ? ELSE web_origin END,status='closing',init_cursor=start_row_id-1,report_cursor=start_row_id-1,report_sent=0,next_at=0,boundary_note=boundary_note || ? WHERE id=? AND status='open'")
+			.bind(new Date().toISOString(),scope,origin,'；'+reason,Number(session.id)),
 		// 关闭时把整张表的 flag 一起清零：现在开关只认 __global__ 这一行，旧版本按群写入的行
 		// 已经没有读取方，留着 enabled=1 会让「演练已关，但表里还有开启项」一直挂着，
 		// 排障时会被误判成没关干净。开启路径本来就是无条件清全表（见 setGlobalDryRun），关闭应对称。
@@ -38382,17 +38770,17 @@ async function freezeAdDryRunSession(env,session,reason='第一主人关闭') {
 async function notifyAdDryRunAutoClose(env,sessionId) {
 	const session=await env.DB.prepare('SELECT * FROM ad_dryrun_sessions WHERE id=?').bind(Number(sessionId)).first();
 	if(!session||session.auto_close_notice_sent||!String(session.boundary_note).includes('删除时限保护'))return;
-	const sent=await sendTelegramMessage(String(runtime().OWNER_IDS[0]),'🧪 演练 #'+session.id+' 已由删除时限保护自动关闭。\n本轮最长 24 小时；普通消息须在原发送时间起不足 48 小时内删除，通常预留 12 小时收尾，更旧的历史编辑触发立即收尾。\n已冻结本轮判定，开始按群批量删除已确认广告、分批处罚；未判定只归档。完成后自动发送完整结果与下载文件。',null,null,{timeoutMs:12000});
+	const sent=await sendTelegramMessage(String(runtime().OWNER_IDS[0]),'🧪 演练 #'+session.id+' 已由删除时限保护自动关闭。\n本轮最长 24 小时；普通消息须在原发送时间起不足 48 小时内删除，通常预留 12 小时收尾，更旧的历史编辑触发立即收尾。\n已冻结本轮判定，开始按群批量删除已确认广告、分批处罚；未判定只归档。完成后自动发送汇总与浏览器查看入口。',null,null,{timeoutMs:12000});
 	if(sent?.ok)await env.DB.prepare('UPDATE ad_dryrun_sessions SET auto_close_notice_sent=1 WHERE id=?').bind(Number(sessionId)).run();
 }
 
-async function closeGlobalDryRun(env,message,state,session) {
+async function closeGlobalDryRun(env,message,state,session,requestUrl='') {
 	if(!isPrimaryOwnerDryRunInvocation(message))return {ok:false,error:'仅第一主人可关闭全局演练'};
 	if(!session){
 		if(!state.on)return {ok:true,on:false,complete:true};
-		session=await startAdDryRunSession(env,state.at,true);
+		session=await startAdDryRunSession(env,state.at,true,requestUrl);
 	}
-	if(session.status==='open')session=await freezeAdDryRunSession(env,session);
+	if(session.status==='open')session=await freezeAdDryRunSession(env,session,'第一主人关闭',requestUrl);
 	if(session.status==='closed'){
 		const reportSent=Number(session.report_sent)===1&&Number(session.report_final)===1;
 		if(!reportSent)await sendAdDryRunCloseReport(env,session.id);
@@ -38790,6 +39178,11 @@ async function sendAdDryRunCloseReport(env,sessionId,options={}) {
 	await ensureAdDryRunCloseTables(env);
 	const session=await env.DB.prepare('SELECT * FROM ad_dryrun_sessions WHERE id=?').bind(Number(sessionId)).first();
 	if(!session)return false;
+	const origin=adDryRunOrigin(env,options.requestUrl,session);
+	if(origin&&String(session.web_origin||'')!==origin){
+		await env.DB.prepare('UPDATE ad_dryrun_sessions SET web_origin=? WHERE id=?').bind(origin,Number(sessionId)).run();
+		session.web_origin=origin;
+	}
 	if(!['closed','partial'].includes(session.status)&&!session.report_ready)return sendAdDryRunCloseProgress(env,sessionId);
 	if(options.force){
 		// 只登记重新导出请求，分片重建在报告专用租约中完成，避免与正在上传的文件冲突。
@@ -38824,59 +39217,13 @@ async function runAdDryRunReportJob(env,sessionId) {
 			await env.DB.prepare('UPDATE ad_dryrun_sessions SET report_version=1 WHERE id=? AND report_lease_token=?').bind(id,token).run();
 			session.report_version=1;
 		}
-		const reportOptions={version:session.report_version,final:Boolean(session.report_final)};
-		let pending=await env.DB.prepare('SELECT * FROM ad_dryrun_report_parts WHERE session_id=? AND sent!=3 ORDER BY part LIMIT 1').bind(id).first();
-		if(!pending&&!session.report_complete){
-			const records=[];let bytes=0,cursor=Number(session.report_cursor),finished=false;
-			for(let index=0;index<AD_DRYRUN_REPORT_ROWS;index++){
-				const row=await env.DB.prepare('SELECT l.id,l.user_id,l.chat_id,l.message_date,l.delete_deadline,l.decision,l.decision_by,l.decision_at,l.review_sources,l.evaluation,l.learning_done,l.learning_error,l.learned,l.sample,l.avatars,l.images,l.badges,l.shapes,l.links,l.packs,l.skeletons,c.* FROM ad_dryrun_close_cases c JOIN ad_dryrun_log l ON l.id=c.row_id WHERE c.session_id=? AND l.id>? ORDER BY l.id LIMIT 1').bind(id,cursor).first();
-				if(!row){finished=true;cursor=Number(session.cutoff_row_id);break;}
-				// 完整导出已保存的原文；省略的重复字段仍可从 payload 还原，不重新膨胀副本。
-				const evaluation=JSON.parse(row.evaluation||'{}'),targetIds=JSON.parse(row.target_group_ids||'[]');
-				const targets=(await env.DB.prepare('SELECT target_chat_id,source_row_id,status,error,automatic_case_id FROM ad_dryrun_close_bans WHERE session_id=? AND user_id=? AND target_chat_id IN (SELECT value FROM json_each(?)) ORDER BY target_chat_id').bind(id,row.user_id,JSON.stringify(targetIds)).all()).results||[];
-				const record={id:row.id,sessionId:id,userId:row.user_id,chatId:row.chat_id,messageDate:row.message_date,deleteDeadline:row.delete_deadline,
-					decision:row.decision||'unjudged',decisionBy:row.decision_by,decisionAt:row.decision_at,positions:JSON.parse(row.review_sources||'[]'),
-					reportVersion:session.report_version,finalReport:Boolean(session.report_final),
-					learningDone:Boolean(row.learning_done),learningError:row.learning_error,
-					learned:Object.fromEntries(['learned','sample','avatars','images','badges','shapes','links','packs','skeletons'].map(key=>[key,Number(row[key])||0])),
-					round:{openedAt:session.opened_at,closedAt:session.closed_at,startRowId:session.start_row_id,cutoffRowId:session.cutoff_row_id},
-					reportedAt:new Date().toISOString(),
-					result:{status:row.status,delete_state:row.delete_state,delete_done:row.delete_done,ban_done:row.ban_done,request_done:row.request_done,
-						normal_done:row.normal_done,normal_tally:row.normal_tally,error:row.error,attempts:row.attempts,next_at:row.next_at,policy:row.ban_policy},
-					frozenTargets:targetIds,targets,evaluation};
-				const line=JSON.stringify(record),size=new TextEncoder().encode(line+'\n').length;
-				if(records.length&&bytes+size>AD_DRYRUN_REPORT_BYTES)break;
-				if(size>AD_DRYRUN_REPORT_BYTES)throw new Error('单条完整结果超出分片大小，未截断现场');
-				records.push(line);bytes+=size;cursor=Number(row.id);
-			}
-			const part=Number(session.report_part)+1;
-			const content=records.join('\n')+(records.length?'\n':'');
-			if(records.length||!session.report_part){
-				const first=records.length?JSON.parse(records[0]).id:0;
-				await env.DB.batch([
-					env.DB.prepare('INSERT INTO ad_dryrun_report_parts(session_id,part,first_row_id,last_row_id,records,content) VALUES(?,?,?,?,?,?)').bind(id,part,first,cursor,records.length,content),
-					env.DB.prepare('UPDATE ad_dryrun_sessions SET report_cursor=?,report_part=?,report_complete=? WHERE id=? AND report_lease_token=?').bind(cursor,part,finished?1:0,id,token)
-				]);
-				pending={part,content,sent:0};
-			}else await env.DB.prepare('UPDATE ad_dryrun_sessions SET report_complete=1 WHERE id=? AND report_lease_token=?').bind(id,token).run();
-		}
-		if(pending){
-			let sent=Number(pending.sent)||0;
-			if(!(sent&1)&&await sendAdDryRunReportDocument(owner,id,pending.part,pending.content,'jsonl',reportOptions)){
-				sent|=1;await env.DB.prepare('UPDATE ad_dryrun_report_parts SET sent=? WHERE session_id=? AND part=?').bind(sent,id,pending.part).run();
-			}
-			if(!(sent&2)){
-				const records=pending.content.trim()?pending.content.trim().split('\n').map(line=>JSON.parse(line)):[];
-				if(await sendAdDryRunReportDocument(owner,id,pending.part,adDryRunReportCsv(records),'csv',reportOptions)){
-					sent|=2;await env.DB.prepare('UPDATE ad_dryrun_report_parts SET sent=? WHERE session_id=? AND part=?').bind(sent,id,pending.part).run();
-				}
-			}
-		}
-		const state=await env.DB.prepare('SELECT report_complete,report_part,report_final,report_version,status,opened_at,closed_at FROM ad_dryrun_sessions WHERE id=?').bind(id).first();
-		const unsent=await env.DB.prepare('SELECT COUNT(*) AS n FROM ad_dryrun_report_parts WHERE session_id=? AND sent!=3').bind(id).first();
-		if(state.report_complete&&!Number(unsent.n)){
+		await env.DB.prepare('UPDATE ad_dryrun_sessions SET report_complete=1,report_part=0 WHERE id=? AND report_lease_token=?').bind(id,token).run();
+		const state=await env.DB.prepare('SELECT report_complete,report_part,report_final,report_version,status,opened_at,closed_at,web_origin FROM ad_dryrun_sessions WHERE id=?').bind(id).first();
+		if(state.report_complete){
 			const counts=await env.DB.prepare("SELECT COUNT(*) AS total,COUNT(DISTINCT l.user_id) AS users,COUNT(DISTINCT l.chat_id) AS groups,SUM(l.decision='ad') AS ads,SUM(l.decision='normal') AS normal,SUM(COALESCE(l.decision,'')='') AS unjudged,SUM(c.status='done') AS done,SUM(c.status='failed') AS failed,SUM(c.status='skipped') AS skipped,SUM(c.delete_state='deleted') AS deleted,SUM(c.delete_state='gone') AS gone,SUM(c.delete_state='batch_deleted_or_absent') AS batch_cleared,SUM(c.delete_state='failed') AS delete_failed,SUM(l.learning_done=1) AS learned,SUM(l.learned) AS fingerprints,SUM(l.sample) AS samples,SUM(l.images) AS images,SUM(l.avatars) AS avatars,SUM(l.badges) AS badges FROM ad_dryrun_close_cases c JOIN ad_dryrun_log l ON l.id=c.row_id WHERE c.session_id=?").bind(id).first();
 			const targets=(await env.DB.prepare('SELECT status,COUNT(*) AS n FROM ad_dryrun_close_bans WHERE session_id=? GROUP BY status').bind(id).all()).results||[];
+			const origin=adDryRunOrigin(env,'',{web_origin:state.web_origin});
+			const reportUrl=origin?origin+'/admin/dryrun/'+id:'';
 			const text='🧪 <b>全局演练'+(state.report_final?'最终':'阶段')+'完整结果 #'+id+' · v'+state.report_version+'</b>\n'+escapeHtml(state.opened_at)+' → '+escapeHtml(state.closed_at)
 				+'\n'+Number(counts.total||0)+' 条现场，'+Number(counts.users||0)+' 位用户，'+Number(counts.groups||0)+' 个来源群。'
 				+'\n第一主人判定：广告 '+Number(counts.ads||0)+'；正常 '+Number(counts.normal||0)+'；未判定 '+Number(counts.unjudged||0)+'。'
@@ -38886,11 +39233,12 @@ async function runAdDryRunReportJob(env,sessionId) {
 				+'\n学习完成 '+Number(counts.learned||0)+' 条；广告指纹 '+Number(counts.fingerprints||0)+'；语义样本 '+Number(counts.samples||0)
 				+'；头像 '+Number(counts.avatars||0)+'；图片 '+Number(counts.images||0)+'；会员标/表情 '+Number(counts.badges||0)+'。'
 				+'\n正常记录进入完整现场/资料反例，单独确认正常的素材进入素材反例；不按用户 ID 永久免检。'
-				+'\n已发送 '+Number(state.report_part)+' 组分片，每组包含 CSV 筛选表和 JSONL 完整证据与逐群回执，按 part 编号核对。'
-				+'\n'+(state.report_final?'本轮全部已判定记录已完成，请以此最终版本核对。':state.status==='closed'?'重试已完成，正在自动生成最终版本；本版本保留各行导出时的阶段回执。':'本轮仍有未完成项，原因见附件；已安排自动重试，各行保留导出时的回执，全部完成后自动发送最终版本。')
-				+'\n补发下载：<code>/dryrun report '+id+'</code>';
+				+(reportUrl?'\n查看全部结果：点击下方「在浏览器查看全部结果」按钮。':'')
+				+'\n'+(state.report_final?'本轮全部已判定记录已完成，请以此最终版本核对。':state.status==='closed'?'重试已完成，正在自动生成最终版本；本版本保留各行导出时的阶段回执。':'本轮仍有未完成项，已安排自动重试，全部完成后自动发送最终版本。')
+				+'\n重新生成入口：<code>/dryrun report '+id+'</code>';
 			await env.DB.prepare('UPDATE ad_dryrun_sessions SET report=? WHERE id=?').bind(text,id).run();
-			const sent=await sendTelegramMessageChunks(owner,text,null,null,{timeoutMs:12000});
+			const replyMarkup=reportUrl?{inline_keyboard:[[{text:'🌐 在浏览器查看全部结果',url:reportUrl}]]}:null;
+			const sent=await sendTelegramMessageChunks(owner,text,replyMarkup,null,{timeoutMs:12000});
 			if(sent?.ok){await env.DB.prepare('UPDATE ad_dryrun_sessions SET report_sent=1,summary_sent=1 WHERE id=? AND report_lease_token=?').bind(id,token).run();complete=true;}
 		}
 	}catch(error){console.error('[演练完整报告] '+formatD1SchemaError(error));}
@@ -53934,7 +54282,7 @@ async function pushDryRunDetail(chatId, text) {
 	}
 }
 
-async function handleDryRunCommand(message, env, ctx = null) {
+async function handleDryRunCommand(message, env, ctx = null, requestUrl = '') {
 	const chatId = String(message?.chat?.id || '');
 	if (!isPrimaryOwnerDryRunInvocation(message)) {
 		if (isPrimaryOwner(getMessageActorId(message))) await sendUsageReply(chatId, '🧪 全局演练仅能由第一主人私聊或已验证的后台命令台控制：/dryrun on、/dryrun off、/dryrun status。', ctx, message?.chat?.type !== 'private');
@@ -53953,8 +54301,8 @@ async function handleDryRunCommand(message, env, ctx = null) {
 		if(!session)await sendTelegramMessage(chatId,'演练轮次不存在。');
 		else if(!['closed','partial'].includes(session.status)&&!session.report_ready)await sendAdDryRunCloseProgress(env,session.id);
 		else{
-			await sendAdDryRunCloseReport(env,session.id,{force:true});
-			await sendTelegramMessage(chatId,'完整结果重新导出已登记。后台分片发送 CSV 筛选表和 JSONL 完整证据，最后的汇总会注明版本与分片总数；不会重新处罚。');
+			await sendAdDryRunCloseReport(env,session.id,{force:true,requestUrl});
+			await sendTelegramMessage(chatId,'完整结果查看入口已重新生成；请点击下方汇总消息里的「在浏览器查看全部结果」按钮，不会重新处罚。');
 		}
 		return true;
 	}
@@ -53975,14 +54323,14 @@ async function handleDryRunCommand(message, env, ctx = null) {
 	if (/^(on|开|开启|all on)$/.test(arg)) on = true;
 	else if (/^(off|关|关闭|all off)$/.test(arg)) on = false;
 	else { await sendTelegramMessage(chatId, '用法：<code>/dryrun on</code>、<code>/dryrun off</code>、<code>/dryrun status</code>、<code>/dryrun report 轮次ID</code>。'); return true; }
-	const saved = await setGlobalDryRun(env, on, message);
+	const saved = await setGlobalDryRun(env, on, message, requestUrl);
 	if (!saved.ok) { await sendTelegramMessage(chatId, '❌ 演练切换失败：' + escapeHtml(saved.error || '未知错误')); return true; }
 	if (!on) {
 		const result=saved.complete
-			? saved.sessionId ? '✅ 本轮已关闭，已判定记录处理完成。'+(saved.reportSent?'最终结果已私聊发送。':'完整结果由后台分片发送，尚未全部送达。') : '✅ 当前没有开启的演练。'
+			? saved.sessionId ? '✅ 本轮已关闭，已判定记录处理完成。'+(saved.reportSent?'最终结果已私聊发送。':'完整结果正在生成。') : '✅ 当前没有开启的演练。'
 			: '⏳ 演练已关闭，本轮边界及人工判定已冻结。优先按群批量删除已确认广告，后台分批完成处罚与剩余学习；未判定只归档。'
 				+ (saved.partial?'当前仍有失败项，已保存回执并自动重试。':'')
-				+ '\n无需重复发送关闭命令。完成后自动发送完整结果与 CSV、JSONL 下载；进度：<code>/dryrun status</code>。';
+				+ '\n无需重复发送关闭命令。完成后自动发送汇总和浏览器查看入口；进度：<code>/dryrun status</code>。';
 		await sendTelegramMessage(chatId,result);return true;
 	}
 	await sendTelegramMessage(chatId,'🧪 <b>全局演练已开启</b>\n非独立配置群、动态群、杀手群及辅助群，共 '+globalDryRunScopeGroupIds().length+' 群；独立群不参与。'
