@@ -45893,23 +45893,116 @@ function adDryRunSources(row) {
 	return sources;
 }
 
+function adDryRunFieldValue(value, empty = '（无）') {
+	const lines = String(value ?? '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+	if (!lines.length) return empty;
+	return lines.map((line, index) => (index ? '\n  ' : '') + line).join('');
+}
+
+function adDryRunProfileLinksText(links) {
+	if (!Array.isArray(links) || !links.length) return '无';
+	return links.map((link) => {
+		const parts = [];
+		const title = String(link?.title || '').trim();
+		const handle = String(link?.handle || '').trim();
+		const kind = String(link?.kind || '').trim();
+		const about = String(link?.about || '').trim();
+		if (title) parts.push(title);
+		if (handle) parts.push(handle.startsWith('@') ? handle : '@' + handle);
+		if (kind) parts.push('[' + kind + ']');
+		if (about) parts.push(about);
+		return parts.join(' ') || '（无详情）';
+	}).join('\n  • ');
+}
+
+function adDryRunProfileUrl(row) {
+	const s = adDryRunEvaluation(row).snapshot || {};
+	const username = String(s.username || s.originalProfile?.username || '').replace(/^@+/, '').trim();
+	if (/^[A-Za-z0-9_]{4,32}$/.test(username)) return 'https://t.me/' + username;
+	const id = String(row?.user_id || '').trim();
+	if (/^\d+$/.test(id)) return 'tg://user?id=' + id;
+	return '';
+}
+
+function adDryRunAssetLabel(source) {
+	const key = String(source?.key || '');
+	if (key === 'avatar') return '查看头像原图';
+	if (key === 'badge') return '查看会员标原素材';
+	if (key === 'image') return '查看图片原图';
+	if (key === 'sticker') return '查看贴纸原图';
+	if (key.startsWith('emoji')) return '查看正文表情原素材';
+	return '查看' + String(source?.label || '原素材');
+}
+
+function adDryRunProfileText(row) {
+	const e = adDryRunEvaluation(row), s = e.snapshot || {}, p = s.originalProfile || {};
+	const personal = s.personalChat || p.personalChat || null;
+	const personalText = personal
+		? [personal.title, personal.username ? '@' + String(personal.username).replace(/^@+/, '') : '', personal.about].filter(Boolean).join(' / ')
+		: '无/未取得';
+	return [
+		'用户 TGID：' + row.user_id,
+		'来源群：' + ((s.dryRunChatTitle || '') + '（' + row.chat_id + '）'),
+		'',
+		'🪪 资料卡',
+		'• 昵称：' + adDryRunFieldValue(s.name),
+		'• 用户名：' + adDryRunFieldValue(s.username, '（未设置或未取得）'),
+		'• 简介：' + adDryRunFieldValue(s.bio),
+		'• Telegram 会员：' + (p.isPremium === true ? '是' : p.isPremium === false ? '否' : '未取得'),
+		'• 资料采集：' + (p.fetched === true ? '已获取检测时资料卡' : '未完整获取'),
+		'• 个人频道：' + adDryRunFieldValue(personalText),
+		'• 关联频道/群：' + adDryRunProfileLinksText(s.profileLinks),
+		'• 头像：' + (s.avatarId ? '有原素材（可点下方「查看头像原图」）' : '无/未取得'),
+		'• 头像识别文字：' + adDryRunFieldValue(s.avatarText || s.rawAvatarText, '未读取'),
+		'• 会员标：' + (s.badgeId ? '有原素材（可点下方「查看会员标原素材」）' : '无/未取得'),
+		'• 会员标识别文字：' + adDryRunFieldValue(s.badgeText, '未读取'),
+		'• 资料形状：' + adDryRunFieldValue(s.profileShape),
+		'',
+		'注：以上为检测时保存的资料卡快照，用户当前资料可能已变化。'
+	].join('\n');
+}
+
 function adDryRunCaseText(row) {
 	const e=adDryRunEvaluation(row),s=e.snapshot,m=s.sourceMessage || {};
 	const model={ban:'疑似广告',pass:'倾向正常',pending:'未核实'};
-	return ['🧪 全局演练 #'+row.session_id+' · 流水 #'+row.id,
-		'用户 TGID：'+row.user_id+'；来源群：'+(s.dryRunChatTitle || m.chat?.title || '')+' '+row.chat_id,
-		'原消息：'+(s.dryRunMessageId || '入群/资料事件')+'；模型参考：'+(model[e.modelVerdict] || '未核实'),
-		'第一主人判定：'+({ad:'广告',normal:'正常'}[row.decision] || '未判定'),
-		'演练期间不封禁、不拒绝申请、不删消息；已判定后学习，关闭后统一处置。',
-		'勾选实际广告位置，再确认广告；确认正常保存完整现场反例，勾选素材同时确认该素材正常。',
-		'资料卡昵称：'+(s.name || ''),'用户名：'+(s.username || ''),'简介：'+(s.bio || ''),
-		'关联频道/群：'+JSON.stringify(s.profileLinks || []),
-		'正文：'+(s.text || ''),'引用：'+(s.quotedText || ''),
-		'头像：'+(s.avatarId || '无/未获取')+'；会员标：'+(s.badgeId || '无/未获取'),
-		'完整性：'+(e.globalDrill?.complete===true?'采集完成':'仍有未取得/未核验部分'),
-		'缺失：'+(e.drillIncomplete || []).join('；'),
-		'模型依据（仅供参考）：'+(e.reasons || []).join('；'),
-		row.learning_error?'学习待续接：'+row.learning_error:''].filter(Boolean).join('\n');
+	const title=s.dryRunChatTitle || m.chat?.title || '（未知群）';
+	const reasons=Array.isArray(e.reasons)?e.reasons.filter(Boolean):[];
+	const missing=Array.isArray(e.drillIncomplete)?e.drillIncomplete.filter(Boolean):[];
+	const lines=[
+		'🧪 全局演练 #'+row.session_id+' · 流水 #'+row.id,
+		'',
+		'👤 用户与来源',
+		'• 用户 TGID：'+row.user_id,
+		'• 来源群：'+title+'（'+row.chat_id+'）',
+		'• 原消息：'+(s.dryRunMessageId || '入群/资料事件'),
+		'• 模型参考：'+(model[e.modelVerdict] || '未核实'),
+		'• 第一主人判定：'+({ad:'广告',normal:'正常'}[row.decision] || '未判定'),
+		'',
+		'📌 处置说明',
+		'• 演练期间不封禁、不拒绝申请、不删消息；已判定后学习，关闭后统一处置。',
+		'• 勾选实际广告位置，再确认广告；确认正常保存完整现场反例，勾选素材同时确认该素材正常。',
+		'',
+		'🪪 资料卡',
+		'• 昵称：'+adDryRunFieldValue(s.name),
+		'• 用户名：'+adDryRunFieldValue(s.username, '（未设置或未取得）'),
+		'• 简介：'+adDryRunFieldValue(s.bio),
+		'• 关联频道/群：'+adDryRunProfileLinksText(s.profileLinks),
+		'• 头像：'+(s.avatarId ? '有原素材' : '无/未取得'),
+		'• 会员标：'+(s.badgeId ? '有原素材' : '无/未取得'),
+		'',
+		'📝 内容',
+		'• 正文：'+adDryRunFieldValue(s.text),
+		'• 引用：'+adDryRunFieldValue(s.quotedText),
+		'',
+		'📊 完整性',
+		'• 状态：'+(e.globalDrill?.complete===true?'采集完成':'仍有未取得/未核验部分'),
+		'• 缺失：'+(missing.length ? '\n  • ' + missing.join('\n  • ') : '无'),
+		'',
+		'🧠 模型依据（仅供参考）',
+		...(reasons.length ? reasons.map((reason) => '• ' + reason) : ['• （无）'])
+	];
+	if (row.learning_error) lines.push('', '⏳ 学习待续接：'+row.learning_error);
+	return lines.join('\n');
 }
 
 async function renderAdDryRunCase(env,row,callbackMessage=null,page=1) {
@@ -45926,10 +46019,12 @@ async function renderAdDryRunCase(env,row,callbackMessage=null,page=1) {
 		const line=[];
 		if (writable) line.push({text:(selected.includes(source.key)?'☑ ':'☐ ')+source.label,callback_data:'dry:pick:'+row.id+':'+source.key});
 		if (['avatar','badge','image','sticker'].includes(source.key) || source.key.startsWith('emoji')) {
-			line.push({text:'查看原素材',callback_data:'dry:asset:'+row.id+':'+source.key});
+			line.push({text:adDryRunAssetLabel(source),callback_data:'dry:asset:'+row.id+':'+source.key});
 		}
 		if(line.length)keyboard.push(line);
 	}
+	keyboard.push([{text:'👤 查看资料卡',callback_data:'dry:profile:'+row.id},
+		{text:'📋 复制 TGID',copy_text:{text:String(row.user_id)}}]);
 	if(writable)keyboard.push([{text:'✅ 确认所选位置是广告',callback_data:'dry:ok:'+row.id},
 		{text:'❌ 确认正常 / 误判',callback_data:'dry:no:'+row.id}]);
 	const navigation=[];
@@ -45937,13 +46032,35 @@ async function renderAdDryRunCase(env,row,callbackMessage=null,page=1) {
 	if(page<pages.length)navigation.push({text:'下一页',callback_data:'dry:page:'+row.id+':'+(page+1)});
 	if(navigation.length)keyboard.push(navigation);
 	keyboard.push([{text:'刷新学习状态',callback_data:'dry:open:'+row.id}]);
-	const text='第 '+page+'/'+pages.length+' 页；已选 '+selected.length+' 个位置\n'+pages[page-1];
+	const text='第 '+page+'/'+pages.length+' 页 · 已选 '+selected.length+' 个位置\n\n'+pages[page-1];
 	return renderAdReviewPage(owner,callbackMessage,text,keyboard);
+}
+
+async function renderAdDryRunProfile(env,row,callbackMessage=null,page=1) {
+	const owner=String(runtime().OWNER_IDS[0] || '');
+	if (!owner) return {ok:false};
+	const pages=adReviewTextPages(adDryRunProfileText(row),3500);
+	page=Math.max(1,Math.min(Number(page)||1,pages.length));
+	const keyboard=[];
+	const profileUrl=adDryRunProfileUrl(row);
+	if(profileUrl)keyboard.push([{text:'🔗 打开 Telegram 资料卡',url:profileUrl}]);
+	for(const source of adDryRunSources(row).filter((item)=>['avatar','badge'].includes(item.key))){
+		keyboard.push([{text:adDryRunAssetLabel(source),callback_data:'dry:asset:'+row.id+':'+source.key}]);
+	}
+	keyboard.push([{text:'📋 复制 TGID',copy_text:{text:String(row.user_id)}}]);
+	const navigation=[];
+	if(page>1)navigation.push({text:'上一页',callback_data:'dry:profile:'+row.id+':'+(page-1)});
+	if(page<pages.length)navigation.push({text:'下一页',callback_data:'dry:profile:'+row.id+':'+(page+1)});
+	if(navigation.length)keyboard.push(navigation);
+	keyboard.push([{text:'返回演练流水 #'+row.id,callback_data:'dry:open:'+row.id}]);
+	const head='👤 资料卡 · 演练流水 #'+row.id+(pages.length>1?' · 第 '+page+'/'+pages.length+' 页':'')+'\n\n';
+	return renderAdReviewPage(owner,callbackMessage,head+pages[page-1],keyboard);
 }
 
 async function sendAdDryRunMaterial(env,row,key) {
 	const e=adDryRunEvaluation(row),s=e.snapshot;
-	if (!adDryRunSources(row).some(source=>source.key===key)) throw new Error('未保存这个位置');
+	const source=adDryRunSources(row).find(item=>item.key===key);
+	if (!source) throw new Error('未保存这个位置');
 	let media=key==='avatar'?{fileId:s.originalProfile?.avatarFileId,kind:'photo'}
 		:key==='badge'?s.badgeMedia:key.startsWith('emoji')?s.customEmojiMedia?.[Number(key.slice(5))]:s.originalMedia;
 	if (!media?.fileId && (key==='badge' || key.startsWith('emoji'))) {
@@ -45956,7 +46073,8 @@ async function sendAdDryRunMaterial(env,row,key) {
 	const field=method==='sendSticker'?'sticker':method==='sendPhoto'?'photo':'document';
 	const body={chat_id:String(runtime().OWNER_IDS[0]),[field]:fileId,
 		reply_markup:{inline_keyboard:[[{text:'返回演练流水 #'+row.id,callback_data:'dry:open:'+row.id}]]}};
-	if(method!=='sendSticker')body.caption='演练原素材 · 流水 #'+row.id+' · '+key;
+	const assetLabel=key==='avatar'?'头像原图':key==='badge'?'会员标原素材':key==='image'?'图片原图':key==='sticker'?'贴纸原图':key.startsWith('emoji')?'正文表情原素材':String(source.label||key);
+	if(method!=='sendSticker')body.caption='演练原素材 · 流水 #'+row.id+' · '+assetLabel;
 	const response=await fetch('https://api.telegram.org/bot'+runtime().BOT_TOKEN+'/'+method,
 		{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(15000)});
 	const result=await response.json();
@@ -46160,7 +46278,7 @@ function prepareAdDryRunDecision(row, decision, selected) {
 }
 
 async function handleDryRunButtonCallback(callbackQuery, env) {
-	const match=String(callbackQuery?.data||'').match(/^dry:(ok|no|pick|open|page|asset):(\+?\d+)(?::([a-z0-9]+))?$/);
+	const match=String(callbackQuery?.data||'').match(/^dry:(ok|no|pick|open|page|asset|profile):(\+?\d+)(?::([a-z0-9]+))?$/);
 	if(!match){await answerAdVoteCallback(callbackQuery?.id);return;}
 	const [,action,id,key]=match,rowId=Number(id),actor=String(callbackQuery?.from?.id||'');
 	if(!isPrimaryOwner(actor)||!isTelegramOwnerPrivateInvocation({from:callbackQuery.from,chat:callbackQuery.message?.chat,
@@ -46171,9 +46289,10 @@ async function handleDryRunButtonCallback(callbackQuery, env) {
 	let row=await readAdDryRunRow(env,rowId);
 	if(!row){await answerAdVoteCallback(callbackQuery.id,'演练流水不存在',true);return;}
 	try {
-		if(['open','page','asset'].includes(action)){
+		if(['open','page','asset','profile'].includes(action)){
 			await answerAdVoteCallback(callbackQuery.id);
 			if(action==='asset')await sendAdDryRunMaterial(env,row,key);
+			else if(action==='profile')await renderAdDryRunProfile(env,row,callbackQuery.message,Number(key)||1);
 			else await renderAdDryRunCase(env,row,callbackQuery.message,action==='page'?Number(key):1);
 			return;
 		}
