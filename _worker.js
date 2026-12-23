@@ -45930,7 +45930,9 @@ function adDryRunProfileUrl(row) {
 	const username = String(s.username || s.originalProfile?.username || '').replace(/^@+/, '').trim();
 	if (/^[A-Za-z0-9_]{4,32}$/.test(username)) return 'https://t.me/' + username;
 	const id = String(row?.user_id || '').trim();
-	if (/^\d+$/.test(id)) return 'tg://user?id=' + id;
+	// 没有用户名时：直接打开与该用户的私聊窗口，Telegram 桌面端会同时显示右侧资料卡；
+	// 旧写法 tg://user?id= 在部分隐私设置下无法定位到用户资料卡。
+	if (/^\d+$/.test(id)) return 'tg://openmessage?user_id=' + id;
 	return '';
 }
 
@@ -46057,7 +46059,7 @@ async function renderAdDryRunProfile(env,row,callbackMessage=null,page=1) {
 	page=Math.max(1,Math.min(Number(page)||1,pages.length));
 	const keyboard=[];
 	const profileUrl=adDryRunProfileUrl(row);
-	if(profileUrl)keyboard.push([{text:'🔗 打开 Telegram 资料卡',url:profileUrl}]);
+	if(profileUrl)keyboard.push([{text:profileUrl.startsWith('tg://openmessage?')?'🔗 打开 Telegram 聊天窗口':'🔗 打开 Telegram 资料卡',url:profileUrl}]);
 	for(const source of adDryRunSources(row).filter((item)=>['avatar','badge'].includes(item.key))){
 		keyboard.push([{text:adDryRunAssetLabel(source),callback_data:'dry:asset:'+row.id+':'+source.key}]);
 	}
