@@ -3321,9 +3321,9 @@ async function miniAppJob(env, auth, payload) {
 	};
 }
 
-async function miniAppAdStats(env, auth) {
+async function miniAppAdStats(env, auth, ctx = null) {
 	if (!auth?.primaryOwner) throw new MiniAppError(403, '仅第一主人可用');
-	const text = await buildAdStatsText(env, String(runtime().GROUP_IDS[0] || ''));
+	const text = await buildAdStatsText(env, String(runtime().GROUP_IDS[0] || ''), ctx);
 	return { text: miniAppPlainText(text) };
 }
 
@@ -3355,7 +3355,7 @@ async function dispatchMiniAppAction(action, body, env, auth, ctx) {
 		case 'ads/whitelist/add': return miniAppAdWhitelistAdd(env, payload, auth?.userId);
 		case 'ads/whitelist/remove': return miniAppAdWhitelistRemove(env, payload);
 		case 'ads/exempt-keywords': return miniAppAdExemptKeywords();
-		case 'ads/adstats': return miniAppAdStats(env, auth);
+		case 'ads/adstats': return miniAppAdStats(env, auth, ctx);
 		case 'profile': return miniAppProfile(env, auth, payload);
 		case 'job': return miniAppJob(env, auth, payload);
 		case 'groups/detail': return miniAppGroupDetail(env, payload);
@@ -11671,8 +11671,9 @@ async function resolvePermissionUserProfiles(ids, options = {}) {
 	// 所以封禁 / 检测 / 命令鉴权 / purge / 投票一个都不会碰到这些群。
 	const lookupGroups = [...runtime().GROUP_IDS, ...runtime().PROFILE_LOOKUP_GROUPS];
 
-	for (const groupId of lookupGroups) {
-		if (!take()) continue;
+	// 各群管理员列表互不依赖：有限并发拉取，再按配置顺序合并，保证来源群优先级不变。
+	const adminResults = await mapWithConcurrency(lookupGroups, 4, async (groupId) => {
+		if (!take()) return null;
 		try {
 			const response = await fetch(`https://api.telegram.org/bot${runtime().BOT_TOKEN}/getChatAdministrators`, {
 				method: 'POST',
@@ -11680,23 +11681,26 @@ async function resolvePermissionUserProfiles(ids, options = {}) {
 				body: JSON.stringify({ chat_id: groupId }),
 			});
 			const result = await response.json();
-			if (!response.ok || !result.ok || !Array.isArray(result.result)) {
-				continue;
-			}
-			for (const member of result.result) {
-				const user = member?.user;
-				const id = user?.id ? String(user.id) : '';
-				if (wantedSet.has(id) && !profiles.has(id)) {
-					profiles.set(id, {
-						user,
-						status: member.status || '',
-						source: 'getChatAdministrators',
-						groupId: String(groupId)
-					});
-				}
-			}
+			if (!response.ok || !result.ok || !Array.isArray(result.result)) return null;
+			return { groupId, members: result.result };
 		} catch (error) {
 			console.error(`[权限名单] 查询群管理员失败 group=${groupId}:`, error);
+			return null;
+		}
+	});
+	for (const row of adminResults) {
+		if (!row) continue;
+		for (const member of row.members) {
+			const user = member?.user;
+			const id = user?.id ? String(user.id) : '';
+			if (wantedSet.has(id) && !profiles.has(id)) {
+				profiles.set(id, {
+					user,
+					status: member.status || '',
+					source: 'getChatAdministrators',
+					groupId: String(row.groupId)
+				});
+			}
 		}
 	}
 
@@ -11711,10 +11715,11 @@ async function resolvePermissionUserProfiles(ids, options = {}) {
 	// 改为只跳过【已由 API 查到】的，静态兜底不算已解析。
 	//
 	// 【预算】这一轨最费请求（每人最多把全部群查一遍），预算用完立即整体停下，不再挨个群试。
-	lookup: for (const id of wanted) {
-		if (profiles.get(id)?.source === 'getChatAdministrators') continue;
+	// 每个 ID 内部仍按配置群顺序查（保持来源群优先级），多个 ID 之间有限并发。
+	await mapWithConcurrency(wanted, 3, async (id) => {
+		if (profiles.get(id)?.source === 'getChatAdministrators') return;
 		for (const groupId of lookupGroups) {
-			if (!take()) break lookup;
+			if (!take()) return;
 			try {
 				const result = await checkUserStatus(id, groupId);
 				const user = result?.result?.user;
@@ -11725,13 +11730,13 @@ async function resolvePermissionUserProfiles(ids, options = {}) {
 						source: 'getChatMember',
 						groupId: String(groupId)
 					});
-					break;
+					return;
 				}
 			} catch (_) {
 				// 单群查不到继续下一个群
 			}
 		}
-	}
+	});
 
 	return profiles;
 }
@@ -11743,11 +11748,11 @@ async function resolvePermissionUserProfiles(ids, options = {}) {
 async function resolvePermissionGroupLabels(groupIds, options = {}) {
 	const labels = new Map();
 	const unique = [...new Set((groupIds || []).map((id) => String(id || '').trim()).filter(Boolean))];
-	for (const groupId of unique) {
-		if (options.budget && !options.budget.take()) continue;
+	await mapWithConcurrency(unique, 4, async (groupId) => {
+		if (options.budget && !options.budget.take()) return;
 		try {
-			const info = await fetchConfiguredGroupInfo(groupId);
-			if (!info?.ok) continue;
+			const info = await fetchConfiguredGroupInfoCached(groupId);
+			if (!info?.ok) return;
 			const title = String(info.chat?.title || '').trim();
 			// resolveChatInviteUrl：公开群走 t.me/username（永久稳定），
 			// 私密群只能用 getChat 返回的 invite_link，而那个字段仅当 bot 是管理员时才有。
@@ -11758,7 +11763,7 @@ async function resolvePermissionGroupLabels(groupIds, options = {}) {
 		} catch (_) {
 			// 单群查询失败不影响其它群，也不影响名单主体 —— 回落纯 ID 显示。
 		}
-	}
+	});
 	return labels;
 }
 
@@ -11903,7 +11908,7 @@ async function renderConfiguredGroupsList() {
 		lines.push('未配置 GROUP_ID。');
 		return lines.join('\n');
 	}
-	const results = await Promise.all(groupIds.map((groupId) => fetchConfiguredGroupInfo(groupId)));
+	const results = await Promise.all(groupIds.map((groupId) => fetchConfiguredGroupInfoCached(groupId)));
 	groupIds.forEach((groupId, idx) => {
 		if (idx > 0) lines.push('');
 		lines.push(...renderConfiguredGroupLine(groupId, results[idx], idx + 1));
@@ -23891,14 +23896,16 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 		}
 
 		const targetChatId = argMatch[1];
-		const chatInfo = await getChatInfoFromId(targetChatId);
+		// 群名走缓存，并与当前成员身份并行查询，减少退出前的等待。
+		const [chatInfo, beforeLeave] = await Promise.all([
+			resolveGroupInfoCached(targetChatId),
+			getBotChatMembership(targetChatId)
+		]);
 		const groupTitle = chatInfo?.title || '未知群组';
 		const groupLines = [
 			`群组:<b>${escapeHtml(groupTitle)}</b>`,
 			`群组ID:<code>${escapeHtml(targetChatId)}</code>`
 		].join('\n');
-
-		const beforeLeave = await getBotChatMembership(targetChatId);
 		if (beforeLeave.ok && !beforeLeave.inChat) {
 			await sendTelegramMessage(chatId, `ℹ️ bot 已不在该群组\n${groupLines}\n状态:${escapeHtml(formatBotChatMembershipStatus(beforeLeave))}`);
 			return;
@@ -25126,6 +25133,10 @@ const TELEGRAM_SEND_COOLDOWNS = new Map();
 // 永久失败（403 类）：bot 无法向该 chat 发起会话 / 被拉黑 / 群不存在。
 // 这类错误重发一万次结果都一样，只会把日志刷成红色。命中即记，后续直接短路。
 const TELEGRAM_PERMANENT_FAILS = new Map();
+// 反向缓存：确认未永久失败的 chat 在短 TTL 内跳过 D1 预查，避免每次发消息都多一次 D1 往返。
+// 其它 isolate 新记的失败最多晚这个 TTL 生效；本 isolate 失败时立即清除。
+const TELEGRAM_PERMANENT_OK = new Map();
+const TELEGRAM_PERMANENT_OK_TTL_MS = 5 * 60 * 1000;
 // 记多久：12 小时。用户可能事后解封 bot / 重新进群，留一个恢复窗口，
 // 但一天内绝不重复撞同一堵墙。
 const TELEGRAM_PERMANENT_FAIL_TTL_MS = 12 * 3600 * 1000;
@@ -25146,10 +25157,22 @@ async function ensureTelegramPermFailTable(env) {
 async function telegramPermanentFailD1(chatId) {
 	const env = REQUEST_RUNTIME.getStore()?.ENV;
 	if (!env?.DB) return false;
+	const key = telegramPermanentFailKey(chatId);
+	const okUntil = TELEGRAM_PERMANENT_OK.get(key) || 0;
+	if (okUntil > Date.now()) return false;
+	if (okUntil) TELEGRAM_PERMANENT_OK.delete(key);
 	try {
 		if (!(await ensureTelegramPermFailTable(env))) return false;
 		const row = await env.DB.prepare('SELECT failed_at FROM telegram_perm_fails WHERE chat_id = ?').bind(String(chatId)).first();
-		return !!row;
+		if (row) {
+			TELEGRAM_PERMANENT_OK.delete(key);
+			if (TELEGRAM_PERMANENT_FAILS.size >= 512) TELEGRAM_PERMANENT_FAILS.delete(TELEGRAM_PERMANENT_FAILS.keys().next().value);
+			TELEGRAM_PERMANENT_FAILS.set(key, Date.now());
+			return true;
+		}
+		if (TELEGRAM_PERMANENT_OK.size >= 512) TELEGRAM_PERMANENT_OK.delete(TELEGRAM_PERMANENT_OK.keys().next().value);
+		TELEGRAM_PERMANENT_OK.set(key, Date.now() + TELEGRAM_PERMANENT_OK_TTL_MS);
+		return false;
 	} catch (_) { return false; }
 }
 async function recordTelegramPermanentFailD1(env, chatId, reason) {
@@ -25157,6 +25180,7 @@ async function recordTelegramPermanentFailD1(env, chatId, reason) {
 	try {
 		if (!(await ensureTelegramPermFailTable(env))) return false;
 		const key = runtime().BOT_TOKEN + ':' + String(chatId);
+		TELEGRAM_PERMANENT_OK.delete(key);
 		await env.DB.prepare('INSERT INTO telegram_perm_fails (key, chat_id, reason, failed_at) VALUES (?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET reason = excluded.reason, failed_at = excluded.failed_at')
 			.bind(key, String(chatId), String(reason || '').slice(0, 200), Math.floor(Date.now() / 1000)).run();
 		return true;
@@ -25175,6 +25199,7 @@ function telegramPermanentFail(chatId) {
 function recordTelegramPermanentFail(chatId, description) {
 	if (!TELEGRAM_PERMANENT_FAIL_RE.test(String(description || ''))) return false;
 	const key = telegramPermanentFailKey(chatId);
+	TELEGRAM_PERMANENT_OK.delete(key);
 	if (TELEGRAM_PERMANENT_FAILS.size >= 512) TELEGRAM_PERMANENT_FAILS.delete(TELEGRAM_PERMANENT_FAILS.keys().next().value);
 	TELEGRAM_PERMANENT_FAILS.set(key, Date.now());
 	return true;
@@ -25423,8 +25448,12 @@ async function handleOwnerChatAuditCommand(message, env) {
 	const limit = 40, offset = (page - 1) * limit;
 	try {
 		await ensureOwnerChatAuditTable(env);
-		const rows = (await env.DB.prepare('SELECT direction, text, created_at FROM owner_chat_audit ORDER BY id DESC LIMIT ? OFFSET ?').bind(limit, offset).all()).results || [];
-		const total = Number((await env.DB.prepare('SELECT COUNT(*) AS n FROM owner_chat_audit').first())?.n) || 0;
+		const [rowsRes, totalRow] = await Promise.all([
+			env.DB.prepare('SELECT direction, text, created_at FROM owner_chat_audit ORDER BY id DESC LIMIT ? OFFSET ?').bind(limit, offset).all(),
+			env.DB.prepare('SELECT COUNT(*) AS n FROM owner_chat_audit').first()
+		]);
+		const rows = rowsRes?.results || [];
+		const total = Number(totalRow?.n) || 0;
 		if (!rows.length) { await sendTelegramMessage(chatId, '📜 <b>第一主人私聊审计</b>\n\n还没有记录。'); return; }
 		const lines = ['📜 <b>第一主人私聊审计</b>（第 ' + page + ' 页 / 共 ' + total + ' 条）', ''];
 		for (const row of rows) {
@@ -27415,20 +27444,40 @@ async function getChatInfoFromId(chatId) {
 const GROUP_INFO_CACHE_TTL_MS = 600000;
 const GROUP_INFO_CACHE = new Map();
 
+// /groups 等需要完整 getChat 字段（类型、用户名）的路径也复用同一份 10 分钟缓存，
+// 避免每次查群都重新发十几个 getChat；缓存只存成功结果，失败仍按原逻辑回落。
+async function fetchConfiguredGroupInfoCached(groupId) {
+	const key = String(groupId || '');
+	if (!key) return { ok: false, error: '缺少群 ID' };
+	const hit = GROUP_INFO_CACHE.get(key);
+	if (hit && hit.expiresAt > Date.now() && hit.value?.chat) return { ok: true, chat: hit.value.chat };
+	const info = await fetchConfiguredGroupInfo(key);   // 内部自带 try/catch，失败返回 {ok:false}
+	if (info?.ok && info.chat) {
+		const value = {
+			title: String(info.chat.title || '').trim(),
+			url: String(resolveChatInviteUrl(info.chat) || '').trim(),
+			chat: info.chat
+		};
+		if (value.title) GROUP_INFO_CACHE.set(key, { value, expiresAt: Date.now() + GROUP_INFO_CACHE_TTL_MS });
+	}
+	return info;
+}
+
 async function resolveGroupInfoCached(chatId) {
 	const key = String(chatId || '');
 	if (!key) return { title: '', url: '' };
 	const hit = GROUP_INFO_CACHE.get(key);
 	if (hit && hit.expiresAt > Date.now()) return hit.value;
 	let value = { title: '', url: '' };
-	const info = await fetchConfiguredGroupInfo(key);   // 内部自带 try/catch，失败返回 {ok:false}
+	const info = await fetchConfiguredGroupInfoCached(key);
 	if (info?.ok) {
 		value = {
 			title: String(info.chat?.title || '').trim(),
 			// 与 /admins 同款：公开群走 t.me/username，私密群用 getChat 返回的 invite_link。
 			// 刻意不调 exportChatInviteLink —— 那会撤销并重建主邀请链接，让群内所有人
 			// 手上的旧链接失效，代价远大于「让一行字可点击」。
-			url: String(resolveChatInviteUrl(info.chat) || '').trim()
+			url: String(resolveChatInviteUrl(info.chat) || '').trim(),
+			chat: info.chat || null
 		};
 	}
 	// 失败【不写缓存】：下次还得再试一次，不能把「这次没拉到」记成「这个群没名字」
@@ -34028,12 +34077,15 @@ async function listAdFingerprints(env, options = {}) {
 	try {
 		// 【D1 过载重试】管理面板的裸 prepare 遇 overloaded 直接抛，包一层退避重试。
 		const totalStmt = env.DB.prepare('SELECT COUNT(*) AS c FROM ad_fingerprints' + where);
-		const totalRow = await retryD1Read(() => (keyword ? totalStmt.bind(likeArg) : totalStmt).first());
 		const listStmt = env.DB.prepare(
 			'SELECT type, value, weight, match_count, false_positive_count, confidence, source, created_at FROM ad_fingerprints'
 			+ where + ' ORDER BY match_count DESC, created_at DESC LIMIT ? OFFSET ?'
 		);
-		const { results } = await retryD1Read(() => (keyword ? listStmt.bind(likeArg, limit, offset) : listStmt.bind(limit, offset)).all());
+		const [totalRow, listRes] = await Promise.all([
+			retryD1Read(() => (keyword ? totalStmt.bind(likeArg) : totalStmt).first()),
+			retryD1Read(() => (keyword ? listStmt.bind(likeArg, limit, offset) : listStmt.bind(limit, offset)).all())
+		]);
+		const results = listRes?.results || [];
 		return {
 			ok: true,
 			keyword,
@@ -44465,15 +44517,18 @@ async function listAdPendingSnapshots(env, ownerId, limit = AD_PENDING_DEFAULT_L
 	const capped = Math.min(AD_PENDING_MAX_LIMIT, Math.max(1, Number(limit) || AD_PENDING_DEFAULT_LIMIT));
 	try {
 		const now = Math.floor(Date.now() / 1000);
-		const totalRow = await env.DB.prepare('SELECT COUNT(*) AS c FROM ad_pending_snapshots WHERE owner_id = ? AND expires_at > ?')
-			.bind(String(ownerId), now).first();
-		const { results } = await env.DB.prepare(
-			'SELECT seq, user_id, chat_id, score, reasons, snapshot, created_at FROM ad_pending_snapshots '
-			// 【2026-09-08 从 seq ASC 改成 seq DESC】配套快照长期保留：
-			// 序号现在单调递增不回绕，ASC + LIMIT 会让 /pending 永远停在最早那批，
-			// 新封的号根本翻不到 —— 而主人要复核的恰恰是刚封的。改成最新在前。
-			+ 'WHERE owner_id = ? AND expires_at > ? ORDER BY seq DESC LIMIT ?'
-		).bind(String(ownerId), now, capped).all();
+		const [totalRow, listRes] = await Promise.all([
+			env.DB.prepare('SELECT COUNT(*) AS c FROM ad_pending_snapshots WHERE owner_id = ? AND expires_at > ?')
+				.bind(String(ownerId), now).first(),
+			env.DB.prepare(
+				'SELECT seq, user_id, chat_id, score, reasons, snapshot, created_at FROM ad_pending_snapshots '
+				// 【2026-09-08 从 seq ASC 改成 seq DESC】配套快照长期保留：
+				// 序号现在单调递增不回绕，ASC + LIMIT 会让 /pending 永远停在最早那批，
+				// 新封的号根本翻不到 —— 而主人要复核的恰恰是刚封的。改成最新在前。
+				+ 'WHERE owner_id = ? AND expires_at > ? ORDER BY seq DESC LIMIT ?'
+			).bind(String(ownerId), now, capped).all()
+		]);
+		const results = listRes?.results || [];
 		const rows = (results || []).map((row) => {
 			let reasons = [];
 			let snapshot = {};
@@ -49534,7 +49589,7 @@ async function handleAdDetectionCommands(message, env, ctx) {
 			case 'words': await handleAdWordsCommand(env, chatId, arg); break;
 			case 'addsample': await handleAdAddSampleCommand(env, chatId, arg); break;
 			case 'clearsamples': await handleAdClearSamplesCommand(env, chatId, ownerId, arg); break;
-			case 'adstats': await handleAdStatsCommand(env, chatId); break;
+			case 'adstats': await handleAdStatsCommand(env, chatId, ctx); break;
 			case 'vision': await handleAdVisionCommand(env, chatId, ctx); break;
 			case 'digest': await handleAdDigestCommand(env, chatId, arg); break;
 			case 'whitelist': await handleAdWhitelistCommand(env, chatId, ownerId, arg); break;
@@ -49838,19 +49893,7 @@ async function handleAdUserTracesCommand(env, chatId, actorId, arg, origin = { k
 		if (!columns.has(table)) columns.set(table,new Set(((await env.DB.prepare('PRAGMA table_info('+table+')').all()).results || []).map(row=>String(row.name))));
 		return columns.get(table);
 	};
-	const read = async(key,title,table,field,order='') => {
-		const source = sources[key] = {title,table,total:0,shown:0,missing:false,error:false};
-		try {
-			const available = await cols(table);
-			if (!available.has(field)) { source.missing=true;return; }
-			const count = await env.DB.prepare('SELECT COUNT(*) AS n FROM '+table+' WHERE '+field+'=?').bind(userId).first();
-			source.total=Number(count?.n)||0;
-			const sorting = available.has(order) ? ' ORDER BY '+order+' DESC' : '';
-			const data = await env.DB.prepare('SELECT * FROM '+table+' WHERE '+field+'=?'+sorting+' LIMIT ? OFFSET ?').bind(userId,TGID_TRACE_PAGE_SIZE,offset).all();
-			rowsBySource[key]=data.results || [];source.shown=rowsBySource[key].length;
-		} catch (_) { source.error=true; }
-	};
-	for (const spec of [
+	const specs = [
 		['punishments','正式处罚快照（含已复核）','ad_pending_snapshots','user_id','created_at'],
 		['drill','演练、待核及误判流水','ad_dryrun_log','user_id','id'],
 		['cache','消息接收缓存','moderation_messages','from_id','id'],
@@ -49866,13 +49909,34 @@ async function handleAdUserTracesCommand(env, chatId, actorId, arg, origin = { k
 		['join_checks','入群广告检查记录','ad_join_checks','user_id','created_at'],
 		['whitelist','人工白名单状态（不是违规记录）','ad_user_whitelist','user_id','at'],
 		['speech','已保存群发言统计（不是违规记录）','stat_speech','user_id','updated_at']
-	]) await read(...spec);
+	];
+	for (const [key,title,table] of specs) sources[key] = {title,table,total:0,shown:0,missing:false,error:false};
+	const read = async(key,title,table,field,order='') => {
+		const source = sources[key];
+		try {
+			const available = await cols(table);
+			if (!available.has(field)) { source.missing=true;return; }
+			const sorting = available.has(order) ? ' ORDER BY '+order+' DESC' : '';
+			const [count, data] = await Promise.all([
+				env.DB.prepare('SELECT COUNT(*) AS n FROM '+table+' WHERE '+field+'=?').bind(userId).first(),
+				env.DB.prepare('SELECT * FROM '+table+' WHERE '+field+'=?'+sorting+' LIMIT ? OFFSET ?').bind(userId,TGID_TRACE_PAGE_SIZE,offset).all()
+			]);
+			source.total=Number(count?.n)||0;
+			rowsBySource[key]=data.results || [];source.shown=rowsBySource[key].length;
+		} catch (_) { source.error=true; }
+	};
+	// 各来源彼此独立：有限并发（3）读取，保持总查询数不变，避免串行等待几十次 D1 往返。
+	await mapWithConcurrency(specs, 3, async (spec) => read(...spec));
 	const closeSource = sources.close_cases = {title:'演练关闭逐项结果',total:0,shown:0,missing:false,error:false};
 	if (!['ad_dryrun_close_cases','ad_dryrun_log','ad_dryrun_sessions'].every(table=>tables.has(table))) closeSource.missing=true;
 	else try {
 		const from = ' FROM ad_dryrun_close_cases c JOIN ad_dryrun_log l ON l.id=c.row_id LEFT JOIN ad_dryrun_sessions s ON s.id=c.session_id WHERE l.user_id=?';
-		closeSource.total=Number((await env.DB.prepare('SELECT COUNT(*) AS n'+from).bind(userId).first())?.n)||0;
-		rowsBySource.close_cases=(await env.DB.prepare('SELECT c.*,l.chat_id,s.opened_at,s.closed_at,s.status AS session_status'+from+' ORDER BY c.row_id DESC LIMIT ? OFFSET ?').bind(userId,TGID_TRACE_PAGE_SIZE,offset).all()).results || [];
+		const [closeCount, closeRows] = await Promise.all([
+			env.DB.prepare('SELECT COUNT(*) AS n'+from).bind(userId).first(),
+			env.DB.prepare('SELECT c.*,l.chat_id,s.opened_at,s.closed_at,s.status AS session_status'+from+' ORDER BY c.row_id DESC LIMIT ? OFFSET ?').bind(userId,TGID_TRACE_PAGE_SIZE,offset).all()
+		]);
+		closeSource.total=Number(closeCount?.n)||0;
+		rowsBySource.close_cases=closeRows.results || [];
 		closeSource.shown=rowsBySource.close_cases.length;
 	} catch (_) {closeSource.error=true;}
 	// 全部 UID 快照的素材主键在数据库中反查；sender 表表示使用关联，last_user_id 仅表示最后关联。
@@ -49898,8 +49962,12 @@ async function handleAdUserTracesCommand(env, chatId, actorId, arg, origin = { k
 			const saved=await manifest(keyFilter);if(saved.sql){conditions.push('i.'+idField+' IN ('+saved.sql+')');params.push(...saved.params);}
 			if(!conditions.length){source.missing=true;continue;}
 			const where=' FROM '+table+' i WHERE '+conditions.join(' OR ');
-			source.total=Number((await env.DB.prepare('SELECT COUNT(*) AS n'+where).bind(...params).first())?.n)||0;
-			rowsBySource[key]=(await env.DB.prepare('SELECT i.*'+where+' ORDER BY i.'+idField+' LIMIT ? OFFSET ?').bind(...params,TGID_TRACE_PAGE_SIZE,offset).all()).results || [];source.shown=rowsBySource[key].length;
+			const [assetCount, assetRows] = await Promise.all([
+				env.DB.prepare('SELECT COUNT(*) AS n'+where).bind(...params).first(),
+				env.DB.prepare('SELECT i.*'+where+' ORDER BY i.'+idField+' LIMIT ? OFFSET ?').bind(...params,TGID_TRACE_PAGE_SIZE,offset).all()
+			]);
+			source.total=Number(assetCount?.n)||0;
+			rowsBySource[key]=assetRows.results || [];source.shown=rowsBySource[key].length;
 		}catch(_){source.error=true;}
 	}
 	for(const [key,title,table,idField,keyFilter,prefix] of [
@@ -49913,8 +49981,12 @@ async function handleAdUserTracesCommand(env, chatId, actorId, arg, origin = { k
 			if(!(await cols(table)).has(idField)){source.missing=true;continue;}
 			const saved=await manifest(keyFilter,prefix);if(!saved.sql)continue;
 			const where=' FROM '+table+' WHERE '+idField+' IN ('+saved.sql+')';
-			source.total=Number((await env.DB.prepare('SELECT COUNT(*) AS n'+where).bind(...saved.params).first())?.n)||0;
-			rowsBySource[key]=(await env.DB.prepare('SELECT *'+where+' ORDER BY '+idField+' LIMIT ? OFFSET ?').bind(...saved.params,TGID_TRACE_PAGE_SIZE,offset).all()).results||[];
+			const [keyCount, keyRows] = await Promise.all([
+				env.DB.prepare('SELECT COUNT(*) AS n'+where).bind(...saved.params).first(),
+				env.DB.prepare('SELECT *'+where+' ORDER BY '+idField+' LIMIT ? OFFSET ?').bind(...saved.params,TGID_TRACE_PAGE_SIZE,offset).all()
+			]);
+			source.total=Number(keyCount?.n)||0;
+			rowsBySource[key]=keyRows.results||[];
 			source.shown=rowsBySource[key].length;
 		}catch(_){source.error=true;}
 	}
@@ -49933,8 +50005,12 @@ async function handleAdUserTracesCommand(env, chatId, actorId, arg, origin = { k
 			}
 			if(sampleKeys.size){
 				const values=[...sampleKeys],where=' FROM ad_sample_embeddings WHERE text_hash IN ('+values.map(()=>'?').join(',')+')';
-				sampleSource.total=Number((await env.DB.prepare('SELECT COUNT(*) AS n'+where).bind(...values).first())?.n)||0;
-				rowsBySource.samples=(await env.DB.prepare('SELECT id,text_hash,sample_text,source,created_at'+where+' ORDER BY id DESC').bind(...values).all()).results||[];
+				const [sampleCount, sampleRows] = await Promise.all([
+					env.DB.prepare('SELECT COUNT(*) AS n'+where).bind(...values).first(),
+					env.DB.prepare('SELECT id,text_hash,sample_text,source,created_at'+where+' ORDER BY id DESC').bind(...values).all()
+				]);
+				sampleSource.total=Number(sampleCount?.n)||0;
+				rowsBySource.samples=sampleRows.results||[];
 				sampleSource.shown=rowsBySource.samples.length;
 			}
 		}
@@ -51309,7 +51385,7 @@ function buildAdChannelAccount(rows) {
 	return stats;
 }
 
-async function buildAdStatsText(env, chatId) {
+async function buildAdStatsText(env, chatId, ctx = null) {
 	const config = loadAdDetectionConfig(env);
 	// 顺带补一批样本向量。此前 topUpAdSampleEmbeddings 的唯一调用点在 checkAdAiSimilarity 内部，
 	// 而第三层只在消息通过零成本预筛后才会走到 —— 形成死锁：
@@ -51491,7 +51567,22 @@ async function buildAdStatsText(env, chatId) {
 	}
 	lines.push('');
 	lines.push('<b>语义样本</b>　共 <b>' + samples.total + '</b> 条，已生成向量 <b>' + samples.ready + '</b> 条');
-	const warmed = await warmedPromise;
+	let warmed = 0;
+	let warmingDeferred = false;
+	if (ctx && typeof ctx.waitUntil === 'function') {
+		// 样本补齐最多阻塞展示 1.5 秒；剩余 AI 推理放后台继续，避免 /adstats 被慢模型拖住。
+		const timeout = new Promise((resolve) => setTimeout(() => resolve('__deferred__'), 1500));
+		const result = await Promise.race([warmedPromise, timeout]);
+		if (result === '__deferred__') {
+			warmingDeferred = true;
+			ctx.waitUntil(warmedPromise.catch(() => 0));
+		} else {
+			warmed = Number(result) || 0;
+		}
+	} else {
+		warmed = await warmedPromise;
+	}
+	if (warmingDeferred) lines.push('　↳ 样本向量补齐已在后台继续，稍后刷新可看到进度');
 	if (warmed > 0) {
 		lines.push('　↳ 本次顺带生成 <b>' + warmed + '</b> 条向量' + (samples.ready < samples.total ? '，再发几次 /adstats 或 /warmup 可继续补齐' : ''));
 	} else if (config.aiEnabled && samples.ready === 0 && samples.total > 0) {
@@ -51690,8 +51781,8 @@ async function buildAdStatsText(env, chatId) {
 	return lines.join('\n');
 }
 
-async function handleAdStatsCommand(env, chatId) {
-	const text = await buildAdStatsText(env, chatId);
+async function handleAdStatsCommand(env, chatId, ctx = null) {
+	const text = await buildAdStatsText(env, chatId, ctx);
 	await sendTelegramMessageChunks(chatId, text);
 }
 
@@ -51736,10 +51827,14 @@ async function handleAdUserWhitelistCommand(env, chatId, ownerId, arg) {
 		const done = [];
 		const existed = [];
 		const bad = [];
-		for (const id of targets) {
-			const result = action === 'add'
+		// 批量增删有限并发，结果仍按输入顺序归类；总写入次数不变。
+		const results = await mapWithConcurrency(targets, 4, async (id) => ({
+			id,
+			result: action === 'add'
 				? await addAdUserWhitelist(env, id, ownerId, '/wl 手动添加')
-				: await removeAdUserWhitelist(env, id);
+				: await removeAdUserWhitelist(env, id)
+		}));
+		for (const { id, result } of results) {
 			if (!result.ok) { bad.push(id); continue; }
 			if (action === 'add' ? result.added : result.removed) done.push(id);
 			else existed.push(id);
@@ -52967,27 +53062,26 @@ async function checkGroupHealth(groupId, botId) {
 		canDelete: false, canRestrict: false, canInvite: false, error: ''
 	};
 	try {
-		const response = await fetch(`https://api.telegram.org/bot${runtime().BOT_TOKEN}/getChat`, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ chat_id: out.groupId })
-		});
-		const result = await response.json();
-		if (!result?.ok) { out.error = String(result?.description || 'getChat 失败'); return out; }
-		out.title = String(result.result?.title || result.result?.first_name || '');
-	} catch (error) { out.error = error.message || String(error); return out; }
-
-	try {
-		const response = await fetch(`https://api.telegram.org/bot${runtime().BOT_TOKEN}/getChatAdministrators`, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ chat_id: out.groupId })
-		});
-		const result = await response.json();
+		// getChat 取群名、getChatAdministrators 取 bot 权限，两者互不依赖，并行请求。
+		const [chatResponse, adminResponse] = await Promise.all([
+			fetch(`https://api.telegram.org/bot${runtime().BOT_TOKEN}/getChat`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ chat_id: out.groupId })
+			}),
+			fetch(`https://api.telegram.org/bot${runtime().BOT_TOKEN}/getChatAdministrators`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ chat_id: out.groupId })
+			})
+		]);
+		const [chatResult, adminResult] = await Promise.all([chatResponse.json(), adminResponse.json()]);
+		if (!chatResult?.ok) { out.error = String(chatResult?.description || 'getChat 失败'); return out; }
+		out.title = String(chatResult.result?.title || chatResult.result?.first_name || '');
 		// 拉不动管理员列表 ≈ bot 不在群里（或群已不可达），按「不在」报。
-		if (!result?.ok) { out.error = String(result?.description || 'getChatAdministrators 失败'); return out; }
+		if (!adminResult?.ok) { out.error = String(adminResult?.description || 'getChatAdministrators 失败'); return out; }
 		out.present = true;
-		const me = (result.result || []).find((m) => String(m?.user?.id) === String(botId));
+		const me = (adminResult.result || []).find((m) => String(m?.user?.id) === String(botId));
 		if (!me) return out;                 // 在群里，但不是管理员
 		out.isAdmin = true;
 		out.canDelete = me.can_delete_messages === true;
