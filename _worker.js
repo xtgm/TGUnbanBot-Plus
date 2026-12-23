@@ -1123,8 +1123,10 @@ class MiniAppError extends Error {
 	}
 }
 
-const MINI_APP_ACTIONS = new Set(['bootstrap', 'groups/list', 'groups/add', 'groups/remove', 'groups/leave', 'blacklist/list', 'blacklist/unban', 'ads/summary', 'ads/pending', 'ads/ignore', 'ads/fingerprints', 'ads/samples', 'ads/observing', 'ads/llm', 'ads/dryrun', 'ads/whitelist', 'ads/whitelist/add', 'ads/whitelist/remove', 'ads/exempt-keywords', 'ads/adstats', 'review/list', 'review/detail', 'review/action', 'profile', 'job', 'groups/detail', 'users/query', 'health', 'admins/list', 'search', 'notice/send']);
+const MINI_APP_ACTIONS = new Set(['bootstrap', 'groups/list', 'groups/add', 'groups/remove', 'groups/leave', 'blacklist/list', 'blacklist/unban', 'ads/summary', 'ads/pending', 'ads/ignore', 'ads/fingerprints', 'ads/samples', 'ads/observing', 'ads/llm', 'ads/dryrun', 'ads/whitelist', 'ads/whitelist/add', 'ads/whitelist/remove', 'ads/exempt-keywords', 'ads/adstats', 'profile', 'job', 'groups/detail', 'users/query', 'health', 'admins/list', 'search', 'notice/send']);
 // 杀手子后台的接口（与主后台同一个 /app/api/ 前缀，按身份分流；杀手身份调主后台独有的接口一律 404）。
+// 第一主人小程序已移除广告管理/复核功能；以下接口只保留给 Web 后台 /admin 使用。
+const MINI_APP_DISABLED_AD_ACTIONS = new Set(['ads/summary', 'ads/pending', 'ads/ignore', 'ads/fingerprints', 'ads/samples', 'ads/observing', 'ads/llm', 'ads/dryrun', 'ads/whitelist', 'ads/whitelist/add', 'ads/whitelist/remove', 'ads/exempt-keywords']);
 const KILLER_MINI_APP_ACTIONS = new Set(['killer/bootstrap', 'killer/groups', 'killer/health', 'killer/blacklist/list', 'killer/blacklist/ban', 'killer/blacklist/unban', 'killer/users/query', 'killer/search', 'killer/notice/send', 'killer/stats', 'killer/stats/members']);
 const MINI_APP_BODY_LIMIT = 32768;
 
@@ -1557,27 +1559,16 @@ function renderMiniAppHtml() {
           <div class="toolbar"><h2 class="section-label" id="blacklist-label">全部记录</h2><span id="blacklist-count" class="counter"></span></div>
           <div id="blacklist-content" class="list-grid"></div><div id="blacklist-pager"></div>
         </section>
-        <section id="page-ads" class="page" role="tabpanel" aria-labelledby="tab-ads" hidden>
-          <div class="page-head"><div class="page-head-text"><div class="eyebrow">03 / AD REVIEW</div><h1 class="page-title" tabindex="-1">广告治理</h1><p class="description">了解识别状态，复核待处理广告记录。</p></div></div>
-          <div id="ads-summary"></div>
-          <div id="ads-drill"></div>
-          <div class="toolbar"><h2 class="section-label">广告检测统计（/adstats）</h2></div>
+        <section id="page-stats" class="page" role="tabpanel" aria-labelledby="tab-stats" hidden>
+          <div class="page-head"><div class="page-head-text"><div class="eyebrow">03 / AD STATS</div><h1 class="page-title" tabindex="-1">广告检测</h1><p class="description">查看全面性广告检测统计（/adstats）。</p></div></div>
+          <div class="toolbar"><h2 class="section-label">全面性广告检测（/adstats）</h2></div>
           <article class="card">
             <div class="card-actions"><button id="adstats-run" class="button small primary" type="button">刷新完整统计</button></div>
             <div id="adstats-content"><p class="subtle">点「刷新完整统计」读取判定配置、指纹、样本、识图、演练状态。</p></div>
           </article>
-          <div class="toolbar"><h2 id="ads-pending-label" class="section-label" tabindex="-1">处罚记录</h2><span id="ads-count" class="counter"></span></div>
-          <div id="ads-content" class="list-grid"></div><div id="ads-pager"></div>
-        </section>
-        <section id="page-review" class="page" role="tabpanel" aria-labelledby="tab-review" hidden>
-          <div class="page-head"><div class="page-head-text"><div class="eyebrow">04 / REVIEW</div><h1 class="page-title" tabindex="-1">复核审计</h1><p class="description">自动补查后仍需人工判断的现场；勾选实际位置后确认广告或正常。</p></div></div>
-          <div class="toolbar"><h2 class="section-label">筛选</h2><span id="review-count" class="counter"></span></div>
-          <div class="search-form"><select id="review-filter" class="select"><option value="pending">待核</option><option value="audit">最近自动处置</option><option value="background">后台自动补查</option><option value="partial">仅画面核验</option><option value="learning">人工学习记录</option><option value="actions">处置待完成</option></select><button id="review-refresh" class="button small" type="button">刷新</button></div>
-          <div id="review-content" class="list-grid"></div><div id="review-pager"></div>
-          <div id="review-detail"></div>
         </section>
         <section id="page-users" class="page" role="tabpanel" aria-labelledby="tab-users" hidden>
-          <div class="page-head"><div class="page-head-text"><div class="eyebrow">05 / USER LOOKUP</div><h1 class="page-title" tabindex="-1">用户查询</h1><p class="description">通过 Telegram 用户 ID 查看资料与处理记录。</p></div></div>
+          <div class="page-head"><div class="page-head-text"><div class="eyebrow">04 / USER LOOKUP</div><h1 class="page-title" tabindex="-1">用户查询</h1><p class="description">通过 Telegram 用户 ID 查看资料与处理记录。</p></div></div>
           <label class="sr-only" for="user-query">Telegram 用户 ID</label><form id="user-search" class="search-form"><input id="user-query" class="input mono" type="text" inputmode="numeric" pattern="[0-9]{1,20}" maxlength="20" placeholder="Telegram 用户 ID" autocomplete="off" required><button class="button primary" type="submit">查询</button></form>
           <p class="form-hint">请输入数字 ID，例如 123456789。</p><div id="users-content"></div>
           <div class="toolbar"><h2 class="section-label">资料卡（/profile）</h2></div>
@@ -1593,7 +1584,7 @@ function renderMiniAppHtml() {
           </article>
         </section>
         <section id="page-notice" class="page" role="tabpanel" aria-labelledby="tab-notice" hidden>
-          <div class="page-head"><div class="page-head-text"><div class="eyebrow">06 / BROADCAST</div><h1 class="page-title" tabindex="-1">通知</h1><p class="description">以机器人身份向治理群组发送公告。</p></div></div>
+          <div class="page-head"><div class="page-head-text"><div class="eyebrow">05 / BROADCAST</div><h1 class="page-title" tabindex="-1">通知</h1><p class="description">以机器人身份向治理群组发送公告。</p></div></div>
           <article class="card">
             <div class="card-heading"><div><h3 class="card-title">发送通知</h3><div class="card-subtitle" id="notice-scope">正在读取群组…</div></div><span id="notice-target-badge" class="badge accent" hidden></span></div>
             <div class="compose" style="margin-top:12px">
@@ -1614,8 +1605,7 @@ function renderMiniAppHtml() {
   <nav id="nav" class="bottom-nav" aria-label="管理模块" hidden><div class="nav-inner" role="tablist" aria-label="管理模块">
     <button id="tab-groups" class="nav-item" type="button" role="tab" aria-selected="true" aria-controls="page-groups" data-tab="groups"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21V5l8-2v18M12 8h8v13M2 21h20M7 7v1M7 11v1M7 15v1M16 11h1M16 15h1"/></svg><span>群组</span></button>
     <button id="tab-blacklist" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="page-blacklist" data-tab="blacklist" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 3v6c0 4.4-3.5 7.4-8 9-4.5-1.6-8-4.6-8-9V6zM9 9l6 6M15 9l-6 6"/></svg><span>黑名单</span></button>
-    <button id="tab-ads" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="page-ads" data-tab="ads" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9l13-4v14L4 15zM4 9H2v6h2M6 16l2 5h3l-2-4M21 9v6"/></svg><span>广告</span></button>
-    <button id="tab-review" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="page-review" data-tab="review" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14v16H5zM8 8h8M8 12h8M8 16h5"/></svg><span>复核</span></button>
+    <button id="tab-stats" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="page-stats" data-tab="stats" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M2 20h20"/></svg><span>广告检测</span></button>
     <button id="tab-users" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="page-users" data-tab="users" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="8" r="4"/><path d="M3 21v-2a7 7 0 0 1 10-6"/><circle cx="17" cy="17" r="4"/><path d="M20 20l2 2"/></svg><span>用户</span></button>
     <button id="tab-notice" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="page-notice" data-tab="notice" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10v4h3l5 4V6l-5 4z"/><path d="M16 9a4 4 0 0 1 0 6M19 6a8 8 0 0 1 0 12"/></svg><span>通知</span></button>
   </div></nav>
@@ -1626,7 +1616,7 @@ function renderMiniAppHtml() {
   (function () {
     'use strict';
     var tg = window.Telegram && window.Telegram.WebApp;
-    var state = { active: 'groups', primaryOwner: false, authenticated: false, loaded: {}, busy: new Set(), generation: {}, groups: [], blacklistPage: 1, blacklistQuery: '', adsPage: 1, adsDrill: '', adsDrillQuery: '', queriedUser: '', searchPage: 1, searchQuery: '', reviewPage: 1, reviewFilter: 'pending', reviewSeq: 0, toastTimer: null };
+    var state = { active: 'groups', primaryOwner: false, authenticated: false, loaded: {}, busy: new Set(), generation: {}, groups: [], blacklistPage: 1, blacklistQuery: '', queriedUser: '', searchPage: 1, searchQuery: '', toastTimer: null };
     var $ = function (id) { return document.getElementById(id); };
     function element(tag, className, content) { var el = document.createElement(tag); if (className) el.className = className; if (content !== undefined && content !== null) el.textContent = String(content); return el; }
     function text(value, fallback) { return value === undefined || value === null || value === '' ? (fallback || '—') : String(value); }
@@ -1641,7 +1631,6 @@ function renderMiniAppHtml() {
     function detailList(pairs) { var dl = element('dl', 'detail-grid'); pairs.forEach(function (pair) { dl.append(element('dt', '', pair[0]), element('dd', pair[2] ? 'mono' : '', pair[1])); }); return dl; }
     // 让一个已有元素（数字卡、名单行、检索结果）可点：鼠标、触屏、键盘 Enter / 空格都能触发。
     function clickable(el, label, action) { el.classList.add('clickable'); el.tabIndex = 0; el.setAttribute('role', 'button'); el.setAttribute('aria-label', label); function run() { Promise.resolve(action()).catch(function (err) { toast(err.message || '操作失败，请稍后重试。', 'error'); }); } el.addEventListener('click', run); el.addEventListener('keydown', function (event) { if (event.key !== 'Enter' && event.key !== ' ') return; event.preventDefault(); run(); }); return el; }
-    function jumpTo(target) { if (!target) return; target.scrollIntoView({ behavior: 'smooth', block: 'start' }); target.focus({ preventScroll: true }); }
     function begin(key) { state.generation[key] = (state.generation[key] || 0) + 1; return state.generation[key]; }
     function current(key, seq) { return state.authenticated && state.generation[key] === seq; }
     function setFormBusy(form, busy) { Array.from(form.elements).forEach(function (el) { el.disabled = busy; }); }
@@ -1655,7 +1644,7 @@ function renderMiniAppHtml() {
     function expireSession(message) { state.authenticated = false; document.querySelectorAll('dialog[open]').forEach(closeDialog); authMessage('连接已失效', message || '请从机器人的菜单重新打开群务台。', false); }
     async function api(action, params) {
       if (!tg || !tg.initData) throw new Error('请从 Telegram 机器人菜单打开群务台。');
-      var isWrite = /\/(?:add|remove|leave|unban|ignore)$/.test(action); var controller = new AbortController(); var timeout = setTimeout(function () { controller.abort(); }, isWrite ? 60000 : 25000);
+      var isWrite = /\/(?:add|remove|leave|unban)$/.test(action); var controller = new AbortController(); var timeout = setTimeout(function () { controller.abort(); }, isWrite ? 60000 : 25000);
       try {
         var response = await fetch('/app/api/' + action, { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'same-origin', body: JSON.stringify(Object.assign({}, params || {}, { initData: tg.initData })), signal: controller.signal });
         var result; try { result = await response.json(); } catch (_) { throw new Error('服务暂时无法响应，请稍后重试。'); }
@@ -1691,15 +1680,13 @@ function renderMiniAppHtml() {
       });
     }
     async function loadGroups() { var seq = begin('groups'); loading($('groups-content'), '正在读取群组…'); try { var data = await api('groups/list'); if (!current('groups', seq)) return; renderGroups(Array.isArray(data) ? data : data && data.groups); state.loaded.groups = true; } catch (err) { if (err.auth || !current('groups', seq)) return; empty($('groups-content'), '群组加载失败', err.message, loadGroups); } }
-    // 群组详情（批次 3）：卡片里点「查看详情」展开，再点收起。机器人权限 + 演练 + 两份流水，每条流水点开查用户。
-    var JOIN_VERDICT = { ban: ['判为广告', 'danger'], observe: ['历史记录', ''], pass: ['放行', 'accent'], pending: ['历史记录', ''] };
+    // 群组详情：卡片里点「查看详情」展开，再点收起。展示机器人权限与群模式。
     function toggleGroupDetail(button, box, group) { var key = 'group-detail:' + group.chatId; if (button.getAttribute('aria-expanded') === 'true') { begin(key); box.replaceChildren(); button.setAttribute('aria-expanded', 'false'); button.textContent = '查看详情'; return; } button.setAttribute('aria-expanded', 'true'); button.textContent = '收起详情'; return loadGroupDetail(box, group); }
     async function loadGroupDetail(box, group) {
       var key = 'group-detail:' + group.chatId; var seq = begin(key); loading(box, '正在读取群组详情…');
       try { var data = await api('groups/detail', { chatId: String(group.chatId) }); if (!current(key, seq)) return; renderGroupDetail(box, data || {}); }
       catch (err) { if (err.auth || !current(key, seq)) return; empty(box, '群组详情读取失败', err.message, function () { return loadGroupDetail(box, group); }); }
     }
-    function detailRows(title, rows, emptyText, describe) { var section = element('section', 'detail-section'); var head = element('div', 'card-heading'); head.append(element('h4', 'detail-title', title), element('span', 'counter', count(rows.length) + ' 条')); section.append(head); if (!rows.length) { section.append(element('p', 'subtle', emptyText)); return section; } var list = element('div', 'result-list'); rows.forEach(function (r) { var d = describe(r); var item = element('div', 'result-item'); var who = element('div', 'result-who', '用户 ' + text(r.userId) + ' · ' + date(r.createdAt)); if (d.badge) who.append(' ', element('span', 'badge ' + (d.badge[1] || ''), d.badge[0])); item.append(who, element('div', 'result-text', d.text)); clickable(item, '查询用户 ' + text(r.userId), function () { return openUser(r.userId); }); list.append(item); }); section.append(list); return section; }
     function renderGroupDetail(box, data) {
       box.replaceChildren(); var bot = data.bot || {};
       var perm = element('section', 'detail-section'); perm.append(element('h4', 'detail-title', '机器人权限'));
@@ -1707,13 +1694,9 @@ function renderMiniAppHtml() {
       perm.append(element('p', bot.ok ? 'subtle' : 'dialog-warning', (bot.ok ? '✅ ' : '⚠️ ') + statusLabel + (bot.ok ? '，可以正常封禁' : '，无法执行封禁') + (bot.reason ? '（' + bot.reason + '）' : '')));
       if (Array.isArray(bot.permissions) && bot.permissions.length) { var badges = element('div', 'reason-list'); bot.permissions.forEach(function (p) { badges.append(element('span', 'badge ' + (p.on ? 'accent' : (p.key === 'can_restrict_members' ? 'danger' : '')), (p.on ? '✓ ' : '✗ ') + text(p.label))); }); perm.append(badges); }
       var modeSec = element('section', 'detail-section'); modeSec.append(element('h4', 'detail-title', '群模式'));
-      if (data.mode === 'independent') { var ls = data.localSettings || {}; modeSec.append(ls.error ? element('p', 'dialog-warning', '独立群，本群设置读取失败') : detailList([['模式', '独立（全局黑名单不生效，群主自治）'], ['自动检测', ls.detect === false ? '已关闭' : '开启'], ['处置方式', ls.action === 'mute' ? '禁言' : '踢出'], ['本群黑名单', count(ls.banCount) + ' 人'], ['本群白名单', Array.isArray(ls.whitelist) && ls.whitelist.length ? ls.whitelist.join('、') : '（空）']])); }
+      if (data.mode === 'independent') { var ls = data.localSettings || {}; modeSec.append(ls.error ? element('p', 'dialog-warning', '独立群，本群设置读取失败') : detailList([['模式', '独立（全局黑名单不生效，群主自治）'], ['本群黑名单', count(ls.banCount) + ' 人']])); }
       else modeSec.append(detailList([['模式', '全局（默认）']]));
-      var st = data.dryRunStats || {}; var dry = element('section', 'detail-section'); dry.append(element('h4', 'detail-title', '演练模式'));
-      dry.append(detailList([['开关', data.dryRun ? '已开启（只记录不处置）' : '未开启'], ['演练命中', count(st.total) + ' 条（近 24 小时 ' + count(st.today) + '）'], ['误报撤销 / 历史处置', count(st.fp) + ' / ' + count(st.done)], ['误报最低分', st.lowestFp === null || st.lowestFp === undefined ? '—' : text(st.lowestFp)]]));
-      box.append(perm, modeSec, dry,
-        detailRows('近期演练流水', Array.isArray(data.dryrunLog) ? data.dryrunLog : [], '这个群还没有演练记录。', function (r) { var reasons = (r.reasons || []).join('、'); return { badge: DRY_STATUS[r.status] || DRY_STATUS.open, text: '诊断分 ' + text(r.score) + ' · ' + text(r.layer) + (reasons ? '\n' + reasons : '') }; }),
-        detailRows('入群检查流水', Array.isArray(data.joinChecks) ? data.joinChecks : [], '这个群还没有入群检查记录。', function (r) { var reasons = (r.reasons || []).join('、'); return { badge: JOIN_VERDICT[r.verdict] || [text(r.verdict), ''], text: '诊断分 ' + text(r.score) + ' · ' + text(r.layer) + (reasons ? '\n' + reasons : '') }; }));
+      box.append(perm, modeSec);
     }
     async function mutateGroup(button, group, action) {
       if (!state.primaryOwner) return toast('群组变更由第一主人操作。', 'error');
@@ -1790,84 +1773,6 @@ function renderMiniAppHtml() {
       pager($('blacklist-pager'), data, function (page) { return loadBlacklist(page); });
     }
     async function unban(button, record) { var confirmed = await confirmAction({ title: '解除此用户的封禁？', description: '从黑名单移除该用户，并尝试解除各治理群组中的封禁。', object: '用户 ID ' + text(record.id), warning: '部分群组可能因权限或网络原因未能完成解封。', label: '确认解封', danger: true }); if (!confirmed) return false; var completed = false; await actionButton(button, 'unban:' + record.id, async function () { var data = await api('blacklist/unban', { userId: String(record.id) }); completed = true; var results = data && Array.isArray(data.results) ? data.results : []; var failed = results.filter(function (row) { return !row.ok; }); var removed = data && data.removed === false ? '用户未从黑名单移除。' : '已移除黑名单记录。'; toast(data && data.message ? data.message : removed + (results.length ? ' 群组解封 ' + (results.length - failed.length) + '/' + results.length + ' 成功。' : ''), failed.length || data && data.complete === false ? 'error' : 'success'); if (failed.length) { await showResult({ title: '部分群组未能解封', description: failed.map(function (row) { return text(row.groupId) + '：' + text(row.error, '操作未完成'); }).join('\n'), object: '用户 ID ' + text(record.id) }); } state.loaded.blacklist = false; state.loaded.users = false; if (state.active === 'blacklist') await loadBlacklist(state.blacklistPage); }); return completed; }
-    async function loadAdsSummary() { var seq = begin('ads-summary'); loading($('ads-summary'), '正在读取广告概况…'); try { var data = await api('ads/summary'); if (!current('ads-summary', seq)) return; renderAdsSummary(data || {}); } catch (err) { if (err.auth || !current('ads-summary', seq)) return; empty($('ads-summary'), '概况加载失败', err.message, loadAdsSummary); } }
-    function renderAdsSummary(data) { var container = $('ads-summary'); container.replaceChildren(); var counts = data.counts || {}; var config = data.config || {}; var grid = element('div', 'stat-grid'); [['指纹', counts.fingerprints, 'fingerprints'], ['广告样本', counts.samples, 'samples'], ['处罚记录', counts.pending]].forEach(function (pair, i) { var stat = element('div', 'stat' + (i === 2 ? ' emphasis' : '')); stat.append(element('div', 'stat-value', count(pair[1])), element('div', 'stat-label', pair[0])); if (i === 2) clickable(stat, '处罚记录 ' + count(pair[1]) + ' 条，点击跳到处罚记录', function () { jumpTo($('ads-pending-label')); }); else { stat.setAttribute('data-drill', pair[2]); clickable(stat, pair[0] + ' ' + count(pair[1]) + '，点击展开明细', function () { return toggleAdsDrill(pair[2]); }); } grid.append(stat); }); var links = element('div', 'drill-links'); ['llm', 'dryrun', 'whitelist', 'exempt'].forEach(function (key) { var b = makeButton(ADS_DRILL[key].label, 'small', function () { return toggleAdsDrill(key); }); b.setAttribute('data-drill', key); links.append(b); }); var card = element('div', 'card'); var row = element('div', 'config-row'); [['自动判定', text(config.decisionPolicy, '独立位置 6 + 3')], ['AI 识别', config.aiEnabled === true ? '已启用' : config.aiEnabled === false ? '未启用' : '—'], ['AI 日额度', displayValue(config.llmDaily)]].forEach(function (pair) { var span = element('span', '', pair[0]); span.append(element('strong', '', pair[1])); row.append(span); }); card.append(row); if (data.visionModel) card.append(element('div', 'subtle', '图像识别 · ' + text(data.visionModel))); card.append(links); container.append(grid, card); syncAdsDrill(); }
-    // 广告页下钻（批次 2）：概况里的数字 / 入口点开，在 #ads-drill 里列明细；再点同一个收起。
-    // 一次只展开一个；原文（指纹值、样本、原因）一律 textContent，不渲染成链接。
-    var ADS_DRILL = {
-      fingerprints: { label: '指纹', action: 'ads/fingerprints', search: true, render: renderDrillFingerprints },
-      samples: { label: '广告样本', action: 'ads/samples', render: renderDrillSamples },
-      llm: { label: 'AI 今日用量', action: 'ads/llm', render: renderDrillLLM },
-      dryrun: { label: '演练流水', action: 'ads/dryrun', render: renderDrillDryRun },
-      whitelist: { label: '白名单', action: 'ads/whitelist', render: renderDrillWhitelist },
-      exempt: { label: '豁免词', action: 'ads/exempt-keywords', render: renderDrillExempt }
-    };
-    function syncAdsDrill() { document.querySelectorAll('#ads-summary [data-drill]').forEach(function (el) { var on = el.getAttribute('data-drill') === state.adsDrill; el.setAttribute('aria-expanded', on ? 'true' : 'false'); el.classList.toggle('active', on); }); }
-    function toggleAdsDrill(key) { var box = $('ads-drill'); if (state.adsDrill === key) { state.adsDrill = ''; begin('ads-drill'); box.replaceChildren(); syncAdsDrill(); return; } state.adsDrill = key; state.adsDrillQuery = ''; syncAdsDrill(); return loadAdsDrill(1); }
-    async function loadAdsDrill(page) {
-      var key = state.adsDrill; var def = ADS_DRILL[key]; if (!def) return; var box = $('ads-drill'); var seq = begin('ads-drill'); box.replaceChildren();
-      var head = element('div', 'toolbar'); head.append(element('h2', 'section-label', def.label + '明细')); var counter = element('span', 'counter'); head.append(counter); box.append(head);
-      if (def.search) { var form = element('form', 'search-form'); var input = element('input', 'input'); input.type = 'search'; input.maxLength = 100; input.placeholder = '按指纹内容搜索'; input.value = state.adsDrillQuery; input.setAttribute('aria-label', '搜索指纹'); var go = element('button', 'button primary', '搜索'); go.type = 'submit'; form.append(input, go); form.addEventListener('submit', function (event) { event.preventDefault(); state.adsDrillQuery = input.value.trim(); loadAdsDrill(1); }); box.append(form); }
-      var list = element('div', 'list-grid'); var pagerBox = element('div'); box.append(list, pagerBox); loading(list, '正在读取' + def.label + '…');
-      try { var data = await api(def.action, { page: page, query: state.adsDrillQuery }); if (!current('ads-drill', seq)) return; data = data || {}; list.replaceChildren(); if (data.total !== undefined) counter.textContent = count(data.total) + ' 条'; def.render(list, data); if (Array.isArray(data.items) && !data.items.length) { var hole = element('div'); list.append(hole); empty(hole, '暂无' + def.label + '记录', state.adsDrillQuery ? '没有匹配的内容，换个关键词试试。' : '有数据后会显示在这里。'); } if (data.totalPages) pager(pagerBox, data, function (p) { return loadAdsDrill(p); }); }
-      catch (err) { if (err.auth || !current('ads-drill', seq)) return; empty(list, def.label + '读取失败', err.message, function () { return loadAdsDrill(page); }); }
-    }
-    function drillCard(title, subtitle, badge, badgeClass) { var card = element('article', 'card'); var head = element('div', 'card-heading'); var id = element('div'); id.append(element('h3', 'card-title', title)); if (subtitle) id.append(element('div', 'card-subtitle mono', subtitle)); head.append(id); if (badge) head.append(element('span', 'badge ' + (badgeClass || ''), badge)); card.append(head); return card; }
-    function reasonBadges(reasons) { var box = element('div', 'reason-list'); (Array.isArray(reasons) ? reasons : []).forEach(function (r) { box.append(element('span', 'badge warning', displayValue(r))); }); return box.childNodes.length ? box : null; }
-    function personTitle(r) { return text(r.name, r.username ? '@' + r.username : '用户 ' + text(r.userId)); }
-    function personSub(r) { return (r.username && r.name ? '@' + r.username + ' · ' : '') + 'ID ' + text(r.userId); }
-    var FP_SOURCE = { seed: '内置', auto: '自动学习', manual: '手动' };
-    function renderDrillFingerprints(list, data) { (data.items || []).forEach(function (r) { var card = drillCard(text(r.value), text(r.type), FP_SOURCE[r.source] || text(r.source, '未知来源'), r.source === 'seed' ? '' : 'accent'); card.append(detailList([['权重', text(r.weight)], ['命中', count(r.matchCount)], ['误报', count(r.falsePositiveCount)], ['收录时间', date(r.createdAt)]])); list.append(card); }); }
-    var SAMPLE_STATUS = { ready: ['可用', 'accent'], stale: ['旧模型向量', 'warning'], pending: ['未生成向量', ''] };
-    function renderDrillSamples(list, data) { var c = data.counts || {}; list.append(element('p', 'subtle', '共 ' + count(c.total) + ' 条 · 已生成向量 ' + count(c.ready) + ' · 换模型失效 ' + count(c.stale) + ' · 实际可用 ' + count(c.usable))); (data.items || []).forEach(function (r) { var s = SAMPLE_STATUS[r.status] || ['—', '']; var card = drillCard('样本 #' + text(r.id), text(r.source, '未知来源') + ' · ' + date(r.createdAt), s[0], s[1]); card.append(element('div', 'evidence-text', text(r.text))); list.append(card); }); }
-    var LLM_POOL = { message: '群消息', join: '入群', cron: '定时扫描' };
-    function renderDrillLLM(list, data) { var card = drillCard('第⑥层 AI 判定 · ' + text(data.day), data.enabled ? '已启用' : '未启用（没绑定 Workers AI 或已关闭）', data.broken ? '今日已熔断' : '', data.broken ? 'danger' : ''); var pools = data.pools || {}; var pairs = [['今日已用', count(data.used) + ' / ' + count(data.daily)]]; Object.keys(LLM_POOL).forEach(function (k) { var p = pools[k] || {}; pairs.push([LLM_POOL[k] + '池', count(p.used) + ' / ' + count(p.limit)]); }); pairs.push(['判为广告', count(data.hits)], ['达线封禁', count(data.bans)], ['解析失败', count(data.parseFail)], ['连续失败', count(data.consecFail)]); var cand = data.candidates || {}; pairs.push(['候选池', count(cand.total) + '（已转正 ' + count(cand.promoted) + '）']); card.append(detailList(pairs)); list.append(card); }
-    var DRY_STATUS = { fp: ['主人判误报', 'danger'], done: ['历史已处置', 'accent'], open: ['演练命中', ''] };
-    function renderDrillDryRun(list, data) { (data.items || []).forEach(function (r) { var s = DRY_STATUS[r.status] || DRY_STATUS.open; var card = drillCard('用户 ' + text(r.userId), '#' + text(r.id) + ' · ' + date(r.createdAt), s[0], s[1]); var reasons = reasonBadges(r.reasons); if (reasons) card.append(reasons); card.append(detailList([['所在群组', text(r.chatId), true], ['诊断分', text(r.score)], ['判定层', text(r.layer)]])); clickable(card, '查询用户 ' + text(r.userId), function () { return openUser(r.userId); }); list.append(card); }); }
-    // 白名单（批次 3 追加）：顶部一栏可一次加多个 TGID；每人卡片可「移出白名单」。卡片本身点开查用户，按钮不冒泡到卡片。
-    function renderDrillWhitelist(list, data) {
-      var form = element('form', 'search-form whitelist-add'); var input = element('input', 'input'); input.type = 'text'; input.inputMode = 'numeric'; input.maxLength = 1100; input.placeholder = '输入 TGID，多个用空格或逗号隔开'; input.setAttribute('aria-label', '要加入白名单的 TGID'); var go = element('button', 'button primary', '加入白名单'); go.type = 'submit'; form.append(input, go);
-      form.addEventListener('submit', function (event) { event.preventDefault(); addWhitelist(go, input.value).catch(function (err) { toast(err.message || '操作失败，请稍后重试。', 'error'); }); }); list.append(form);
-      (data.items || []).forEach(function (r) { var card = drillCard(personTitle(r), personSub(r), '白名单', 'accent'); card.append(detailList([['备注', text(r.note)], ['操作人', text(r.by), true], ['加入时间', date(r.at)]])); var actions = element('div', 'card-actions'); var remove = makeButton('移出白名单', 'small danger', function (button) { return removeWhitelist(button, r.userId, personTitle(r), function () { return loadAdsDrill(data.page || 1); }); }); stopBubble(remove); actions.append(remove); card.append(actions); clickable(card, '查询用户 ' + text(r.userId), function () { return openUser(r.userId); }); list.append(card); });
-    }
-    function renderDrillExempt(list, data) {
-      var categories = Array.isArray(data.categories) ? data.categories : [];
-      var intro = element('p', 'form-hint', '共 ' + count(data.total) + ' 个豁免词，' + categories.length + ' 类。' + text(data.note, ''));
-      list.append(intro);
-      categories.forEach(function(cat) {
-        var card = element('article', 'card');
-        var head = element('div', 'card-heading');
-        head.append(element('h3', 'card-title', cat.name), element('span', 'badge', cat.words.length + ' 个'));
-        card.append(head);
-        var wordList = element('div', 'evidence-text');
-        wordList.textContent = cat.words.join('、');
-        card.append(wordList);
-        list.append(card);
-      });
-    }
-    function stopBubble(el) { el.addEventListener('click', function (event) { event.stopPropagation(); }); el.addEventListener('keydown', function (event) { event.stopPropagation(); }); return el; }
-    async function addWhitelist(button, raw, after) {
-      var ids = String(raw || '').match(/\d+/g) || []; if (!ids.length) { toast('请输入至少一个纯数字 TGID。', 'error'); return false; }
-      var confirmed = await confirmAction({ title: '加入白名单？', description: '加入后这些人入群不查、发消息不判、封禁一律拒绝。', object: ids.slice(0, 20).join('、') + (ids.length > 20 ? ' …共 ' + ids.length + ' 个' : ''), warning: '已在黑名单的人不会因此解封，要放出来需另外解封。', label: '确认加入' });
-      if (!confirmed) return false; var done = false;
-      await actionButton(button, 'wl-add', async function () { var result = await api('ads/whitelist/add', { userIds: ids.join(' ') }); done = true; toast(result && result.message ? result.message : '已加入白名单。', result && result.complete === false ? 'error' : 'success'); if (after) await after(); else if (state.adsDrill === 'whitelist') await loadAdsDrill(1); });
-      return done;
-    }
-    async function removeWhitelist(button, userId, label, after) {
-      var confirmed = await confirmAction({ title: '移出白名单？', description: '移出后恢复广告检测：入群检查、发言判定、封禁都照常进行。', object: text(label) + '\nID ' + text(userId), label: '确认移出', danger: true });
-      if (!confirmed) return false; var done = false;
-      await actionButton(button, 'wl-del:' + userId, async function () { var result = await api('ads/whitelist/remove', { userId: String(userId) }); done = true; toast(result && result.message ? result.message : '已移出白名单。', 'success'); if (after) await after(); });
-      return done;
-    }
-    async function loadAdsPending(page) { state.adsPage = Math.max(1, Number(page) || 1); var seq = begin('ads-pending'); loading($('ads-content'), '正在读取处罚记录…'); $('ads-pager').replaceChildren(); $('ads-count').textContent = ''; try { var data = await api('ads/pending', { page: state.adsPage }); if (!current('ads-pending', seq)) return; data = data || {}; state.adsPage = Number(data.page) || state.adsPage; if (state.adsPage > Math.max(1, Number(data.totalPages) || 1)) return loadAdsPending(Math.max(1, Number(data.totalPages) || 1)); renderAdsPending(data); state.loaded.ads = true; } catch (err) { if (err.auth || !current('ads-pending', seq)) return; empty($('ads-content'), '处罚记录加载失败', err.message, function () { return loadAdsPending(state.adsPage); }); } }
-    async function loadAds() { await Promise.allSettled([loadAdsSummary(), loadAdsPending(state.adsPage)]); }
-    function renderAdsPending(data) {
-      var container = $('ads-content'); container.replaceChildren(); var items = Array.isArray(data.items) ? data.items : []; $('ads-count').textContent = count(data.total === undefined ? items.length : data.total) + ' 条记录'; if (!items.length) empty(container, '暂无处罚记录', '已执行处罚的记录会显示在这里，误判时才需要撤销。');
-      items.forEach(function (record) { var snapshot = record.snapshot || {}; var card = element('article', 'card'); var head = element('div', 'card-heading'); var identity = element('div'); identity.append(element('h3', 'card-title', text(snapshot.name, '用户 ' + text(record.userId))), element('div', 'card-subtitle mono', 'ID ' + text(record.userId) + ' · #' + text(record.seq))); var score = element('div', 'score', text(record.score)); score.append(element('small', '', '广告评分')); head.append(identity, score); card.append(head); var reasons = element('div', 'reason-list'); (Array.isArray(record.reasons) ? record.reasons : record.reasons ? [record.reasons] : []).forEach(function (reason) { reasons.append(element('span', 'badge warning', displayValue(reason))); }); if (reasons.childNodes.length) card.append(reasons); card.append(detailList([['所在群组', text(record.chatId), true], ['记录时间', date(record.createdAt)]])); var evidence = element('details', 'evidence'); evidence.append(element('summary', '', '查看识别时的资料与内容')); var pieces = []; if (snapshot.username) pieces.push('用户名：' + (String(snapshot.username).startsWith('@') ? snapshot.username : '@' + snapshot.username)); if (snapshot.bio) pieces.push('简介：' + displayValue(snapshot.bio)); if (snapshot.text) pieces.push('内容：' + displayValue(snapshot.text)); evidence.append(element('div', 'evidence-text', pieces.length ? pieces.join('\n\n') : '该记录暂无文字快照。')); card.append(evidence); var actions = element('div', 'card-actions'); actions.append(makeButton('查询用户', 'small', function () { return openUser(record.userId); }), makeButton('标为误报', 'small', function (button) { return ignoreAd(button, record); })); card.append(actions); container.append(card); });
-      pager($('ads-pager'), data, function (page) { return loadAdsPending(page); });
-    }
-    async function ignoreAd(button, record) { var confirmed = await confirmAction({ title: '将这条记录标为误报？', description: '撤销这次广告判定及其相关学习与处罚，具体结果会在处理后显示。', object: '记录 #' + text(record.seq) + '\n用户 ID ' + text(record.userId), label: '确认误报' }); if (!confirmed) return; await actionButton(button, 'ignore:' + record.seq, async function () { var result = await api('ads/ignore', { seq: record.seq }); var message = result && result.message ? result.message : '已标为误报，并完成相关记录处理。'; toast(message, result && result.complete === false ? 'error' : 'success'); var rollback = result && (result.rollback || result.results || result); if (rollback) await showResult({ title: '误报处理结果', description: formatRollback(rollback), object: '记录 #' + text(record.seq) }); state.loaded.blacklist = false; state.loaded.users = false; await loadAds(); }); }
-    function formatRollback(result) { if (Array.isArray(result)) return result.map(function (row) { var label = row.label || row.groupId || row.chatId || '处理项目'; var ok = row.ok === true || row.complete === true; var status = ok ? '已完成' : text(row.error || row.message, '未完成'); if (row.unmuted !== undefined || row.unbanned !== undefined) status += '（解除禁言' + (row.unmuted ? '成功' : '未完成') + '，解封' + (row.unbanned ? '成功' : '未完成') + '）'; if (row.affected !== undefined || row.removed !== undefined) status += ' · 已处理 ' + count(row.affected === undefined ? row.removed : row.affected) + ' 条'; return label + '：' + status; }).join('\n'); var labels = { removed: '已移除', blacklistRemoved: '移除黑名单', samplesRemoved: '移除样本', fingerprintsRemoved: '移除指纹', unbanned: '解除封禁', unbanResults: '群组解封', profileReset: '重置判定', learningRemoved: '撤销学习', error: '未完成原因', snapshotProcessed: '关闭复核记录', corrections: '撤销学习', falsePositiveRecorded: '记录误报' }; return Object.keys(labels).filter(function (key) { return result && result[key] !== undefined; }).map(function (key) { var v = result[key]; return labels[key] + '：' + (typeof v === 'boolean' ? (v ? '已完成' : '未完成') : Array.isArray(v) ? '\n' + formatRollback(v) : displayValue(v)); }).join('\n') || text(result && result.message, '处理结果已更新。'); }
     function userEmpty() { empty($('users-content'), '按 ID 查看一个用户', '可查看已保存的资料、黑名单状态和处理时间线。'); }
     // 发言检索（/search）：跨全部治理群组。三种查询类型由后端 classifySearchQuery 判定，
     // 前端不做二次猜测 —— 纯数字 / 带 @ / 其余关键词，两条入口同一套规则。
@@ -1955,8 +1860,8 @@ function renderMiniAppHtml() {
       return box;
     }
     function renderUser(data, requestedId) {
-      var container = $('users-content'); container.replaceChildren(); var id = text(data.userId, requestedId); container.append(renderVerdict(data, id)); var profile = data.profile || {}; var card = element('article', 'card'); var head = element('div', 'profile-top'); var name = text(profile.name || [profile.first_name, profile.last_name].filter(Boolean).join(' '), '用户 ' + id); var info = element('div', 'profile-info'); info.append(element('h2', '', name), element('div', 'mono muted', 'ID ' + id)); if (profile.username) info.append(element('div', 'card-subtitle', (String(profile.username).startsWith('@') ? '' : '@') + profile.username)); head.append(element('div', 'avatar', Array.from(name)[0]), info); card.append(head); var badges = element('div', 'profile-badges'); badges.append(element('span', 'badge ' + (data.blacklist ? 'danger' : 'accent'), data.blacklist ? '黑名单中' : '未列入黑名单')); if (!data.profile) badges.append(element('span', 'badge', '暂无保存的资料')); if (data.whitelist) badges.append(element('span', 'badge accent', '白名单中')); card.append(badges); var wlActions = element('div', 'card-actions'); var refresh = function () { state.loaded.ads = false; if (state.active === 'users' && state.queriedUser === id) return queryUser(id); }; wlActions.append(data.whitelist ? makeButton('移出白名单', 'small danger', function (button) { return removeWhitelist(button, id, name, refresh); }) : makeButton('加入白名单', 'small', function (button) { return addWhitelist(button, id, refresh); })); if (data.whitelist) wlActions.append(element('span', 'subtle', '加入于 ' + date(data.whitelist.at) + (data.whitelist.note ? ' · ' + data.whitelist.note : ''))); card.append(wlActions); var speech = data.speech || {}; var stats = element('div', 'speech-stats'); [['发言记录', count(speech.count)], ['首次发言', date(speech.first, true)], ['最近发言', date(speech.last, true)]].forEach(function (pair) { var cell = element('div'); cell.append(element('span', '', pair[0]), element('strong', '', pair[1])); stats.append(cell); }); card.append(stats); container.append(card);
-      var errors = data.errors || {}; if (Object.keys(errors).length) { var labels = { profile: '用户资料', blacklist: '黑名单状态', groupBans: '本群黑名单', whitelist: '白名单状态', events: '处理时间线', cases: '处罚记录', speech: '发言统计' }; var notice = element('div', 'notice'); notice.append(element('div', '', '部分记录暂时无法读取')); Object.keys(errors).forEach(function (key) { if (errors[key]) notice.append(element('div', '', (labels[key] || '记录') + '：' + text(errors[key]))); }); notice.append(makeButton('重新查询', 'small quiet', function () { return queryUser(id); })); container.append(notice); if (errors.blacklist) badges.firstChild.textContent = '黑名单状态暂时未知'; }
+      var container = $('users-content'); container.replaceChildren(); var id = text(data.userId, requestedId); container.append(renderVerdict(data, id)); var profile = data.profile || {}; var card = element('article', 'card'); var head = element('div', 'profile-top'); var name = text(profile.name || [profile.first_name, profile.last_name].filter(Boolean).join(' '), '用户 ' + id); var info = element('div', 'profile-info'); info.append(element('h2', '', name), element('div', 'mono muted', 'ID ' + id)); if (profile.username) info.append(element('div', 'card-subtitle', (String(profile.username).startsWith('@') ? '' : '@') + profile.username)); head.append(element('div', 'avatar', Array.from(name)[0]), info); card.append(head); var badges = element('div', 'profile-badges'); badges.append(element('span', 'badge ' + (data.blacklist ? 'danger' : 'accent'), data.blacklist ? '黑名单中' : '未列入黑名单')); if (!data.profile) badges.append(element('span', 'badge', '暂无保存的资料')); card.append(badges); var speech = data.speech || {}; var stats = element('div', 'speech-stats'); [['发言记录', count(speech.count)], ['首次发言', date(speech.first, true)], ['最近发言', date(speech.last, true)]].forEach(function (pair) { var cell = element('div'); cell.append(element('span', '', pair[0]), element('strong', '', pair[1])); stats.append(cell); }); card.append(stats); container.append(card);
+      var errors = data.errors || {}; if (Object.keys(errors).length) { var labels = { profile: '用户资料', blacklist: '黑名单状态', groupBans: '本群黑名单', events: '处理时间线', cases: '处罚记录', speech: '发言统计' }; var notice = element('div', 'notice'); notice.append(element('div', '', '部分记录暂时无法读取')); Object.keys(errors).forEach(function (key) { if (errors[key]) notice.append(element('div', '', (labels[key] || '记录') + '：' + text(errors[key]))); }); notice.append(makeButton('重新查询', 'small quiet', function () { return queryUser(id); })); container.append(notice); if (errors.blacklist) badges.firstChild.textContent = '黑名单状态暂时未知'; }
       if (data.blacklist) { var black = data.blacklist; var blackCard = element('article', 'card'); blackCard.append(element('h2', 'section-label', '黑名单记录'), detailList([['原因', text(black.reason)], ['备注', text(black.note)], ['操作人', text(black.by), true], ['记录时间', date(black.at || black.created_at)]])); var actions = element('div', 'card-actions'); actions.append(makeButton('解除封禁', 'small danger', async function (button) { var completed = await unban(button, Object.assign({}, black, { id: id })); if (completed && state.active === 'users' && state.queriedUser === id) await queryUser(id); })); blackCard.append(actions); container.append(blackCard); }
       var groupBans = Array.isArray(data.groupBans) ? data.groupBans : []; if (groupBans.length) { var gbCard = element('article', 'card'); var gbHead = element('div', 'card-heading'); gbHead.append(element('h2', 'section-label', '群级封禁记录'), element('span', 'counter', count(groupBans.length) + ' 条')); gbCard.append(gbHead); groupBans.forEach(function (b) { gbCard.append(detailList([['群组', text(b.chatId) + (b.independent ? '（独立群）' : '（全局群，本群记录仍生效）'), true], ['原因', text(b.reason)], ['备注', text(b.note)], ['记录时间', date(b.at)]])); }); gbCard.append(element('p', 'subtle', '本群记录由该群管理员在该群发 /unban 解除。')); container.append(gbCard); }
       var cases = Array.isArray(data.cases) ? data.cases : []; var events = Array.isArray(data.events) ? data.events : []; renderTimeline(container, '处罚记录', cases, true); renderTimeline(container, '处理时间线', events, false);
@@ -1987,56 +1892,7 @@ function renderMiniAppHtml() {
       try { var data = await api('ads/adstats'); if (!current('adstats', seq)) return; var box = element('div'); var pre = element('pre', 'evidence-text'); pre.style.whiteSpace = 'pre-wrap'; pre.textContent = text(data && data.text, '暂无统计'); box.append(pre); put('adstats-content', box); }
       catch (err) { if (err.auth || !current('adstats', seq)) return; empty($('adstats-content'), '统计读取失败', err.message, loadAdStats); }
     }
-    async function loadReview(page) {
-      state.reviewPage = Math.max(1, Number(page) || 1); state.reviewFilter = $('review-filter').value;
-      var seq = begin('review'); loading($('review-content'), '正在读取复核记录…'); $('review-pager').replaceChildren(); $('review-count').textContent = '';
-      try { var data = await api('review/list', { page: state.reviewPage, filter: state.reviewFilter }); if (!current('review', seq)) return; data = data || {}; state.reviewPage = Number(data.page) || state.reviewPage; renderReviewList(data); state.loaded.review = true; }
-      catch (err) { if (err.auth || !current('review', seq)) return; empty($('review-content'), '复核记录读取失败', err.message, function () { return loadReview(state.reviewPage); }); }
-    }
-    function renderReviewList(data) {
-      var container = $('review-content'); container.replaceChildren(); var items = Array.isArray(data.items) ? data.items : [];
-      $('review-count').textContent = count(data.total) + ' 条' + (data.users ? ' · ' + count(data.users) + ' 个用户' : '');
-      if (data.paused) container.append(element('p', 'form-hint', '新增待核与提醒已暂停；已有记录核验与人工处理继续。'));
-      if (!items.length) { empty(container, '暂无复核记录', '当前筛选条件下没有需要处理的现场。'); return; }
-      items.forEach(function (row) {
-        var card = element('article', 'card'); var head = element('div', 'card-heading'); var identity = element('div');
-        identity.append(element('h3', 'card-title', '#' + text(row.seq) + ' ' + text(row.name, '用户 ' + text(row.userId))), element('div', 'card-subtitle mono', 'ID ' + text(row.userId) + ' · 群 ' + text(row.chatId)));
-        head.append(identity, element('span', 'badge', text(row.statusText, row.status))); card.append(head);
-        if (row.text) card.append(element('div', 'evidence-text', row.text));
-        var actions = element('div', 'card-actions'); actions.append(makeButton('查看并处理', 'small primary', function () { return openReview(row.seq); })); card.append(actions);
-        clickable(card, '查看复核记录 #' + text(row.seq), function () { return openReview(row.seq); }); container.append(card);
-      });
-      pager($('review-pager'), data, function (page) { return loadReview(page); });
-    }
-    async function openReview(seq) {
-      state.reviewSeq = Number(seq) || 0; loading($('review-detail'), '正在读取复核现场…');
-      try { var data = await api('review/detail', { seq: state.reviewSeq }); renderReviewDetail(data || {}); }
-      catch (err) { if (!err.auth) empty($('review-detail'), '复核现场读取失败', err.message, function () { return openReview(seq); }); }
-    }
-    function renderReviewDetail(d) {
-      var box = $('review-detail'); box.replaceChildren(); var card = element('article', 'card');
-      var head = element('div', 'card-heading'); head.append(element('h3', 'card-title', '复核现场 #' + text(d.seq)), element('span', 'badge', text(d.statusText, d.status))); card.append(head);
-      card.append(detailList([['用户', text((d.snapshot && d.snapshot.name) || '未命名') + ' · ' + text(d.userId), true], ['来源群', text(d.chatId), true], ['人工判定', text(d.decision, '未判定')], ['诊断', text(d.diagnostic)]]));
-      if (d.snapshot && d.snapshot.text) card.append(element('div', 'evidence-text', d.snapshot.text));
-      if (d.access && d.access.write && !d.decision) {
-        var selected = Array.isArray(d.reviewSources) ? d.reviewSources : [];
-        var list = element('div', 'card-actions'); (d.sources || []).forEach(function (source) { var on = selected.includes(source.key); list.append(makeButton((on ? '☑ ' : '☐ ') + source.label, 'small', function (button) { return reviewAction('pick', source.key, button); })); }); card.append(list);
-        var actions = element('div', 'card-actions');
-        actions.append(makeButton('确认所选位置是广告', 'small primary', function (button) { return reviewAction('ad', '', button); }), makeButton('确认正常 / 误判', 'small danger', function (button) { return reviewAction('normal', '', button); }), makeButton('自动核验重试', 'small', function (button) { return reviewAction('auto', '', button); }), makeButton('重试处置', 'small', function (button) { return reviewAction('retry', '', button); }));
-        card.append(actions);
-      }
-      var detail = element('details', 'evidence'); detail.append(element('summary', '', '完整现场 JSON')); var pre = element('pre', 'evidence-text'); pre.style.whiteSpace = 'pre-wrap'; pre.textContent = JSON.stringify({ snapshot: d.snapshot, evaluation: d.evaluation, sources: d.sources, message: d.message }, null, 2); detail.append(pre); card.append(detail);
-      box.append(card);
-    }
-    async function reviewAction(action, key, button) {
-      var labels = { pick: '勾选已保存', ad: '广告判定已登记', normal: '正常判定已登记', auto: '已登记自动核验', retry: '已登记重试' };
-      await actionButton(button, 'review:' + action + ':' + state.reviewSeq, async function () {
-        var result = await api('review/action', { seq: state.reviewSeq, action: action, key: key || '' });
-        toast((result && result.message) || labels[action] || '已处理');
-        await openReview(state.reviewSeq); state.loaded.review = false; if (state.active === 'review') await loadReview(state.reviewPage);
-      });
-    }
-    async function navigate(tab, load) { if (!state.authenticated) return; state.active = tab; document.querySelectorAll('[data-tab]').forEach(function (button) { var active = button.dataset.tab === tab; button.setAttribute('aria-selected', String(active)); button.tabIndex = active ? 0 : -1; $('page-' + button.dataset.tab).hidden = !active; }); updateBackButton(); var heading = $('page-' + tab).querySelector('h1'); heading.focus({ preventScroll: true }); window.scrollTo({ top: 0, behavior: 'instant' }); if (load === false) return; if (tab === 'notice') { await loadNotice(); return; } if (tab === 'review') { await loadReview(1); return; } if (state.loaded[tab]) return; if (tab === 'groups') await loadGroups(); else if (tab === 'blacklist') await loadBlacklist(state.blacklistPage); else if (tab === 'ads') await loadAds(); else if (state.queriedUser) await queryUser(state.queriedUser); else userEmpty(); }
+    async function navigate(tab, load) { if (!state.authenticated) return; state.active = tab; document.querySelectorAll('[data-tab]').forEach(function (button) { var active = button.dataset.tab === tab; button.setAttribute('aria-selected', String(active)); button.tabIndex = active ? 0 : -1; $('page-' + button.dataset.tab).hidden = !active; }); updateBackButton(); var heading = $('page-' + tab).querySelector('h1'); heading.focus({ preventScroll: true }); window.scrollTo({ top: 0, behavior: 'instant' }); if (load === false) return; if (tab === 'notice') { await loadNotice(); return; } if (tab === 'stats') { await loadAdStats(); return; } if (state.loaded[tab]) return; if (tab === 'groups') await loadGroups(); else if (tab === 'blacklist') await loadBlacklist(state.blacklistPage); else if (state.queriedUser) await queryUser(state.queriedUser); else userEmpty(); }
     async function bootstrap() {
       if (!tg || !tg.initData) { authMessage('请从 Telegram 打开', '在机器人私聊中打开菜单，点击「群务台」即可进入。', false); return; }
       $('auth-retry').disabled = true; $('auth-spinner').hidden = false; $('auth-title').textContent = '正在连接群务台'; $('auth-text').textContent = '正在确认管理权限…';
@@ -2044,7 +1900,7 @@ function renderMiniAppHtml() {
     }
     $('auth-retry').addEventListener('click', bootstrap);
     document.querySelectorAll('[data-tab]').forEach(function (button) { button.addEventListener('click', function () { navigate(button.dataset.tab).catch(function (err) { toast(err.message, 'error'); }); }); button.addEventListener('keydown', function (event) { var keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End']; if (!keys.includes(event.key)) return; event.preventDefault(); var tabs = Array.from(document.querySelectorAll('[data-tab]')); var index = tabs.indexOf(button); index = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length; tabs[index].focus(); navigate(tabs[index].dataset.tab).catch(function (err) { toast(err.message, 'error'); }); }); });
-    $('refresh').addEventListener('click', function () { actionButton($('refresh'), 'refresh', async function () { if (state.active === 'groups') await loadGroups(); else if (state.active === 'blacklist') await loadBlacklist(state.blacklistPage); else if (state.active === 'ads') await loadAds(); else if (state.active === 'review') await loadReview(state.reviewPage); else if (state.active === 'notice') await loadNotice(); else if (state.queriedUser) await queryUser(state.queriedUser); else userEmpty(); }).catch(function (err) { toast(err.message, 'error'); }); });
+    $('refresh').addEventListener('click', function () { actionButton($('refresh'), 'refresh', async function () { if (state.active === 'groups') await loadGroups(); else if (state.active === 'blacklist') await loadBlacklist(state.blacklistPage); else if (state.active === 'stats') await loadAdStats(); else if (state.active === 'notice') await loadNotice(); else if (state.queriedUser) await queryUser(state.queriedUser); else userEmpty(); }).catch(function (err) { toast(err.message, 'error'); }); });
     $('blacklist-search').addEventListener('submit', function (event) { event.preventDefault(); loadBlacklist(1, $('blacklist-query').value).catch(function (err) { toast(err.message, 'error'); }); });
     $('user-search').addEventListener('submit', function (event) { event.preventDefault(); queryUser($('user-query').value).catch(function (err) { toast(err.message, 'error'); }); });
     $('search-form').addEventListener('submit', function (event) { event.preventDefault(); loadSearch(1, $('search-query').value).catch(function (err) { toast(err.message, 'error'); }); });
@@ -2055,8 +1911,6 @@ function renderMiniAppHtml() {
     $('profile-form').addEventListener('submit', function (event) { event.preventDefault(); loadProfile().catch(function (err) { toast(err.message, 'error'); }); });
     $('job-form').addEventListener('submit', function (event) { event.preventDefault(); loadJob(1).catch(function (err) { toast(err.message, 'error'); }); });
     $('adstats-run').addEventListener('click', function () { actionButton($('adstats-run'), 'adstats', loadAdStats).catch(function (err) { toast(err.message, 'error'); }); });
-    $('review-filter').addEventListener('change', function () { loadReview(1).catch(function (err) { toast(err.message, 'error'); }); });
-    $('review-refresh').addEventListener('click', function () { loadReview(state.reviewPage).catch(function (err) { toast(err.message, 'error'); }); });
     $('add-group').addEventListener('click', function () { if (!state.primaryOwner) return; $('add-form').reset(); showDialog($('add-dialog')); $('add-chat-id').focus(); });
     $('add-cancel').addEventListener('click', function () { if (!state.busy.has('add-group')) closeDialog($('add-dialog')); });
     $('add-form').addEventListener('submit', async function (event) { event.preventDefault(); if (!state.primaryOwner || state.busy.has('add-group')) return; var id = $('add-chat-id').value.trim(); if (!/^-\d{5,20}$/.test(id)) { toast('请输入以负号开头的有效群组 ID。', 'error'); return; } await actionButton($('add-submit'), 'add-group', async function () { setFormBusy($('add-form'), true); try { var result = await api('groups/add', { chatId: id }); closeDialog($('add-dialog')); toast(result && result.message ? result.message : '群组已纳入治理。', result && result.complete === false ? 'error' : 'success'); await loadGroups(); } catch (err) { if (!err.auth) toast(err.message, 'error'); } finally { setFormBusy($('add-form'), false); } }); });
@@ -2482,6 +2336,7 @@ async function handleMiniAppApi(request, env, ctx, url = new URL(request.url)) {
 		// 第一主人也能进杀手后台（主后台「杀手后台」按钮）。身份仍是 primaryOwner：
 		// 范围照样只有杀手群，但操作人显示为第一主人、不抄送给他自己。
 		const killerDispatch = auth.killer || (auth.primaryOwner && KILLER_MINI_APP_ACTIONS.has(action));
+		if (!killerDispatch && MINI_APP_DISABLED_AD_ACTIONS.has(action)) throw new MiniAppError(404, '接口不存在');
 		const data = killerDispatch
 			? await dispatchKillerMiniAppAction(action, body, env, auth, ctx)
 			: await dispatchMiniAppAction(action, body, env, auth, ctx);
@@ -3157,97 +3012,110 @@ async function miniAppUserQuery(env, payload) {
 		gkyError: null,
 		errors
 	};
+	const readyTask = adDetectionReady(env);
 
-	// 资料：fetchAdUserProfile 自带 5 分钟缓存，反复点不会反复拉。
-	try {
-		const profile = await fetchAdUserProfile(userId, {});
-		data.profile = {
-			name: [profile.firstName, profile.lastName].filter(Boolean).join(' '),
-			firstName: String(profile.firstName || ''),
-			lastName: String(profile.lastName || ''),
-			username: String(profile.username || ''),
-			bio: String(profile.bio || ''),
-			bioFetched: profile.bioFetched === true
-		};
-	} catch (error) {
-		errors.profile = '读取失败';
-	}
-
-	try { data.blacklist = await readD1BlacklistEntry(env, userId); }
-	catch (error) { errors.blacklist = '读取失败'; }
-	// 群级封禁记录：与 /check 同一份读取。
-	data.groupBans = [];
-	try { data.groupBans = await readUserGroupBans(env, userId); }
-	catch (error) { errors.groupBans = '读取失败'; }
-
-	// 白名单状态：用户页据此显示「加入白名单 / 移出白名单」。主键单行查询。
-	data.whitelist = null;
-	try {
-		if (await adDetectionReady(env)) {
-			const row = await env.DB.prepare('SELECT by_user, at, note FROM ad_user_whitelist WHERE user_id = ?').bind(userId).first();
-			if (row) data.whitelist = { by: String(row.by_user || ''), at: String(row.at || ''), note: String(row.note || '') };
+	// 资料、本地状态、发言、外部风险库互不依赖，并发读取以减少等待。
+	const tasks = [];
+	tasks.push((async () => {
+		// 资料：fetchAdUserProfile 自带 5 分钟缓存，反复点不会反复拉。
+		try {
+			const profile = await fetchAdUserProfile(userId, {});
+			data.profile = {
+				name: [profile.firstName, profile.lastName].filter(Boolean).join(' '),
+				firstName: String(profile.firstName || ''),
+				lastName: String(profile.lastName || ''),
+				username: String(profile.username || ''),
+				bio: String(profile.bio || ''),
+				bioFetched: profile.bioFetched === true
+			};
+		} catch (error) {
+			errors.profile = '读取失败';
 		}
-	} catch (error) {
-		errors.whitelist = '读取失败';
-	}
-
-	try { data.events = await readMemberEvents(env, userId); }
-	catch (error) { errors.events = '读取失败'; }
-
-	// 处罚记录：与 /user 同一条 SQL。快照长期保留，expires_at = 0 表示已复核过。
-	try {
-		if (await adDetectionReady(env)) {
-			const res = await env.DB.prepare(
-				'SELECT seq, chat_id, score, reasons, snapshot, created_at, expires_at '
-				+ 'FROM ad_pending_snapshots WHERE user_id = ? ORDER BY created_at DESC LIMIT 100'
-			).bind(userId).all();
-			data.cases = (res?.results || []).map((row) => {
-				let reasons = [];
-				let snapshot = {};
-				try { reasons = JSON.parse(String(row.reasons || '[]')); } catch (_) { reasons = []; }
-				try { snapshot = JSON.parse(String(row.snapshot || '{}')); } catch (_) { snapshot = {}; }
-				return {
-					seq: Number(row.seq) || 0,
-					chatId: String(row.chat_id || ''),
-					score: Number(row.score) || 0,
-					reasons: Array.isArray(reasons) ? reasons : [],
-					snapshot: snapshot && typeof snapshot === 'object' ? snapshot : {},
-					createdAt: Number(row.created_at) || 0,
-					processed: Number(row.expires_at) === 0 ? 'ignored' : 'done'
-				};
-			});
+	})());
+	tasks.push((async () => {
+		try { data.blacklist = await readD1BlacklistEntry(env, userId); }
+		catch (error) { errors.blacklist = '读取失败'; }
+	})());
+	tasks.push((async () => {
+		// 群级封禁记录：与 /check 同一份读取。
+		data.groupBans = [];
+		try { data.groupBans = await readUserGroupBans(env, userId); }
+		catch (error) { errors.groupBans = '读取失败'; }
+	})());
+	tasks.push((async () => {
+		// 白名单状态：Web 后台仍展示；第一主人小程序已不再提供白名单操作。
+		data.whitelist = null;
+		try {
+			if (await readyTask) {
+				const row = await env.DB.prepare('SELECT by_user, at, note FROM ad_user_whitelist WHERE user_id = ?').bind(userId).first();
+				if (row) data.whitelist = { by: String(row.by_user || ''), at: String(row.at || ''), note: String(row.note || '') };
+			}
+		} catch (error) {
+			errors.whitelist = '读取失败';
 		}
-	} catch (error) {
-		errors.cases = '读取失败';
-	}
-
-	// 发言统计：时间来自名册（first_seen / last_seen），条数来自消息缓存。
-	// 缓存有保留期会被裁剪，所以这个数是「缓存内的条数」，不是终身发言数。
-	try {
-		const member = await readAdGroupMember(env, userId);
-		data.speech.first = Number(member?.first_seen) || 0;
-		data.speech.last = Number(member?.last_seen) || 0;
-		const row = await env.DB.prepare(
-			'SELECT COUNT(*) AS c FROM moderation_messages WHERE from_id = ?'
-		).bind(userId).first();
-		data.speech.count = Number(row?.c) || 0;
-	} catch (error) {
-		errors.speech = '读取失败';
-	}
-
-	// 外部风险库：第三方站点，慢且可能挂 —— 失败只填 gkyError，绝不影响本地结果。
-	try {
-		const raw = await handleBanlist(userId);
-		const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
-		if (parsed && parsed.success === false) {
-			data.gkyError = String(parsed.error || '查询失败');
-		} else {
-			data.gky = parsed;
+	})());
+	tasks.push((async () => {
+		try { data.events = await readMemberEvents(env, userId); }
+		catch (error) { errors.events = '读取失败'; }
+	})());
+	tasks.push((async () => {
+		// 处罚记录：与 /user 同一条 SQL。快照长期保留，expires_at = 0 表示已复核过。
+		try {
+			if (await readyTask) {
+				const res = await env.DB.prepare(
+					'SELECT seq, chat_id, score, reasons, snapshot, created_at, expires_at '
+					+ 'FROM ad_pending_snapshots WHERE user_id = ? ORDER BY created_at DESC LIMIT 100'
+				).bind(userId).all();
+				data.cases = (res?.results || []).map((row) => {
+					let reasons = [];
+					let snapshot = {};
+					try { reasons = JSON.parse(String(row.reasons || '[]')); } catch (_) { reasons = []; }
+					try { snapshot = JSON.parse(String(row.snapshot || '{}')); } catch (_) { snapshot = {}; }
+					return {
+						seq: Number(row.seq) || 0,
+						chatId: String(row.chat_id || ''),
+						score: Number(row.score) || 0,
+						reasons: Array.isArray(reasons) ? reasons : [],
+						snapshot: snapshot && typeof snapshot === 'object' ? snapshot : {},
+						createdAt: Number(row.created_at) || 0,
+						processed: Number(row.expires_at) === 0 ? 'ignored' : 'done'
+					};
+				});
+			}
+		} catch (error) {
+			errors.cases = '读取失败';
 		}
-	} catch (error) {
-		data.gkyError = '暂时无法连接外部风险库';
-	}
-
+	})());
+	tasks.push((async () => {
+		// 发言统计：时间来自名册（first_seen / last_seen），条数来自消息缓存。
+		// 缓存有保留期会被裁剪，所以这个数是「缓存内的条数」，不是终身发言数。
+		try {
+			const [member, row] = await Promise.all([
+				readAdGroupMember(env, userId),
+				env.DB.prepare('SELECT COUNT(*) AS c FROM moderation_messages WHERE from_id = ?').bind(userId).first()
+			]);
+			data.speech.first = Number(member?.first_seen) || 0;
+			data.speech.last = Number(member?.last_seen) || 0;
+			data.speech.count = Number(row?.c) || 0;
+		} catch (error) {
+			errors.speech = '读取失败';
+		}
+	})());
+	tasks.push((async () => {
+		// 外部风险库：第三方站点，慢且可能挂 —— 失败只填 gkyError，绝不影响本地结果。
+		try {
+			const raw = await handleBanlist(userId);
+			const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+			if (parsed && parsed.success === false) {
+				data.gkyError = String(parsed.error || '查询失败');
+			} else {
+				data.gky = parsed;
+			}
+		} catch (error) {
+			data.gkyError = '暂时无法连接外部风险库';
+		}
+	})());
+	await Promise.allSettled(tasks);
 	return data;
 }
 
@@ -3428,8 +3296,10 @@ async function miniAppProfile(env, auth, payload) {
 	if (!auth?.primaryOwner) throw new MiniAppError(403, '仅第一主人可用');
 	const userId = String(payload?.userId || '').trim();
 	if (!/^\d{1,20}$/.test(userId)) throw new MiniAppError(400, '用户 ID 必须是纯数字');
-	const profileLines = await buildProfileBlock(env, '', userId, false);
-	const response = await buildBanlistCheckResponse(userId, { includeReviewAction: true, env });
+	const [profileLines, response] = await Promise.all([
+		buildProfileBlock(env, '', userId, false),
+		buildBanlistCheckResponse(userId, { includeReviewAction: true, env })
+	]);
 	return { userId, text: miniAppPlainText([...profileLines, '', response.text].join('\n')) };
 }
 
@@ -3455,120 +3325,6 @@ async function miniAppAdStats(env, auth) {
 	if (!auth?.primaryOwner) throw new MiniAppError(403, '仅第一主人可用');
 	const text = await buildAdStatsText(env, String(runtime().GROUP_IDS[0] || ''));
 	return { text: miniAppPlainText(text) };
-}
-
-const MINI_APP_REVIEW_FILTERS = {
-	pending: '待核', partial: '仅画面核验', actions: '处置待完成',
-	background: '后台自动补查', learning: '人工学习记录', audit: '最近自动处置'
-};
-
-async function miniAppReviewList(env, auth, payload) {
-	if (!auth?.primaryOwner) throw new MiniAppError(403, '仅第一主人可用');
-	if (!(await ensureAdContentReviewTable(env))) throw new MiniAppError(503, '复核队列暂不可用');
-	const filter = Object.prototype.hasOwnProperty.call(MINI_APP_REVIEW_FILTERS, String(payload?.filter || ''))
-		? String(payload.filter) : 'pending';
-	const partial = filter === 'partial', actions = filter === 'actions', background = filter === 'background',
-		learning = filter === 'learning', audit = filter === 'audit';
-	const where = (partial ? "status='partial'" : actions ? "status='action_failed'" : learning ? "source='operator'"
-		: audit ? "status IN ('ad','action_failed','learning_failed') AND source<>'operator'" : background
-			? "(" + AD_REVIEW_ACTIVE_CONDITION + " AND json_extract(evaluation,'$.reviewRouting.lane')='background' AND " + AD_REVIEW_REPRESENTATIVE_CONDITION + ")"
-			: AD_REVIEW_PENDING_CONDITION) + ' AND expires_at>?';
-	const now = Math.floor(Date.now() / 1000);
-	const count = await env.DB.prepare('SELECT COUNT(*) AS n,COUNT(DISTINCT user_id) AS users FROM ad_content_reviews WHERE ' + where).bind(now).first();
-	const total = Number(count?.n) || 0;
-	const pageSize = 20;
-	const totalPages = Math.max(1, Math.ceil(total / pageSize));
-	const page = Math.max(1, Math.min(Number(payload?.page) || 1, totalPages));
-	const rows = (await env.DB.prepare('SELECT seq,chat_id,user_id,status,decision,source,evaluation,created_at,updated_at,expires_at,review_sources FROM ad_content_reviews WHERE ' + where + ' ORDER BY ' + (audit ? 'updated_at DESC,seq DESC' : 'seq DESC') + ' LIMIT ? OFFSET ?')
-		.bind(now, pageSize, (page - 1) * pageSize).all()).results || [];
-	const items = rows.map((row) => {
-		const evaluation = webAdminDryRunParseJson(row.evaluation, {});
-		const snapshot = { ...(evaluation.payload || {}), ...(evaluation.snapshot || {}) };
-		return {
-			seq: Number(row.seq) || 0, userId: String(row.user_id || ''), chatId: String(row.chat_id || ''),
-			status: String(row.status || ''), statusText: adReviewStatus(row), decision: String(row.decision || ''),
-			source: String(row.source || ''), name: String(snapshot.name || ''), username: String(snapshot.username || ''),
-			text: String(snapshot.text || ''), createdAt: Number(row.created_at) || 0, updatedAt: Number(row.updated_at) || 0,
-			expiresAt: Number(row.expires_at) || 0
-		};
-	});
-	return { items, page, pageSize, total, totalPages, filter, filterLabel: MINI_APP_REVIEW_FILTERS[filter],
-		users: Number(count?.users) || 0, paused: await isAdContentReviewCapturePaused(env) };
-}
-
-async function miniAppReviewDetail(env, auth, payload) {
-	if (!auth?.primaryOwner) throw new MiniAppError(403, '仅第一主人可用');
-	if (!(await ensureAdContentReviewTable(env))) throw new MiniAppError(503, '复核队列暂不可用');
-	const seq = Number(payload?.seq);
-	if (!Number.isSafeInteger(seq) || seq <= 0) throw new MiniAppError(400, '复核序号无效');
-	const row = await env.DB.prepare('SELECT * FROM ad_content_reviews WHERE seq=? AND expires_at>?').bind(seq, Math.floor(Date.now() / 1000)).first();
-	if (!row) throw new MiniAppError(404, '现场不存在或已过期');
-	const access = await adContentReviewAccess(env, String(auth.userId || runtime().OWNER_IDS[0] || ''), row);
-	if (!access.read) throw new MiniAppError(403, '无权查看该现场');
-	const evaluation = webAdminDryRunParseJson(row.evaluation, {});
-	const snapshot = { ...(evaluation.payload || {}), ...(evaluation.snapshot || {}) };
-	return {
-		seq: Number(row.seq) || 0, userId: String(row.user_id || ''), chatId: String(row.chat_id || ''),
-		status: String(row.status || ''), statusText: adReviewStatus(row), decision: String(row.decision || ''),
-		decisionBy: String(row.decision_by || ''), decisionAt: Number(row.decision_at) || 0,
-		source: String(row.source || ''), reviewSources: webAdminDryRunParseJson(row.review_sources, []),
-		access: { read: access.read === true, write: access.write === true, local: access.local === true },
-		createdAt: Number(row.created_at) || 0, updatedAt: Number(row.updated_at) || 0, expiresAt: Number(row.expires_at) || 0,
-		snapshot, evaluation, message: webAdminDryRunParseJson(row.message_json, {}),
-		sources: adReviewSources(row), diagnostic: miniAppPlainText([
-			...(evaluation.contentReviewIncomplete || []).map(adReviewDiagnosticText),
-			adReviewDiagnosticText(evaluation.pendingReason),
-			...(evaluation.drillIncomplete || []).map(adReviewDiagnosticText)
-		].filter(Boolean).join('；'))
-	};
-}
-
-async function miniAppReviewAction(env, auth, payload, ctx) {
-	if (!auth?.primaryOwner) throw new MiniAppError(403, '仅第一主人可用');
-	if (!(await ensureAdContentReviewTable(env))) throw new MiniAppError(503, '复核队列暂不可用');
-	const seq = Number(payload?.seq);
-	const action = String(payload?.action || '').trim();
-	if (!Number.isSafeInteger(seq) || seq <= 0) throw new MiniAppError(400, '复核序号无效');
-	if (!['pick', 'ad', 'normal', 'retry', 'auto'].includes(action)) throw new MiniAppError(400, '不支持的复核操作');
-	const actor = String(auth.userId || runtime().OWNER_IDS[0] || '');
-	const now = Math.floor(Date.now() / 1000);
-	const row = await env.DB.prepare('SELECT * FROM ad_content_reviews WHERE seq=? AND expires_at>?').bind(seq, now).first();
-	if (!row) throw new MiniAppError(404, '现场不存在或已过期');
-	const access = await adContentReviewAccess(env, actor, row);
-	if (!access.write) throw new MiniAppError(403, '当前账号无权处理该现场');
-	if (row.source === 'operator' && action !== 'pick') throw new MiniAppError(400, '该记录仅供查看');
-	if (action === 'pick') {
-		if (row.decision) throw new MiniAppError(400, '该现场已确认，不能修改勾选');
-		const key = String(payload?.key || '').trim();
-		const sources = adReviewSources(row);
-		if (!sources.some((source) => source.key === key)) throw new MiniAppError(400, '该位置没有原始现场');
-		const selected = webAdminDryRunParseJson(row.review_sources, []);
-		const next = selected.includes(key) ? selected.filter((item) => item !== key) : selected.concat(key);
-		const updated = await env.DB.prepare("UPDATE ad_content_reviews SET review_sources=?,status='viewing',lease_token='',lease_until=?,next_at=?,updated_at=? WHERE id=? AND decision='' AND review_sources=? AND NOT (status='processing' AND lease_until>?) RETURNING *")
-			.bind(JSON.stringify(next), now + 1800, now + 1800, now, row.id, row.review_sources, now).first();
-		if (!updated) throw new MiniAppError(409, '处理状态或选择已经变化，请刷新再试');
-		return { ok: true, reviewSources: next };
-	}
-	if (action === 'retry' || action === 'auto') {
-		if (action === 'auto' && row.decision) throw new MiniAppError(400, '已登记的人工判断不能被自动核验覆盖');
-		const updated = await env.DB.prepare("UPDATE ad_content_reviews SET status=CASE WHEN decision='normal' THEN 'normal_intent' ELSE 'pending' END,review_sources=CASE WHEN decision='' THEN '[]' ELSE review_sources END,next_at=?,lease_until=0,lease_token='',updated_at=? WHERE id=? AND NOT (status='processing' AND lease_until>?) AND status NOT IN ('normal','ad') RETURNING *")
-			.bind(now, now, row.id, now).first();
-		if (!updated) throw new MiniAppError(409, '正在处理或已经结清，请刷新状态');
-		await queueAdContentReview(env, row.id, 1);
-		return { ok: true, status: String(updated.status || ''), message: '已登记重试，后台会自动处理' };
-	}
-	if (row.decision) throw new MiniAppError(400, '该现场已确认，无需重复处理');
-	const selected = webAdminDryRunParseJson(row.review_sources, []);
-	if (action === 'ad' && !selected.length) throw new MiniAppError(400, '请先勾选实际含广告的位置');
-	const evaluation = webAdminDryRunParseJson(row.evaluation, {});
-	evaluation.snapshot = { ...(evaluation.snapshot || {}), reviewScope: access.local ? 'local' : 'global' };
-	const updated = await env.DB.prepare("UPDATE ad_content_reviews SET decision=?,decision_by=?,status=?,evaluation=?,next_at=?,lease_token='',lease_until=0,updated_at=? WHERE id=? AND decision='' AND review_sources=? RETURNING *")
-		.bind(action, actor, action === 'normal' ? 'normal_intent' : 'pending', serializeAdDryRunEvaluation(evaluation), now, now, row.id, row.review_sources).first();
-	if (!updated) throw new MiniAppError(409, '选择或判断已被另一操作更新，请刷新');
-	await queueAdContentReview(env, row.id, 30);
-	const task = runAdContentReview(env, row.id).catch((error) => console.error('[Mini App 复核] 后台处理失败:', error?.message || error));
-	if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(task); else await task;
-	return { ok: true, status: String(updated.status || ''), message: action === 'ad' ? '广告判定已登记，后台处理中' : '正常判定已登记，后台处理中' };
 }
 
 async function dispatchMiniAppAction(action, body, env, auth, ctx) {
@@ -3600,9 +3356,6 @@ async function dispatchMiniAppAction(action, body, env, auth, ctx) {
 		case 'ads/whitelist/remove': return miniAppAdWhitelistRemove(env, payload);
 		case 'ads/exempt-keywords': return miniAppAdExemptKeywords();
 		case 'ads/adstats': return miniAppAdStats(env, auth);
-		case 'review/list': return miniAppReviewList(env, auth, payload);
-		case 'review/detail': return miniAppReviewDetail(env, auth, payload);
-		case 'review/action': return miniAppReviewAction(env, auth, payload, ctx);
 		case 'profile': return miniAppProfile(env, auth, payload);
 		case 'job': return miniAppJob(env, auth, payload);
 		case 'groups/detail': return miniAppGroupDetail(env, payload);
@@ -12160,22 +11913,33 @@ async function renderConfiguredGroupsList() {
 
 async function buildBanlistCheckResponse(tgidToCheck, options = {}) {
 	const queryTgid = String(tgidToCheck);
-	let banlistData;
-	try {
-		const banlistResult = await handleBanlist(queryTgid);
-		banlistData = JSON.parse(banlistResult);
-	} catch (error) {
-		console.error('[GKY 查询] /check 查询失败:', error);
-		banlistData = { success: false, error: error?.message || 'GKY 查询异常' };
-	}
+	const banlistPromise = (async () => {
+		try {
+			const banlistResult = await handleBanlist(queryTgid);
+			return JSON.parse(banlistResult);
+		} catch (error) {
+			console.error('[GKY 查询] /check 查询失败:', error);
+			return { success: false, error: error?.message || 'GKY 查询异常' };
+		}
+	})();
+	const localPromise = options.env
+		? checkBlacklist(queryTgid, options.env)
+		: Promise.resolve({ isBlacklisted: false, entry: null });
+	const groupBanPromise = options.env
+		? (async () => {
+			try { return { ok: true, rows: await readUserGroupBans(options.env, queryTgid) }; }
+			catch (error) { return { ok: false, error }; }
+		})()
+		: Promise.resolve({ ok: true, rows: [] });
+
+	// GKY 外部查询、本地黑名单、逐群黑名单互不依赖，并发执行以减少等待。
+	const [banlistData, localCheck, groupBanResult] = await Promise.all([banlistPromise, localPromise, groupBanPromise]);
 
 	// GKY 与本地 D1 是两套独立状态；任一查询结果都不能吞掉另一套复制操作。
 	// 【排版】分三节「GKY 封禁记录 / 本地黑名单 / 提示」，每行「标签　内容」，与 /help 同一套风格；
 	// 提示类文字统一收进末尾「提示」一节，不再夹在数据中间。
-	let localCheck = { isBlacklisted: false, entry: null };
 	const localLines = [];
 	if (options.env) {
-		localCheck = await checkBlacklist(queryTgid, options.env);
 		localLines.push('<b>━━ 全局黑名单（历史 / 全群 sban）━━</b>');
 		if (localCheck.isBlacklisted) {
 			const entry = localCheck.entry;
@@ -12200,8 +11964,11 @@ async function buildBanlistCheckResponse(tgidToCheck, options = {}) {
 	// 本群黑名单：所有群统一一张表。在这里把「哪个群、何时、谁封的、原文、逐条判据」全部展开。
 	const groupBanLines = [];
 	if (options.env) {
-		try {
-			const groupBans = await readUserGroupBans(options.env, queryTgid);
+		if (!groupBanResult.ok) {
+			console.error('[本群黑名单] /check 读取失败:', groupBanResult.error);
+			groupBanLines.push('<b>━━ 群级封禁记录 ━━</b>', '状态　　❌ 读取失败，请稍后重试');
+		} else {
+			const groupBans = Array.isArray(groupBanResult.rows) ? groupBanResult.rows : [];
 			groupBanLines.push('<b>━━ 本群黑名单（逐群）━━</b>');
 			if (!groupBans.length) groupBanLines.push('状态　　✅ 不在任何群的本群黑名单');
 			groupBans.forEach((ban, idx) => {
@@ -12225,9 +11992,6 @@ async function buildBanlistCheckResponse(tgidToCheck, options = {}) {
 				if (detail.text) groupBanLines.push('封禁原文　<tg-spoiler>' + escapeHtml(String(detail.text)) + '</tg-spoiler>');
 			});
 			if (groupBans.length) groupBanLines.push('', 'ℹ️ 本群记录由该群管理员 / 群主在该群发 <code>/unban ' + escapeHtml(queryTgid) + '</code> 解除');
-		} catch (error) {
-			console.error('[本群黑名单] /check 读取失败:', error);
-			groupBanLines.push('<b>━━ 群级封禁记录 ━━</b>', '状态　　❌ 读取失败，请稍后重试');
 		}
 	}
 
@@ -12248,12 +12012,12 @@ async function buildBanlistCheckResponse(tgidToCheck, options = {}) {
 		gkyLines.push('状态　　✅ 无封禁记录');
 	} else {
 		if (banlistData.chatId) {
-			const chatInfo = await getChatInfoFromId(banlistData.chatId);
+			const chatInfo = await resolveGroupInfoCached(banlistData.chatId);
 			const idText = '<code>' + escapeHtml(banlistData.chatId) + '</code>';
 			let groupText = idText;
 			if (chatInfo && chatInfo.title) {
-				const titleText = chatInfo.link
-					? '<a href="' + escapeHtml(chatInfo.link) + '">' + escapeHtml(chatInfo.title) + '</a>'
+				const titleText = chatInfo.url
+					? '<a href="' + escapeHtml(chatInfo.url) + '">' + escapeHtml(chatInfo.title) + '</a>'
 					: escapeHtml(chatInfo.title);
 				groupText = titleText + '（' + idText + '）';
 			}
@@ -15729,7 +15493,7 @@ async function handleKillerStats(message, env, ctx, rest) {
 		return true;
 	}
 	let title = '';
-	try { const gi = await getChatInfoFromId(targetGroup); title = String(gi?.title || ''); } catch (_) {}
+	try { const gi = await resolveGroupInfoCached(targetGroup); title = String(gi?.title || ''); } catch (_) {}
 	const rendered = await renderStatPage(env, targetGroup, range, 1, title, undefined, false);
 	await sendAdPagedMessage(chat.id, rendered.text, rendered.keyboard, rendered.fallbackLine);
 	return true;
@@ -23841,15 +23605,17 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 		// 群内才有「当前群」上下文；私聊不指定群（取 GROUP_IDS[0] 去查是拿无关群当结论）。
 		const isGroupChat = message.chat?.type !== 'private';
 		const profileGroupId = isGroupChat && isConfiguredGroup(String(chatId)) ? String(chatId) : '';
-		const response = await buildBanlistCheckResponse(tgidToCheck, {
-			targetUser: repliedUser,
-			includeReviewAction: true,
-			dispatchSourceAllowed,
-			env,
-			requestUrl,
-		});
-		// 资料卡 + 时间线（第1批）：/check 与 /profile 共用同一份渲染，避免两处口径分叉。
-		const profileLines = await buildProfileBlock(env, profileGroupId, tgidToCheck, isGroupChat);
+		// 资料卡与封禁查询互不依赖，并发执行以减少命令等待。
+		const [response, profileLines] = await Promise.all([
+			buildBanlistCheckResponse(tgidToCheck, {
+				targetUser: repliedUser,
+				includeReviewAction: true,
+				dispatchSourceAllowed,
+				env,
+				requestUrl,
+			}),
+			buildProfileBlock(env, profileGroupId, tgidToCheck, isGroupChat)
+		]);
 		await replyToModerationAdmin(message, ctx, {
 			detailText: [...profileLines, '', response.text].join('\n'),
 			replyMarkup: response.replyMarkup,
@@ -23911,11 +23677,12 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 			if (!quietGroupCommand) {
 				await sendTelegramMessage(chatId, `正在查询 TGID: <code>${tgidToCheck}</code> 的封禁状态...`);
 			}
-			const response = await buildBanlistCheckResponse(tgidToCheck, { includeReviewAction: true, env });
-			// 资料卡 + 时间线（第1批）：与 /check 正常查询、/profile 共用同一份渲染。
 			const isGroupChat = message.chat?.type !== 'private';
-			const profileLines = await buildProfileBlock(env,
-				isGroupChat && isConfiguredGroup(String(chatId)) ? String(chatId) : '', tgidToCheck, isGroupChat);
+			const [response, profileLines] = await Promise.all([
+				buildBanlistCheckResponse(tgidToCheck, { includeReviewAction: true, env }),
+				buildProfileBlock(env,
+					isGroupChat && isConfiguredGroup(String(chatId)) ? String(chatId) : '', tgidToCheck, isGroupChat)
+			]);
 			const checkText = [...profileLines, '', response.text].join('\n');
 			if (quietGroupCommand) {
 				await replyToAdmin(message, ctx, {
@@ -25112,14 +24879,16 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 		// 但「黑名单用户来了」这个信号不能丢，仍要报给主人 —— 用 kind='start' 区分文案，
 		// 主人一眼就能分清对方只是打开了 bot，还是真的在尝试解封。
 		// 查询失败（checkFailed）不通报：那是 D1 异常而非用户行为，报了只会误导。
-		try {
-			const startCheck = await checkBlacklist(userId, env, { strict: true });
-			if (startCheck.isBlacklisted && !startCheck.checkFailed) {
-				// 用 waitUntil 异步投递：通知失败不该拖慢或阻断介绍语的回复
-				ctx.waitUntil(notifyOwnerBlacklistAppeal(message.from, startCheck, 'start', message.chat));
+		if (!isPrimaryOwner(userId)) {
+			try {
+				const startCheck = await checkBlacklist(userId, env, { strict: true });
+				if (startCheck.isBlacklisted && !startCheck.checkFailed) {
+					// 用 waitUntil 异步投递：通知失败不该拖慢或阻断介绍语的回复
+					ctx.waitUntil(notifyOwnerBlacklistAppeal(message.from, startCheck, 'start', message.chat));
+				}
+			} catch (error) {
+				console.error('[/start] 黑名单知情通报失败:', error);
 			}
-		} catch (error) {
-			console.error('[/start] 黑名单知情通报失败:', error);
 		}
 		// ===== 统计面板入口（仅第一主人）=====
 		// 私聊与群聊都只有第一主人拿到新面板；其余所有人走下面的原介绍语，逐字节不变。
@@ -25127,7 +24896,10 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 		// 回调端 handleMenuCallback 还会复查一次 isPrimaryOwner —— 按钮消息被转发出去也进不去。
 		if (isPrimaryOwner(userId)) {
 			try {
-				if (message.chat.type === 'private') await maybeSyncOwnerPrivateMenu(env);
+				if (message.chat.type === 'private') {
+					const menuTask = maybeSyncOwnerPrivateMenu(env);
+					if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(menuTask); else await menuTask;
+				}
 				const home = await renderOwnerHome(env);
 				await sendTelegramMessage(chatId, home.text, home.keyboard);
 			} catch (error) {
@@ -26111,8 +25883,25 @@ async function buildProfileBlock(env, groupId, tgid, isGroupChat = false, option
 	};
 	const lines = ['👤 <b>资料卡</b>　TGID <code>' + escapeHtml(String(tgid)) + '</code>', ''];
 
+	// 资料、时间线、名册、群内身份互不依赖，并发读取以减少等待。
+	const profilePromise = fetchAdUserProfile(tgid, {});
+	const eventsPromise = readEvents(isGroupChat ? groupId : undefined);
+	const memberPromise = readAdGroupMember(env, tgid);
+	const identityPromise = (async () => {
+		if (!(isGroupChat && groupId)) return null;
+		try {
+			const botId = await getBotId();
+			const botIsAdmin = botId ? await isAdminForAdDetection(groupId, String(botId)) : false;
+			if (!botIsAdmin) return { error: 'bot 需在该群且为管理员' };
+			const st = await fetchAdMemberStatus(groupId, tgid);
+			return { status: st || '' };
+		} catch (_) {
+			return { error: 'API 未返回状态' };
+		}
+	})();
+	const [profile, evts, m, identity] = await Promise.all([profilePromise, eventsPromise, memberPromise, identityPromise]);
+
 	// ── 基本资料（fetchAdUserProfile 自带 5 分钟缓存，不额外烧请求）──
-	const profile = await fetchAdUserProfile(tgid, {});
 	const nick = [profile.firstName, profile.lastName].filter(Boolean).join(' ');
 	lines.push('<b>━━ 基本资料 ━━</b>');
 	lines.push('昵称　　' + escapeHtml(nick || '未获取'));
@@ -26127,24 +25916,18 @@ async function buildProfileBlock(env, groupId, tgid, isGroupChat = false, option
 	const statusMap = { creator: '群主', administrator: '管理员', member: '成员', restricted: '受限成员', left: '已离群', kicked: '已踢出' };
 	if (isGroupChat && groupId) {
 		const groupTag = '（<code>' + escapeHtml(String(groupId)) + '</code>）';
-		const botId = await getBotId();
-		const botIsAdmin = botId ? await isAdminForAdDetection(groupId, String(botId)) : false;
-		if (!botIsAdmin) {
-			lines.push('群内身份　❌ 未能查询（bot 需在该群且为管理员）' + groupTag);
+		if (identity?.error) {
+			lines.push('群内身份　❌ 未能查询（' + identity.error + '）' + groupTag);
+		} else if (identity?.status) {
+			// 拿到状态就是确定结论：left/kicked 即「真的不在」，不是查不到
+			lines.push('群内身份　' + escapeHtml(statusMap[identity.status] || identity.status) + groupTag);
 		} else {
-			const st = await fetchAdMemberStatus(groupId, tgid);
-			if (st) {
-				// 拿到状态就是确定结论：left/kicked 即「真的不在」，不是查不到
-				lines.push('群内身份　' + escapeHtml(statusMap[st] || st) + groupTag);
-			} else {
-				lines.push('群内身份　❌ 未能查询（API 未返回状态）' + groupTag);
-			}
+			lines.push('群内身份　❌ 未能查询（API 未返回状态）' + groupTag);
 		}
 	}
 
 	// ── 时间线 ──
 	// 群内发命令 → 围绕当前配置群；私聊 → 无群上下文，原样返回跨群记录。
-	const evts = await readEvents(isGroupChat ? groupId : undefined);
 	const latest = (kind) => {
 		const e = evts.find((x) => x?.kind === kind && Number(x.at) > 0);
 		return e ? formatBeijingTime(e.at) : '未记录';
@@ -26177,7 +25960,7 @@ async function buildProfileBlock(env, groupId, tgid, isGroupChat = false, option
 		// 把整行跨群信息丢掉 —— 时间和次数才是这行要交代的事实。
 		let crossTitle = String(crossJoin?.chat_id || '');
 		try {
-			const crossInfo = await getChatInfoFromId(crossJoin?.chat_id);
+			const crossInfo = await resolveGroupInfoCached(crossJoin?.chat_id);
 			if (crossInfo?.title) crossTitle = crossInfo.title;
 		} catch (_) { /* 拿不到群名不影响主信息 */ }
 		lines.push('　　　　　跨群 ' + crossCount + ' 次 · 最近 ' + formatBeijingTime(crossJoin.at)
@@ -26191,7 +25974,6 @@ async function buildProfileBlock(env, groupId, tgid, isGroupChat = false, option
 	// 所以不能拿入群时间冒充任命时间 —— 早期版本按「date=任命时间」把回填数据存成 kind='promote'
 	// 是错的，已于同日把 D1 里 171 条 UPDATE 成 join。
 	lines.push('任命管理员　未记录（MTProto 协议不提供任命时间）');
-	const m = await readAdGroupMember(env, tgid);
 	lines.push('最早发言　' + (Number(m?.first_seen) > 0 ? formatBeijingTime(m.first_seen) : '未记录'));
 	lines.push('最后发言　' + (Number(m?.last_seen) > 0 ? formatBeijingTime(m.last_seen) : '未记录'));
 	lines.push('总入群　　' + (joinCount > 0 ? joinCount + ' 次'
@@ -26234,9 +26016,11 @@ async function handleProfileCommand(message, env, ctx) {
 	// 群内才有当前群上下文；私聊不指定群（原样返回，不拿 GROUP_IDS[0] 当结论）。
 	const isGroupChat = chat?.type !== 'private';
 	const groupId = isGroupChat && isConfiguredGroup(String(chatId)) ? String(chatId) : '';
-	const profileLines = await buildProfileBlock(env, groupId, tgid, isGroupChat);
-	// 黑名单 + GKY + 复制按钮走 /check 同一个函数：查一次，口径与 /check 完全一致。
-	const response = await buildBanlistCheckResponse(tgid, { includeReviewAction: true, env });
+	// 资料卡与封禁查询互不依赖，并发执行以减少命令等待。
+	const [profileLines, response] = await Promise.all([
+		buildProfileBlock(env, groupId, tgid, isGroupChat),
+		buildBanlistCheckResponse(tgid, { includeReviewAction: true, env })
+	]);
 	await sendTelegramMessageChunks(
 		chatId,
 		[...profileLines, '', response.text].join('\n'),
@@ -51533,10 +51317,12 @@ async function buildAdStatsText(env, chatId) {
 	//   samples 为空也直接返回相似度 0，第三层等于不存在。
 	// 指纹层命中即定罪的情况更走不到第三层，向量可能永远补不上。
 	// 放在 /adstats 里：主人查状态是自然的补齐时机，且能立刻在回执里看到进度。
-	const warmed = await topUpAdSampleEmbeddings(env);
+	const warmedPromise = topUpAdSampleEmbeddings(env);
 	const now = Math.floor(Date.now() / 1000);
-	const samples = await countAdSamples(env);
-	const whitelist = await loadAdDomainWhitelist(env);
+	const [samples, whitelist] = await Promise.all([
+		countAdSamples(env),
+		loadAdDomainWhitelist(env)
+	]);
 
 	let fpTotal = 0;
 	let fpByType = [];
@@ -51556,6 +51342,8 @@ async function buildAdStatsText(env, chatId) {
 	// 所以它等价于「这个跳过类型现在是否还活着」。故障栏不过滤时间 —— 故障是报警器，
 	// 历史故障在修好之前必须一直看得见。
 	const visionSkipCutoff = now - AD_VISION_SKIP_ALERT_WINDOW_SEC;
+	const llmStatPromise = readAdLLMOutcome(env, now);
+	const candidateStatPromise = readAdLLMCandidateStats(env);
 	try {
 		const rows = await env.DB.batch([
 			env.DB.prepare('SELECT COUNT(*) AS c FROM ad_fingerprints'),
@@ -51620,11 +51408,7 @@ async function buildAdStatsText(env, chatId) {
 
 	// 第 ⑥ 层的今日观测：调了几次、模型判了几次广告、其中几次真到采信线。
 	// 没有这三个数时，「调了但 0 命中」与「压根没跑」在线上完全无法区分。
-	const llmStat = await readAdLLMOutcome(env, Math.floor(Date.now() / 1000));
-	// AI 特征自我学习（2026-10-18 乙）：候选池攒了多少、转正了多少。
-	// 单独一次查询而不是塞进上面那个 batch —— 那个 batch 的下标是硬编码的，
-	// 插进中间会让后面全部静默错位；/adstats 是低频命令，多一次 D1 往返无所谓。
-	const candidateStat = await readAdLLMCandidateStats(env);
+	const [llmStat, candidateStat] = await Promise.all([llmStatPromise, candidateStatPromise]);
 
 	const lines = [
 		'<b>📊 广告检测状态</b>',
@@ -51707,6 +51491,7 @@ async function buildAdStatsText(env, chatId) {
 	}
 	lines.push('');
 	lines.push('<b>语义样本</b>　共 <b>' + samples.total + '</b> 条，已生成向量 <b>' + samples.ready + '</b> 条');
+	const warmed = await warmedPromise;
 	if (warmed > 0) {
 		lines.push('　↳ 本次顺带生成 <b>' + warmed + '</b> 条向量' + (samples.ready < samples.total ? '，再发几次 /adstats 或 /warmup 可继续补齐' : ''));
 	} else if (config.aiEnabled && samples.ready === 0 && samples.total > 0) {
@@ -53365,18 +53150,19 @@ function mkMenuButton(action, chatId, label, page) {
 // 【群名查询】每个群一次 getChat，用 mapWithConcurrency 限并发以免打满 Telegram 限流；
 // 单个群查失败回落成群 ID 文本，不整页崩掉。
 async function renderOwnerHome(env) {
-	const botName = String(await getBotUsername() || '').replace(/^@+/, '');
 	const targets = runtime().GROUP_IDS.filter(Boolean).map(String);
+	const botNamePromise = getBotUsername();
 	let titles = new Map();
 	if (targets.length) {
 		try {
 			const infos = await mapWithConcurrency(targets, 4, async (g) => {
-				try { const gi = await getChatInfoFromId(g); return [g, String(gi?.title || '')]; }
+				try { const gi = await resolveGroupInfoCached(g); return [g, String(gi?.title || '')]; }
 				catch (_) { return [g, '']; }
 			});
 			titles = new Map(infos.filter(Boolean));
 		} catch (_) { /* 查不到就全部回落成群 ID */ }
 	}
+	const botName = String(await botNamePromise || '').replace(/^@+/, '');
 
 	const rows = [];
 	let row = [];
@@ -53690,14 +53476,16 @@ async function runSearchMessages(env, opts) {
 	where.push('(is_ad IS NULL OR is_ad = 0)');
 	const whereSql = 'WHERE ' + where.join(' AND ');
 	try {
-		const totalRow = await env.DB.prepare('SELECT COUNT(*) AS c FROM moderation_messages ' + whereSql).bind(...params).first();
+		const [totalRow, pageRes] = await Promise.all([
+			env.DB.prepare('SELECT COUNT(*) AS c FROM moderation_messages ' + whereSql).bind(...params).first(),
+			env.DB.prepare(
+				'SELECT mid, chat_id, from_id, created_at, text_norm FROM moderation_messages ' + whereSql
+				+ ' ORDER BY id DESC LIMIT ? OFFSET ?'
+			).bind(...params, pageSize, (page - 1) * pageSize).all()
+		]);
 		const total = Number(totalRow?.c) || 0;
 		const totalPages = Math.max(1, Math.ceil(total / pageSize));
-		const { results } = await env.DB.prepare(
-			'SELECT mid, chat_id, from_id, created_at, text_norm FROM moderation_messages ' + whereSql
-			+ ' ORDER BY id DESC LIMIT ? OFFSET ?'
-		).bind(...params, pageSize, (page - 1) * pageSize).all();
-		return { rows: results || [], total, totalPages };
+		return { rows: pageRes?.results || [], total, totalPages };
 	} catch (error) {
 		console.error('[搜索] 查询失败:', error);
 		return empty;
@@ -54683,11 +54471,12 @@ async function handleDryRunCommand(message, env, ctx = null, requestUrl = '') {
 		}
 		return true;
 	}
+	const sessionPromise = readAdDryRunSession(env).catch(() => null);
 	let state;
 	try { state = await readGlobalDryRunState(env,{strict:true}); }
-	catch (_) { await sendTelegramMessage(chatId,'无法读取演练状态，本次未切换，请稍后重试。'); return true; }
+	catch (_) { await sessionPromise; await sendTelegramMessage(chatId,'无法读取演练状态，本次未切换，请稍后重试。'); return true; }
 	if (!arg || /^(status|状态|all status|all)$/.test(arg)) {
-		const session = await readAdDryRunSession(env);
+		const session = await sessionPromise;
 		const statusLabel = session ? ({ open: '进行中', closing: '收尾中', processing: '处理中', partial: '部分完成', closed: '已关闭' }[session.status] || session.status) : '';
 		const lines = [
 			'🧪 <b>全局演练</b>',
@@ -55037,7 +54826,7 @@ async function handleStatsPaginationCallback(callbackQuery, env) {
 	const msgChatId = String(callbackQuery?.message?.chat?.id || '');
 	const messageId = Number(callbackQuery?.message?.message_id) || 0;
 	let title = '';
-	try { const gi = await getChatInfoFromId(statChatId); title = String(gi?.title || ''); } catch (_) {}
+	try { const gi = await resolveGroupInfoCached(statChatId); title = String(gi?.title || ''); } catch (_) {}
 	const rendered = await renderStatPage(env, statChatId, range, page, title, undefined, isPrimaryOwner(clickerId));
 	await editAdPagedMessage(msgChatId, messageId, rendered.text, rendered.keyboard);
 	await answerAdVoteCallback(callbackQuery?.id);
@@ -55058,7 +54847,7 @@ async function handleStatsGoCallback(callbackQuery, env) {
 	const allowed = isPrivilegedManager(clickerId) || canKillerViewStats(clickerId, statChatId) || await checkIfUserIsAdminInGroup(clickerId, statChatId);
 	if (!allowed) { await answerAdVoteCallback(callbackQuery?.id, '仅限该群管理员或主人操作', true); return; }
 	let title = '';
-	try { const gi = await getChatInfoFromId(statChatId); title = String(gi?.title || ''); } catch (_) {}
+	try { const gi = await resolveGroupInfoCached(statChatId); title = String(gi?.title || ''); } catch (_) {}
 	const rendered = await renderStatPage(env, statChatId, range, 1, title, undefined, isPrimaryOwner(clickerId));
 	// 【原地编辑】原来是 sendAdPagedMessage 新发一条（面板不动、数据挂在下方），
 	// 与「按钮都在当前层返回、不新开另一条回复」冲突，改成与趋势页同款的原地编辑。
@@ -55089,7 +54878,7 @@ async function handleStatsTrendCallback(callbackQuery, env) {
 	const msgChatId = String(callbackQuery?.message?.chat?.id || '');
 	const messageId = Number(callbackQuery?.message?.message_id) || 0;
 	let title = '';
-	try { const gi = await getChatInfoFromId(statChatId); title = String(gi?.title || ''); } catch (_) {}
+	try { const gi = await resolveGroupInfoCached(statChatId); title = String(gi?.title || ''); } catch (_) {}
 	const rendered = await renderStatTrend(env, statChatId, days, range, title);
 	await editAdPagedMessage(msgChatId, messageId, rendered.text, rendered.keyboard);
 	await answerAdVoteCallback(callbackQuery?.id);
