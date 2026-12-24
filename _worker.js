@@ -47098,6 +47098,14 @@ function adDryRunOriginalUrl(row) {
 	return adCaseMessageLink(cid, mid, username);
 }
 
+function adDryRunForwardTarget(row) {
+	const s = adDryRunEvaluation(row).snapshot || {};
+	const mid = Number(s.dryRunMessageId || s.sourceMessage?.message_id) || 0;
+	const cid = String(s.dryRunChatId || s.sourceMessage?.chat?.id || row?.chat_id || '').trim();
+	if (!mid || !cid) return null;
+	return { chatId: cid, messageId: mid };
+}
+
 function adDryRunAssetLabel(source) {
 	const key = String(source?.key || '');
 	if (key === 'avatar') return '查看头像原图';
@@ -47282,10 +47290,14 @@ async function renderAdDryRunCase(env,row,callbackMessage=null,page=1,knownSessi
 		chatUrl
 			?{text:'💬 打开 Telegram 聊天窗口',url:chatUrl}
 			:{text:'💬 打开聊天窗口',callback_data:'dry:profile:'+row.id}]);
-	const secondLinkRow=[];
-	if(originalUrl)secondLinkRow.push({text:'📍 打开原消息（群聊定位）',url:originalUrl});
-	secondLinkRow.push({text:'📋 复制 TGID',copy_text:{text:String(row.user_id)}});
-	keyboard.push(secondLinkRow);
+	const infoRow=[];
+	if(originalUrl)infoRow.push({text:'📍 打开原消息（群聊定位）',url:originalUrl});
+	infoRow.push({text:'🪪 资料卡快照',callback_data:'dry:profile:'+row.id});
+	keyboard.push(infoRow);
+	const copyRow=[];
+	if(originalUrl)copyRow.push({text:'📌 保存定位副本',callback_data:'dry:save:'+row.id});
+	copyRow.push({text:'📋 复制 TGID',copy_text:{text:String(row.user_id)}});
+	keyboard.push(copyRow);
 	if(writable)keyboard.push([{text:'✅ 确认所选位置是广告',callback_data:'dry:ok:'+row.id},
 		{text:'❌ 确认正常 / 误判',callback_data:'dry:no:'+row.id}]);
 	if(writable)keyboard.push([{text:'❓ 未知 / 无法判定（后续检测广告）',callback_data:'dry:unknown:'+row.id}]);
@@ -47310,7 +47322,7 @@ async function renderAdDryRunProfile(env,row,callbackMessage=null,page=1) {
 	if(profileUrl)linkButtons.push({text:'🔗 打开 Telegram 资料卡',url:profileUrl});
 	if(chatUrl)linkButtons.push({text:'💬 打开 Telegram 聊天窗口',url:chatUrl});
 	if(linkButtons.length)keyboard.push(linkButtons);
-	if(originalUrl)keyboard.push([{text:'📍 打开原消息（群聊定位）',url:originalUrl}]);
+	if(originalUrl)keyboard.push([{text:'📍 打开原消息（群聊定位）',url:originalUrl},{text:'📌 保存定位副本',callback_data:'dry:save:'+row.id}]);
 	for(const source of adDryRunSources(row).filter((item)=>['avatar','badge'].includes(item.key))){
 		keyboard.push([{text:adDryRunAssetLabel(source),callback_data:'dry:asset:'+row.id+':'+source.key}]);
 	}
@@ -47668,7 +47680,7 @@ function prepareAdDryRunUnknownDecision(row) {
 }
 
 async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
-	const match=String(callbackQuery?.data||'').match(/^dry:(ok|no|unknown|pick|open|page|asset|profile|list|url|chat):(\+?\d+)(?::([a-z0-9]+))?$/);
+	const match=String(callbackQuery?.data||'').match(/^dry:(ok|no|unknown|pick|open|page|asset|profile|list|url|chat|save):(\+?\d+)(?::([a-z0-9]+))?$/);
 	if(!match){await answerAdVoteCallback(callbackQuery?.id);return;}
 	const [,action,id,key]=match,rowId=Number(id),actor=String(callbackQuery?.from?.id||'');
 	if(!isPrimaryOwner(actor)||!isTelegramOwnerPrivateInvocation({from:callbackQuery.from,chat:callbackQuery.message?.chat,
@@ -47696,6 +47708,32 @@ async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
 			if(!target){await answerAdVoteCallback(callbackQuery.id);return;}
 			const opened=await answerAdVoteCallback(callbackQuery.id,'',false,target);
 			if(!opened?.ok)await answerAdVoteCallback(callbackQuery.id,'无法直接打开聊天窗口，请点「📍 打开原消息」在群内查看或复制 TGID',true);
+			return;
+		}
+		if(action==='save'){
+			if(!Number.isSafeInteger(rowId)||rowId<=0){await answerAdVoteCallback(callbackQuery.id);return;}
+			try{
+				if(!(await ensureAdDryRunCloseTables(env)))throw new Error('演练存储未就绪');
+				const row=await readAdDryRunRow(env,rowId);
+				if(!row)throw new Error('演练流水不存在');
+				const target=adDryRunForwardTarget(row);
+				if(!target)throw new Error('这一条没有原消息可转发');
+				const mainGroup=String(runtime().GROUP_ID||'').trim();
+				if(!/^-?\d+$/.test(mainGroup))throw new Error('未配置第一主群');
+				const response=await fetch('https://api.telegram.org/bot'+runtime().BOT_TOKEN+'/forwardMessage',{
+					method:'POST',headers:{'Content-Type':'application/json'},
+					body:JSON.stringify({chat_id:mainGroup,from_chat_id:target.chatId,message_id:target.messageId,disable_notification:true}),
+					signal:AbortSignal.timeout(15000)
+				});
+				const result=await response.json();
+				if(!response.ok||!result.ok)throw new Error(String(result?.description||('HTTP '+response.status)));
+				await answerAdVoteCallback(callbackQuery.id,'定位副本已转发到第一主群');
+			}catch(error){
+				const msg=String(error?.message||error);
+				if(/message to forward not found|message not found|message_id_invalid/i.test(msg))console.warn('[演练定位副本] 原消息已不存在 #'+rowId+': '+msg);
+				else console.error('[演练定位副本] #'+rowId+' '+msg);
+				await answerAdVoteCallback(callbackQuery.id,'保存定位副本失败：'+msg.slice(0,150),true);
+			}
 			return;
 		}
 		// 所有导航/筛选/勾选先回执，避免昵称等按钮等 D1 读取和重渲染时一直转圈。
