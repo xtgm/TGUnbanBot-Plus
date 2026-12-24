@@ -9547,7 +9547,7 @@ function api(action, body){
     });
   });
 }
-function decisionText(v){ return v==='ad'?'广告':v==='normal'?'正常':'未判定'; }
+function decisionText(v){ return v==='ad'?'广告':v==='normal'?'正常':v==='unknown'?'未知':'未判定'; }
 function statusText(v){ return ({done:'完成',failed:'失败',skipped:'跳过',pending:'待处理'})[v]||v||'—'; }
 function deleteText(v){ return ({deleted:'已删除',gone:'已不存在',batch_deleted_or_absent:'批量清除/已不存在',failed:'删除失败'})[v]||v||'—'; }
 function addStat(box,label,value){ var n=el('div','stat'); n.appendChild(el('span','muted',label)); n.appendChild(el('b','',value)); box.appendChild(n); }
