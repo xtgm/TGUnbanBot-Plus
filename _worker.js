@@ -17463,6 +17463,8 @@ async function sendAdReviewMaterial(env,actorId,row,key,callbackMessage=null) {
 			const raw=String(error.telegramDescription||'');
 			if(/RICH_MESSAGE_DOCUMENT_INVALID/i.test(raw)&&visible.some(block=>block.type==='document')){
 				visible=visible.filter(block=>block.type!=='document');originalAttached=false;originalError=toChineseErrorText(raw)+'。';
+			}else if(/RICH_MESSAGE_PHOTO_INVALID/i.test(raw)&&visible.some(block=>block.type==='photo')){
+				visible=visible.filter(block=>block.type!=='photo');previewAdded=false;previewError=toChineseErrorText(raw)+'。';
 			}else if(emojiBlock&&visible.includes(emojiBlock)&&/custom[_ ]emoji|premium_account_required/i.test(raw)){
 				visible=visible.filter(block=>block!==emojiBlock);emojiError=toChineseErrorText(raw)+'。';
 			}else throw error;
@@ -47305,82 +47307,95 @@ async function sendAdDryRunMaterial(env,row,key,callbackMessage=null) {
 	const source=adDryRunSources(row).find(item=>item.key===key);
 	if (!source) throw new Error('未保存这个位置');
 	const assetLabel=key==='avatar'?'头像原图':key==='badge'?'会员标原素材':key==='image'?'图片原图':key==='sticker'?'贴纸原图':key.startsWith('emoji')?'正文表情原素材':String(source.label||key);
-	const caption='演练原素材 · 流水 #'+row.id+' · '+assetLabel;
-	const replyMarkup={inline_keyboard:[[{text:'返回演练流水 #'+row.id,callback_data:'dry:open:'+row.id}]]};
 	const token=runtime().BOT_TOKEN;
-	const chatId=String(callbackMessage?.chat?.id||runtime().OWNER_IDS[0]);
-	const messageId=Number(callbackMessage?.message_id)||0;
-	if (key === 'avatar') {
-		// ChatPhoto 的 file_id 不能直接传给 sendPhoto（Telegram 会报 can't use file of type ChatPhoto as Photo）。
-		// 用 getFile 取原文件路径 → 下载字节 → 以 multipart 重新上传，才能查看检测时保存的头像原图。
-		let downloaded=null;
-		const storedId=String(s.originalProfile?.avatarFileId||s.avatarFileId||'').trim();
-		if(storedId){
-			try{downloaded=await downloadAdDryRunTelegramFile(token,storedId);}catch(error){console.warn('[演练原素材] 检测时头像文件下载失败，尝试当前头像:',error?.message||error);}
-		}
-		if(!downloaded&&/^\d+$/.test(String(row.user_id||''))){
-			try{
-				const photosRes=await fetch(`https://api.telegram.org/bot${token}/getUserProfilePhotos`,{
-					method:'POST',headers:{'Content-Type':'application/json'},
-					body:JSON.stringify({user_id:Number(row.user_id),limit:1}),signal:AbortSignal.timeout(15000)
-				});
-				const photos=await photosRes.json();
-				const sizes=photos?.result?.photos?.[0]||[];
-				const currentId=sizes.length?sizes[sizes.length-1]?.file_id:'';
-				if(currentId)downloaded=await downloadAdDryRunTelegramFile(token,currentId);
-			}catch(error){console.warn('[演练原素材] 当前头像读取失败:',error?.message||error);}
-		}
-		if(!downloaded)throw new Error('头像原图未取得；未用用户当前的新素材替换原现场');
-		const ext=(String(downloaded.path).match(/\.[A-Za-z0-9]+$/)||['.jpg'])[0];
-		if(messageId){
-			const edited=await editAdDryRunMediaByUpload(chatId,messageId,'photo',downloaded.blob,'avatar'+ext,caption,replyMarkup,'avatar');
-			if(edited.ok)return;
-			console.warn('[演练原素材] 当前消息换头像失败，改为发送新消息:',edited.error);
-		}
-		const form=new FormData();
-		form.append('chat_id',String(runtime().OWNER_IDS[0]));
-		form.append('photo',downloaded.blob,'avatar'+ext);
-		form.append('caption',caption);
-		form.append('reply_markup',JSON.stringify(replyMarkup));
-		const response=await fetch('https://api.telegram.org/bot'+token+'/sendPhoto',
-			{method:'POST',body:form,signal:AbortSignal.timeout(20000)});
-		const result=await response.json();
-		if(!response.ok||!result.ok)throw new Error(result.description || '头像原图发送失败');
-		return;
-	}
-	let media=key==='badge'?s.badgeMedia:key.startsWith('emoji')?s.customEmojiMedia?.[Number(key.slice(5))]:s.originalMedia;
-	if (!media?.fileId && (key==='badge' || key.startsWith('emoji'))) {
+	const readBytes=async(fileId)=>{
+		const downloaded=await downloadAdDryRunTelegramFile(token,fileId);
+		return {bytes:new Uint8Array(await downloaded.blob.arrayBuffer()),path:downloaded.path};
+	};
+	let media;
+	if(key==='avatar')media={fileId:s.originalProfile?.avatarFileId||s.avatarFileId||'',visionFileId:s.originalProfile?.avatarFileId||s.avatarFileId||'',kind:'photo'};
+	else if(key==='badge')media=s.badgeMedia;
+	else if(key.startsWith('emoji'))media=s.customEmojiMedia?.[Number(key.slice(5))];
+	else media=s.originalMedia;
+	const custom=key==='badge'||key.startsWith('emoji');
+	let emojiInfo=null;
+	if(custom){
 		const id=key==='badge'?s.badgeId:media?.id;
-		if(id)media=(await resolveCustomEmojiStickers(env,[String(id)],{requireMedia:true}))[id]?.media;
-	}
-	const fileId=media?.fileId || media?.visionFileId;
-	if(!fileId)throw new Error('原文件未取得；未用用户当前的新素材替换原现场');
-	const kind=String(media.kind||'document');
-	const editType={photo:'photo',video:'video',animation:'animation',audio:'audio',document:'document'}[kind]||'document';
-	if(messageId){
-		const edited=await editAdDryRunMediaByFileId(chatId,messageId,editType,fileId,caption,replyMarkup);
-		if(edited.ok)return;
-		// 贴纸/语音/视频消息不支持 editMessageMedia 原类型：下载后按文件重传，仍留在当前消息。
-		if(['sticker','voice','video_note','custom_emoji'].includes(kind)){
-			try{
-				const downloaded=await downloadAdDryRunTelegramFile(token,fileId);
-				const ext=(String(downloaded.path).match(/\.[A-Za-z0-9]+$/)||['.bin'])[0];
-				const uploaded=await editAdDryRunMediaByUpload(chatId,messageId,'document',downloaded.blob,'asset'+ext,caption,replyMarkup,'asset');
-				if(uploaded.ok)return;
-			}catch(error){console.warn('[演练原素材] 当前消息替换素材失败:',error?.message||error);}
+		if(id){
+			const info=(await resolveCustomEmojiStickers(env,[String(id)],{requireMedia:true}))[id],resolved=info?.media;
+			if(resolved&&(!media?.fileUniqueId||resolved.fileUniqueId===media.fileUniqueId)){media={...media,...resolved};emojiInfo=info;}
+			if(!media)media={id:String(id),kind:'sticker'};
 		}
-		console.warn('[演练原素材] 当前消息替换失败，改为发送新消息:',edited.error);
 	}
-	const method=kind==='sticker'?'sendSticker':kind==='photo'?'sendPhoto':'sendDocument';
-	const field=method==='sendSticker'?'sticker':method==='photo'?'photo':'document';
-	const body={chat_id:String(runtime().OWNER_IDS[0]),[field]:fileId,reply_markup:replyMarkup};
-	if(method!=='sendSticker')body.caption=caption;
-	const response=await fetch('https://api.telegram.org/bot'+runtime().BOT_TOKEN+'/'+method,
-		{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(15000)});
-	const result=await response.json();
-	if(!response.ok||!result.ok)throw new Error(result.description || '原素材发送失败');
+	if(!media?.fileId&&!media?.visionFileId)throw new Error('原文件未取得；未用用户当前的新素材替换原现场');
+	// 头像原文件失败时再尝试当前头像；与旧版行为一致，但优先保留检测时原素材。
+	if(key==='avatar'&&!/^[A-Za-z0-9_-]{8,}$/.test(String(media.fileId||''))&&/^\d+$/.test(String(row.user_id||''))){
+		try{
+			const photosRes=await fetch(`https://api.telegram.org/bot${token}/getUserProfilePhotos`,{
+				method:'POST',headers:{'Content-Type':'application/json'},
+				body:JSON.stringify({user_id:Number(row.user_id),limit:1}),signal:AbortSignal.timeout(15000)
+			});
+			const photos=await photosRes.json();
+			const sizes=photos?.result?.photos?.[0]||[];
+			const currentId=sizes.length?sizes[sizes.length-1]?.file_id:'';
+			if(currentId)media={...media,fileId:currentId,visionFileId:currentId};
+		}catch(_){}
+	}
+	const blocks=[],files=[];
+	const add=(type,file,name)=>{
+		const part='dry_file_'+files.length;
+		files.push({key:part,bytes:file.bytes,mime:file.mime||'application/octet-stream',name});
+		blocks.push({type,[type]:{type,media:'attach://'+part,...(type==='document'?{disable_content_type_detection:true}:{})}});
+	};
+	const emojiId=custom?(key==='badge'?s.badgeId:media.id):'';
+	const emojiBlock=custom&&/^\d+$/.test(String(emojiId||''))?{type:'paragraph',text:[{type:'custom_emoji',custom_emoji_id:String(emojiId),alternative_text:emojiInfo?.emoji||'❔'}]}:null;
+	if(emojiBlock)blocks.push(emojiBlock);
+	let previewAdded=false,previewError='';
+	const previewIds=[...new Set([media.visionFileId,media.fileId].filter(Boolean))];
+	for(const fileId of previewIds){
+		try{
+			const got=await readBytes(fileId),mime=sniffImageMime(got.bytes);
+			if(!mime)throw new Error('取得的预览不是受支持的图片');
+			add('photo',{bytes:got.bytes,mime},'preview.'+(mime==='image/jpeg'?'jpg':mime.split('/')[1]));
+			previewAdded=true;break;
+		}catch(error){previewError='预览画面获取未完成：'+toChineseErrorText(error?.message||String(error))+'。';}
+	}
+	let originalAttached=false,originalError='';
+	const kind=String(media.kind||'document');
+	const isSticker=custom||kind==='sticker';
+	if(isSticker&&media.fileId){
+		// 自定义表情/贴纸不能直接 sendSticker（Telegram 会报 can't send emoji stickers），
+		// 也不能作为 InputMedia 原类型编辑；下载原文件后作为文档放进当前消息的 rich blocks。
+		try{
+			const got=await readBytes(media.fileId);
+			const mime=sniffImageMime(got.bytes)||(got.bytes[0]===31&&got.bytes[1]===139?'application/x-tgsticker':got.bytes[0]===26&&got.bytes[1]===69?'video/webm':'application/octet-stream');
+			const ext=mime==='application/x-tgsticker'?'tgs':mime==='video/webm'?'webm':mime==='application/octet-stream'?'bin':mime.split('/')[1];
+			add('document',{bytes:got.bytes,mime},'original.'+ext);originalAttached=true;
+		}catch(error){originalError='原文件获取未完成：'+toChineseErrorText(error?.message||String(error))+'。';}
+	}else if(media.fileId&&['video','animation','document'].includes(kind)){
+		blocks.push({type:kind,[kind]:{type:kind,media:media.fileId}});
+	}
+	if(!blocks.length)throw new Error('原素材获取失败，未用用户当前的新素材替换原现场');
+	const label='演练原素材 · 流水 #'+row.id+' · '+assetLabel+'\n用户 TGID：'+row.user_id+'\n检测时保存的素材；用户当前状态可能已变化。\n'
+		+(previewError||(previewAdded?'已显示预览。':'未取得预览图片。'));
+	const keyboard=[];
+	if(/^[A-Za-z0-9_]{1,64}$/.test(String(media.setName||'')))keyboard.push([{text:custom?'打开原表情包（可查看动画）':'打开原贴纸包',url:'https://t.me/'+(custom?'addemoji/':'addstickers/')+media.setName}]);
+	keyboard.push([{text:'返回演练流水 #'+row.id,callback_data:'dry:open:'+row.id}]);
+	let visible=blocks,emojiError='';
+	for(let attempt=0;attempt<3;attempt++){
+		const text=label+(originalAttached?'\n下方附原文件，可下载查看完整内容。':originalError?'\n'+originalError:'')+(emojiError?'\n'+emojiError:'');
+		const attachments=files.filter(file=>visible.some(block=>block[block.type]?.media==='attach://'+file.key));
+		try{return await renderAdReviewPage(String(runtime().OWNER_IDS[0]||''),callbackMessage,text,keyboard,visible.length?visible:null,attachments);}
+		catch(error){
+			const raw=String(error.telegramDescription||'');
+			if(/RICH_MESSAGE_DOCUMENT_INVALID/i.test(raw)&&visible.some(block=>block.type==='document')){
+				visible=visible.filter(block=>block.type!=='document');originalAttached=false;originalError=toChineseErrorText(raw)+'。';
+			}else if(emojiBlock&&visible.includes(emojiBlock)&&/custom[_ ]emoji|premium_account_required/i.test(raw)){
+				visible=visible.filter(block=>block!==emojiBlock);emojiError=toChineseErrorText(raw)+'。';
+			}else throw error;
+		}
+	}
 }
-
 async function pushAdDryRunNotice(env, context) {
 	const row=await readAdDryRunRow(env,context?.dryRunId);
 	if(!row || row.notice_sent) return false;
