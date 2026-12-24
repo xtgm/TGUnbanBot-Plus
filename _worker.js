@@ -16123,6 +16123,11 @@ async function readAdDryRunSession(env, strict = false) {
 	catch (error) { if(strict)throw error; return null; }
 }
 
+// 关闭后的未判定现场仍允许第一主人补判：判广告会重新进入收尾处罚，判正常/未知只更新记录。
+function isAdDryRunRejudgeStatus(status) {
+	return ['open','closing','processing','partial','closed'].includes(String(status || ''));
+}
+
 async function isAdDryRunClosing(env) {
 	const session = await readAdDryRunSession(env);
 	return session?.status === 'closing';
@@ -39753,6 +39758,13 @@ async function runAdDryRunCloseJob(env,sessionId,options={}) {
 		.bind(now+300,token,id,now,now).first();
 	if(!leased){
 		const state=await env.DB.prepare('SELECT status,report_sent,next_at,lease_until FROM ad_dryrun_sessions WHERE id=?').bind(id).first();
+		if(state?.status==='closed'){
+			const pending=await env.DB.prepare("SELECT COUNT(*) AS n FROM ad_dryrun_close_cases WHERE session_id=? AND status='pending'").bind(id).first();
+			if(Number(pending?.n)>0){
+				await env.DB.prepare("UPDATE ad_dryrun_sessions SET status='processing',next_at=0,report_ready=0,report_final=0,report_sent=0,report_refresh=1,lease_until=0,lease_token='' WHERE id=? AND status='closed'").bind(id).run();
+				return runAdDryRunCloseJob(env,id,options);
+			}
+		}
 		if(state?.status==='closed'&&!state.report_sent)await sendAdDryRunCloseReport(env,id);
 		// 没拿到租约不等于收完：上一轮 job 可能被 Worker 超时打断，lease_until 还卡着 300 秒。
 		// 收尾中的会话必须自己续排，否则 1 秒自续链断掉，只能等 cron 每 10 分钟一扫才复活 —— 表现就是「收尾卡住」。
@@ -47133,8 +47145,8 @@ async function renderAdDryRunList(env, ownerId, filter = 'unjudged', page = 1, c
 		return renderAdReviewPage(owner, callbackMessage, '❌ 演练存储未就绪，暂时无法筛选现场。', [[{ text: '重试', callback_data: 'dry:list:1:unjudged' }]]);
 	}
 	const session = await readAdDryRunSession(env, true);
-	if (!session || session.status !== 'open') {
-		return renderAdReviewPage(owner, callbackMessage, '🧪 演练筛选列表\n\n当前没有进行中的演练。', [[{ text: '重试', callback_data: 'dry:list:1:unjudged' }]]);
+	if (!session) {
+		return renderAdReviewPage(owner, callbackMessage, '🧪 演练筛选列表\n\n当前没有演练记录。', [[{ text: '重试', callback_data: 'dry:list:1:unjudged' }]]);
 	}
 	const counts = await env.DB.prepare(
 		"SELECT COUNT(*) AS total,COALESCE(SUM(CASE WHEN COALESCE(decision,'')='' AND COALESCE(fp,0)=0 AND COALESCE(done,0)=0 THEN 1 ELSE 0 END),0) AS unjudged,"
@@ -47192,13 +47204,13 @@ async function renderAdDryRunList(env, ownerId, filter = 'unjudged', page = 1, c
 	]);
 	const currentLabel = (filters.find((item) => item[0] === filter) || ['', '未判定'])[1];
 	const lines = [
-		'🧪 全局演练 #' + session.id + ' · 筛选列表',
+		'🧪 全局演练 #' + session.id + ' · 筛选列表' + (session.status === 'open' ? '' : '（已结束，可补判未判定）'),
 		'',
 		'未判定 ' + (Number(counts.unjudged) || 0) + ' · 广告 ' + (Number(counts.ad) || 0)
 			+ ' · 正常 ' + (Number(counts.normal) || 0) + ' · 未知 ' + (Number(counts.unknown) || 0) + ' · 全部 ' + (Number(counts.total) || 0),
 		'当前筛选：' + currentLabel + ' · 第 ' + page + '/' + totalPages + ' 页 · 共 ' + total + ' 条',
 		'',
-		...(rows.length ? ['点下方条目打开现场逐条判定；关闭时未判定现场只归档，不处罚，后续发言继续走正常自动检测。'] : ['当前筛选下没有现场。'])
+		...(rows.length ? ['点下方条目打开现场逐条判定；关闭后的未判定现场仍可补判：判广告会重新进入收尾删除/处罚，判正常/未知不处罚。'] : ['当前筛选下没有现场。'])
 	];
 	return renderAdReviewPage(owner, callbackMessage, lines.join('\n'), keyboard);
 }
@@ -47211,7 +47223,7 @@ async function renderAdDryRunCase(env,row,callbackMessage=null,page=1,knownSessi
 	while (pages.length<Math.ceil(sources.length/6)) pages.push('本条素材选择续页');
 	page=Math.max(1,Math.min(Number(page)||1,pages.length));
 	const session=knownSession || await env.DB.prepare('SELECT status FROM ad_dryrun_sessions WHERE id=?').bind(Number(row.session_id)).first();
-	const writable=session?.status==='open' && !row.decision;
+	const writable=!row.decision && isAdDryRunRejudgeStatus(session?.status);
 	const keyboard=[];
 	for (const source of sources.slice((page-1)*6,page*6)) {
 		const line=[];
@@ -47660,12 +47672,12 @@ async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
 						await env.DB.prepare('UPDATE ad_dryrun_log SET session_id=? WHERE id=? AND session_id=0').bind(session.id,rowId).run();
 						row={...row,session_id:session.id};
 					}
-					if(session?.status!=='open'||Number(row.session_id)!==Number(session.id)||isIndependentGroup(row.chat_id))throw new Error('本轮已结束或来源已退出全局演练，未接受新标注');
+					if(!isAdDryRunRejudgeStatus(session?.status)||Number(row.session_id)!==Number(session.id)||isIndependentGroup(row.chat_id))throw new Error('本轮已结束或来源已退出全局演练，未接受新标注');
 					if(row.decision||row.done||row.fp)throw new Error('本条判定已保存，后台会自动续接；不会重复学习或处罚');
 					const sources=adDryRunSources(row),selected=JSON.parse(row.review_sources||'[]');
 					if(!sources.some(source=>source.key===key))throw new Error('该位置没有原始现场');
 					const next=selected.includes(key)?selected.filter(value=>value!==key):selected.concat(key);
-					const changed=await env.DB.prepare("UPDATE ad_dryrun_log SET review_sources=? WHERE id=? AND decision='' AND review_sources=? AND EXISTS(SELECT 1 FROM ad_dryrun_sessions s WHERE s.id=ad_dryrun_log.session_id AND s.status='open')")
+					const changed=await env.DB.prepare("UPDATE ad_dryrun_log SET review_sources=? WHERE id=? AND decision='' AND review_sources=? AND EXISTS(SELECT 1 FROM ad_dryrun_sessions s WHERE s.id=ad_dryrun_log.session_id AND s.status IN ('open','closing','processing','partial','closed'))")
 						.bind(JSON.stringify(next),rowId,row.review_sources||'').run();
 					if(Number(changed?.meta?.changes)!==1)throw new Error('本轮已冻结或选择刚刚变化，请刷新');
 					await renderAdDryRunCase(env,{...row,review_sources:JSON.stringify(next)},callbackQuery.message,Math.floor(sources.findIndex(source=>source.key===key)/6)+1,session);
@@ -47684,9 +47696,10 @@ async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
 			await env.DB.prepare('UPDATE ad_dryrun_log SET session_id=? WHERE id=? AND session_id=0').bind(session.id,rowId).run();
 			row={...row,session_id:session.id};
 		}
-		if(session?.status!=='open'||Number(row.session_id)!==Number(session.id)||isIndependentGroup(row.chat_id)){
+		if(!isAdDryRunRejudgeStatus(session?.status)||Number(row.session_id)!==Number(session.id)||isIndependentGroup(row.chat_id)){
 			await answerAdVoteCallback(callbackQuery.id,'本轮已结束或来源已退出全局演练，未接受新标注',true);return;
 		}
+		const postClose=session.status!=='open';
 		if(row.decision||row.done||row.fp){await answerAdVoteCallback(callbackQuery.id,'本条判定已保存，后台会自动续接；不会重复学习或处罚',true);return;}
 		const sources=adDryRunSources(row),selected=JSON.parse(row.review_sources||'[]');
 		const decision=action==='ok'?'ad':action==='no'?'normal':'unknown';
@@ -47694,13 +47707,17 @@ async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
 		if(decision!=='unknown'&&selected.some(value=>!sources.some(source=>source.key===value)))throw new Error('所选位置已变化，请重新核对');
 		const evaluation=decision==='unknown'?prepareAdDryRunUnknownDecision(row):prepareAdDryRunDecision(row,decision,selected);
 		const evaluationJson=serializeAdDryRunEvaluation(evaluation);
-		const saved=await env.DB.prepare("UPDATE ad_dryrun_log SET decision=?,decision_by=?,decision_at=?,verdict=?,fp=?,evaluation=?,capture_status='decided',learning_done=?,learning_next=0 WHERE id=? AND decision='' AND done=0 AND review_sources=? AND EXISTS(SELECT 1 FROM ad_dryrun_sessions s WHERE s.id=ad_dryrun_log.session_id AND s.status='open')")
+		const saved=await env.DB.prepare("UPDATE ad_dryrun_log SET decision=?,decision_by=?,decision_at=?,verdict=?,fp=?,evaluation=?,capture_status='decided',learning_done=?,learning_next=0 WHERE id=? AND decision='' AND done=0 AND review_sources=? AND EXISTS(SELECT 1 FROM ad_dryrun_sessions s WHERE s.id=ad_dryrun_log.session_id AND s.status IN ('open','closing','processing','partial','closed'))")
 			.bind(decision,actor,evaluation.drillDecision.at,evaluation.verdict,decision==='normal'?1:0,
 				evaluationJson,decision==='unknown'?1:0,rowId,row.review_sources||'').run();
 		if(Number(saved?.meta?.changes)!==1)throw new Error('标注未接受：本轮已关闭或另一条操作已先完成');
-		const answerText=decision==='ad'?'广告判定已保存并开始学习；关闭演练后处罚'
-			:decision==='normal'?'正常判定已保存，开始纠错并写入反例池'
-			:'未知判定已保存；不写正常反例，后续修改广告资料或发送广告内容将按正常检测处罚';
+		const answerText=postClose
+			?(decision==='ad'?'广告判定已保存；本轮已关闭，后台补删原消息并执行处罚/学习'
+				:decision==='normal'?'正常判定已保存；补写正常反例，不处罚'
+				:'未知判定已保存；后续继续按正常自动检测')
+			:(decision==='ad'?'广告判定已保存并开始学习；关闭演练后处罚'
+				:decision==='normal'?'正常判定已保存，开始纠错并写入反例池'
+				:'未知判定已保存；不写正常反例，后续修改广告资料或发送广告内容将按正常检测处罚');
 		await answerAdVoteCallback(callbackQuery.id,answerText);
 		const updatedRow={...row,decision,decision_by:actor,decision_at:evaluation.drillDecision.at,verdict:evaluation.verdict,
 			fp:decision==='normal'?1:0,learning_done:decision==='unknown'?1:row.learning_done,evaluation:evaluationJson};
@@ -47715,10 +47732,39 @@ async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
 			}
 			if(decision==='unknown'){
 				await watchAdDryRunUnknownUser(env,{...row,decision_by:actor},evaluation);
-			}else if(!(await queueAdDryRunTask(env,'drill_learn',rowId)))await processAdDryRunDecision(env,rowId);
+			}
+			if(postClose){
+				await applyPostCloseAdDryRunDecision(env,session,{...row,decision_by:actor},decision);
+			}else if(decision!=='unknown'){
+				if(!(await queueAdDryRunTask(env,'drill_learn',rowId)))await processAdDryRunDecision(env,rowId);
+			}
 			await renderAdDryRunCase(env,updatedRow,callbackQuery.message,1,session);
 		});
 	} catch(error) { await answerAdVoteCallback(callbackQuery.id,String(error?.message||error).slice(0,180),true); }
+}
+
+// 关闭后补判：未判定现场判广告/正常时重新挂回收尾账本并触发删除/处罚/学习；
+// 判未知只更新归档原因并刷新报告，后续继续走正常自动检测。
+async function applyPostCloseAdDryRunDecision(env, session, row, decision) {
+	const sid=Number(session.id),rid=Number(row.id);
+	if(decision==='unknown'){
+		await env.DB.prepare("UPDATE ad_dryrun_close_cases SET status='skipped',error=?,delete_done=1,delete_state='skipped' WHERE session_id=? AND row_id=?")
+			.bind('第一主人判定未知，仅归档；后续资料变化或发言走正常自动检测',sid,rid).run();
+		await env.DB.prepare('UPDATE ad_dryrun_sessions SET report_refresh=1,report_ready=1 WHERE id=?').bind(sid).run();
+		await sendAdDryRunCloseReport(env,sid,{force:true});
+		return true;
+	}
+	const changed=await env.DB.prepare("UPDATE ad_dryrun_close_cases SET status='pending',delete_done=0,delete_state='',ban_done=0,request_done=0,learning_done=0,normal_done=0,revert_done=0,normal_anchor=0,normal_tally='',error='',attempts=0,next_at=0 WHERE session_id=? AND row_id=?")
+		.bind(sid,rid).run();
+	if(Number(changed?.meta?.changes)!==1){
+		const scopes=JSON.parse(session.ban_scope_snapshot||'{}'),scope=scopes[row.chat_id]||{targets:[],policy:'excluded_independent'};
+		await env.DB.prepare('INSERT OR REPLACE INTO ad_dryrun_close_cases(session_id,row_id,status,target_group_ids,ban_policy,error,delete_done,delete_state,next_at) VALUES(?,?,?,?,?,?,?,?,?)')
+			.bind(sid,rid,'pending',JSON.stringify(scope.targets||[]),scope.policy||'excluded_independent','',0,'',0).run();
+	}
+	await env.DB.prepare('DELETE FROM ad_dryrun_close_bans WHERE session_id=? AND source_row_id=?').bind(sid,rid).run();
+	await env.DB.prepare("UPDATE ad_dryrun_sessions SET status='processing',next_at=0,report_ready=0,report_final=0,report_sent=0,report_refresh=1 WHERE id=? AND status IN ('closed','partial','processing','closing')").bind(sid).run();
+	if(!(await queueAdDryRunClose(env,sid,1)))await runAdDryRunCloseJob(env,sid);
+	return true;
 }
 
 async function processAdDryRunDecision(env,rowId,options={}) {
