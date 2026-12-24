@@ -18666,10 +18666,10 @@ async function ensureAdDryRunLogTable(env) {
 			for (const column of ['evaluation', 'fp', 'done', 'learned', 'sample',
 				'badges', 'avatars', 'images', 'shapes', 'links', 'packs', 'skeletons','fp_revert_pending','fp_revert_claim_until',
 				'session_id','source_key','decision','decision_by','decision_at','review_sources','capture_status','capture_until','capture_attempts','capture_next','notice_sent',
-				'learning_done','learning_until','learning_next','learning_error','message_date','delete_deadline','forward_message_id']) {
+				'learning_done','learning_until','learning_next','learning_error','message_date','delete_deadline','forward_message_id','ui_chat_id','ui_message_id']) {
 				if (columns.has(column)) continue;
 				missing.push(env.DB.prepare('ALTER TABLE ad_dryrun_log ADD COLUMN ' + column
-					+ (['evaluation','source_key','decision','decision_by','review_sources','capture_status','learning_error'].includes(column)
+					+ (['evaluation','source_key','decision','decision_by','review_sources','capture_status','learning_error','ui_chat_id'].includes(column)
 						? ' TEXT NOT NULL DEFAULT \'\''
 						: ' INTEGER NOT NULL DEFAULT 0')));
 			}
@@ -47372,6 +47372,22 @@ async function renderAdDryRunList(env, ownerId, filter = 'unjudged', page = 1, c
 	];
 	return renderAdReviewPage(owner, callbackMessage, lines.join('\n'), keyboard);
 }
+// 自动刷新第一主人正在看的演练现场：学习完成后原地编辑该消息，不需要再手动点刷新。
+async function refreshAdDryRunOwnerMessage(env,rowId) {
+	const row=await readAdDryRunRow(env,rowId);
+	if(!row||!row.ui_chat_id||!Number(row.ui_message_id))return false;
+	const session=await env.DB.prepare('SELECT * FROM ad_dryrun_sessions WHERE id=?').bind(Number(row.session_id)).first();
+	try{
+		await renderAdDryRunCase(env,row,{chat:{id:String(row.ui_chat_id),type:'private'},message_id:Number(row.ui_message_id)},1,session);
+		return true;
+	}catch(error){
+		const msg=String(error?.telegramDescription||error?.message||error);
+		// 消息被删除/过期/正在看其他页面时编辑失败不算系统错误，避免刷 error。
+		console.warn('[演练自动刷新] #'+Number(rowId)+' 未更新：'+msg.slice(0,200));
+		return false;
+	}
+}
+
 async function renderAdDryRunCase(env,row,callbackMessage=null,page=1,knownSession=null) {
 	const owner=String(runtime().OWNER_IDS[0] || '');
 	if (!owner) return {ok:false};
@@ -47916,9 +47932,9 @@ async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
 		if(decision!=='unknown'&&selected.some(value=>!sources.some(source=>source.key===value)))throw new Error('所选位置已变化，请重新核对');
 		const evaluation=decision==='unknown'?prepareAdDryRunUnknownDecision(row):prepareAdDryRunDecision(row,decision,selected);
 		const evaluationJson=serializeAdDryRunEvaluation(evaluation);
-		const saved=await env.DB.prepare("UPDATE ad_dryrun_log SET decision=?,decision_by=?,decision_at=?,verdict=?,fp=?,evaluation=?,capture_status='decided',learning_done=?,learning_next=0 WHERE id=? AND decision='' AND done=0 AND review_sources=? AND EXISTS(SELECT 1 FROM ad_dryrun_sessions s WHERE s.id=ad_dryrun_log.session_id AND s.status IN ('open','closing','processing','partial','closed'))")
+		const saved=await env.DB.prepare("UPDATE ad_dryrun_log SET decision=?,decision_by=?,decision_at=?,verdict=?,fp=?,evaluation=?,capture_status='decided',learning_done=?,learning_next=0,ui_chat_id=?,ui_message_id=? WHERE id=? AND decision='' AND done=0 AND review_sources=? AND EXISTS(SELECT 1 FROM ad_dryrun_sessions s WHERE s.id=ad_dryrun_log.session_id AND s.status IN ('open','closing','processing','partial','closed'))")
 			.bind(decision,actor,evaluation.drillDecision.at,evaluation.verdict,decision==='normal'?1:0,
-				evaluationJson,decision==='unknown'?1:0,rowId,row.review_sources||'').run();
+				evaluationJson,decision==='unknown'?1:0,String(callbackQuery.message?.chat?.id||''),Number(callbackQuery.message?.message_id)||0,rowId,row.review_sources||'').run();
 		if(Number(saved?.meta?.changes)!==1)throw new Error('标注未接受：本轮已关闭或另一条操作已先完成');
 		const answerText=postClose
 			?(decision==='ad'?'广告判定已保存；本轮已关闭，后台补删原消息并执行处罚/学习'
@@ -47942,6 +47958,8 @@ async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
 				await recordAdDryRunNormalUser(env,evaluation,{...row,decision_by:actor},'ad');
 			}
 			try{await resolveAdDryRunDuplicateRows(env,session,row,decision,actor,evaluation);}catch(error){console.warn('[演练重复判定] 归并失败 #'+rowId+': '+String(error?.message||error));}
+			// 先把判定结果立即刷新到当前消息；后续学习完成由 processAdDryRunDecision 自动再刷新一次。
+			await renderAdDryRunCase(env,updatedRow,callbackQuery.message,1,session);
 			if(decision==='unknown'){
 				await watchAdDryRunUnknownUser(env,{...row,decision_by:actor},evaluation);
 				try{
@@ -47957,7 +47975,6 @@ async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
 			}else if(decision!=='unknown'){
 				if(!(await queueAdDryRunTask(env,'drill_learn',rowId)))await processAdDryRunDecision(env,rowId);
 			}
-			await renderAdDryRunCase(env,updatedRow,callbackQuery.message,1,session);
 		});
 	} catch(error) { await answerAdVoteCallback(callbackQuery.id,String(error?.message||error).slice(0,180),true); }
 }
@@ -48138,6 +48155,9 @@ async function processAdDryRunDecision(env,rowId,options={}) {
 		if(Number(saved?.meta?.changes)!==1)throw new Error('演练学习进度记账失败');
 	}
 	if(!progress.complete&&options.queue!==false)await queueAdDryRunTask(env,'drill_learn',row.id,errors.length?300:1);
+	if(progress.complete||errors.length){
+		try{await refreshAdDryRunOwnerMessage(env,row.id);}catch(error){console.warn('[演练自动刷新] #'+row.id+' '+String(error?.message||error));}
+	}
 	return {complete:progress.complete===true,errors,progress:!errors.length};
 }
 
