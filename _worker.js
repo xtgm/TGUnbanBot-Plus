@@ -40106,8 +40106,11 @@ async function matchAdFalsePositive(env, input) {
 	const value = adFalsePositiveSource(input);
 	if (value.length < 4) return null;
 	try {
+		// 只扫文本反例（source!='normal_context'）：normal_context 是完整现场 SHA，
+		// 只供 hasAdNormalContextFeedback 按主键点查；演练会不断写入，不能让它把
+		// 每次 LLM 复核的这次读取拖成全表扫描。文本反例由 addAdFalsePositive 限制在 200 条内。
 		const rows = await env.DB.prepare(
-			'SELECT value, at FROM ad_false_positives ORDER BY at DESC').all();
+			"SELECT value, at FROM ad_false_positives WHERE source != 'normal_context' ORDER BY at DESC LIMIT " + AD_FALSE_POSITIVE_MAX).all();
 		const list = (rows && rows.results) || rows || [];
 		// 子串比对：本次正文里【包含】任何一条反例片段就算命中。
 		return list.find((r) => r && String(r.value) && value.includes(String(r.value))) || null;
