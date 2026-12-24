@@ -42501,8 +42501,10 @@ async function matchAdAvatarText(env, ocrText, options = {}) {
 // 只学「模型自己也判它是广告」的头像 —— 被别的通道定罪的人，头像上可能只是普通文字。
 async function learnAdAvatarText(env, ocrText, options = {}) {
 	const textHit=await matchAdAvatarText(env,ocrText);
-	if(!isReliableAdAvatarText({ocr_text:ocrText,textHit}))return false;
-	if (hasAdProtectedTechnicalContext(ocrText) && !hasAdIndependentHarmfulContent(ocrText)) return false;
+	// 第一主人已明确把这张头像选为广告位置时，不受自动可靠性词表/技术豁免拦截；
+	// 否则纯品牌名/英文名头像文字会让整个演练学习步骤返回失败。
+	if(!options.ownerConfirmed && !isReliableAdAvatarText({ocr_text:ocrText,textHit}))return false;
+	if (!options.ownerConfirmed && hasAdProtectedTechnicalContext(ocrText) && !hasAdIndependentHarmfulContent(ocrText)) return false;
 	const value = String(ocrText || '').trim().slice(0, 1200);
 	const normalized = normalizeAdAvatarText(value);
 	if (!env?.DB || normalized.length < AD_AVATAR_TEXT_MIN_LEARN_LENGTH) return false;
@@ -48011,7 +48013,7 @@ async function learnAdFeaturesOnVerdict(env, evaluation, options = {}) {
 				if (ocrText && String(avatarRow?.source || '') !== 'manual'
 					&& (options.ownerConfirmed || byAvatarText || String(avatarRow?.verdict || '') === 'ad')) {
 					const textHit=await matchAdAvatarText(env,ocrText);
-					if(options.ownerConfirmed||isReliableAdAvatarText({ocr_text:ocrText,textHit}))await step('avatar_text:'+immediateAvatar,()=>learnAdAvatarText(env, ocrText,{eventKey:options.eventKey}));
+					if(options.ownerConfirmed||isReliableAdAvatarText({ocr_text:ocrText,textHit}))await step('avatar_text:'+immediateAvatar,()=>learnAdAvatarText(env, ocrText,{eventKey:options.eventKey,ownerConfirmed:options.ownerConfirmed}));
 				}
 			} catch (_) { errors.push('avatar_text'); }
 			// 会员标跟着同一条路径学：两者都来自同一份 getChat 响应，
