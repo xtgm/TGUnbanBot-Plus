@@ -16106,7 +16106,8 @@ async function ensureAdDryRunCloseTables(env) {
 	await env.DB.prepare("CREATE TABLE IF NOT EXISTS ad_dryrun_material_labels(kind TEXT NOT NULL,material_id TEXT NOT NULL,verdict TEXT NOT NULL,row_id INTEGER NOT NULL,decided_by TEXT NOT NULL,decided_at INTEGER NOT NULL,PRIMARY KEY(kind,material_id))").run();
 	// 第一主人确认正常的用户级反例池：后续普通发言不再逐条进演练采集；
 	// 明确广告内容或资料卡变化会绕过该池并重新采集，避免把整人永久放行。
-	await env.DB.prepare("CREATE TABLE IF NOT EXISTS ad_dryrun_normal_users(user_id TEXT PRIMARY KEY,profile_key TEXT NOT NULL DEFAULT '',identity_key TEXT NOT NULL DEFAULT '',session_id INTEGER NOT NULL DEFAULT 0,row_id INTEGER NOT NULL DEFAULT 0,decided_by TEXT NOT NULL DEFAULT '',decided_at INTEGER NOT NULL DEFAULT 0,checked_at INTEGER NOT NULL DEFAULT 0,name TEXT NOT NULL DEFAULT '',username TEXT NOT NULL DEFAULT '')").run();
+	await env.DB.prepare("CREATE TABLE IF NOT EXISTS ad_dryrun_normal_users(user_id TEXT PRIMARY KEY,profile_key TEXT NOT NULL DEFAULT '',identity_key TEXT NOT NULL DEFAULT '',session_id INTEGER NOT NULL DEFAULT 0,row_id INTEGER NOT NULL DEFAULT 0,decided_by TEXT NOT NULL DEFAULT '',decided_at INTEGER NOT NULL DEFAULT 0,checked_at INTEGER NOT NULL DEFAULT 0,name TEXT NOT NULL DEFAULT '',username TEXT NOT NULL DEFAULT '',decision TEXT NOT NULL DEFAULT 'normal')").run();
+	if(!(await d1ColumnExists(env,'ad_dryrun_normal_users','decision')))await env.DB.prepare("ALTER TABLE ad_dryrun_normal_users ADD COLUMN decision TEXT NOT NULL DEFAULT 'normal'").run();
 	try {
 		const existing = await env.DB.prepare('SELECT COUNT(*) AS c FROM ad_dryrun_normal_users').first();
 		if (!Number(existing?.c)) await backfillAdDryRunNormalUsers(env);
@@ -16166,6 +16167,7 @@ async function startAdDryRunSession(env, at, legacy = false, requestUrl = '') {
 	const origin = adDryRunOrigin(env, requestUrl);
 	await env.DB.prepare("INSERT INTO ad_dryrun_sessions(start_row_id,opened_at,owner_id,boundary_note,auto_close_at,web_origin) SELECT ?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM ad_dryrun_sessions WHERE status IN ('open','closing','processing'))")
 		.bind(Number(first.id), String(at), String(runtime().OWNER_IDS[0] || ''),boundaryNote,Math.floor(Date.parse(at)/1000)+AD_DRYRUN_MAX_OPEN_SECONDS,origin).run();
+	try { await backfillAdDryRunDecidedUsers(env); } catch (error) { console.warn('[演练决策池] 回填失败:', error?.message || error); }
 	return await readAdDryRunSession(env,true);
 }
 
@@ -39321,8 +39323,9 @@ async function readAdDryRunNormalUser(env, userId) {
 	catch (_) { return null; }
 }
 
-async function recordAdDryRunNormalUser(env, evaluation, row = null) {
+async function recordAdDryRunNormalUser(env, evaluation, row = null, decision = 'normal') {
 	const snapshot = evaluation?.snapshot || {};
+	const poolDecision = ['normal','ad','unknown'].includes(String(decision)) ? String(decision) : 'normal';
 	const uid = String(row?.user_id || snapshot.sourceMessage?.from?.id || snapshot.userId || '');
 	if (!env?.DB || !/^\d+$/.test(uid) || !(await ensureAdDryRunCloseTables(env))) return false;
 	const profileKey = await adDryRunProfileKeyFromSnapshot(snapshot);
@@ -39335,11 +39338,11 @@ async function recordAdDryRunNormalUser(env, evaluation, row = null) {
 	const now = Math.floor(Date.now() / 1000);
 	try {
 		await env.DB.prepare(
-			'INSERT INTO ad_dryrun_normal_users(user_id,profile_key,identity_key,session_id,row_id,decided_by,decided_at,checked_at,name,username) VALUES(?,?,?,?,?,?,?,?,?,?) '
-			+ 'ON CONFLICT(user_id) DO UPDATE SET profile_key=excluded.profile_key,identity_key=excluded.identity_key,session_id=excluded.session_id,row_id=excluded.row_id,decided_by=excluded.decided_by,decided_at=excluded.decided_at,checked_at=0,name=excluded.name,username=excluded.username'
+			'INSERT INTO ad_dryrun_normal_users(user_id,profile_key,identity_key,session_id,row_id,decided_by,decided_at,checked_at,name,username,decision) VALUES(?,?,?,?,?,?,?,?,?,?,?) '
+			+ 'ON CONFLICT(user_id) DO UPDATE SET profile_key=excluded.profile_key,identity_key=excluded.identity_key,session_id=excluded.session_id,row_id=excluded.row_id,decided_by=excluded.decided_by,decided_at=excluded.decided_at,checked_at=0,name=excluded.name,username=excluded.username,decision=excluded.decision'
 		).bind(uid, profileKey, identityKey, Number(row?.session_id) || Number(snapshot.dryRunSessionId) || 0,
 			Number(row?.id) || 0, String(row?.decision_by || runtime().OWNER_IDS[0] || ''), now, 0,
-			String(snapshot.name || ''), String(snapshot.username || '')).run();
+			String(snapshot.name || ''), String(snapshot.username || ''), poolDecision).run();
 		return true;
 	} catch (error) {
 		console.error('[演练反例池] 写入失败:', error?.message || error);
@@ -39394,7 +39397,6 @@ async function watchAdDryRunUnknownUser(env, row, evaluation) {
 		username: snapshot.username || snapshot.originalProfile?.username || ''
 	};
 	try {
-		await deleteAdDryRunNormalUser(env, uid);
 		await upsertAdGroupMember(env, uid, row.chat_id, from, Math.floor(Date.now() / 1000), { countMessage: false });
 		await env.DB.prepare("UPDATE ad_group_members SET bio_checked_at=0,profile_hash='',last_verdict='' WHERE user_id=?").bind(uid).run();
 		return true;
@@ -39402,6 +39404,42 @@ async function watchAdDryRunUnknownUser(env, row, evaluation) {
 		console.error('[演练未知判定] 写入后续复查失败:', error?.message || error);
 		return false;
 	}
+}
+
+// 开启新一轮演练时，把历史上「最新一次人工判定」是广告/正常/未知的用户补进决策池：
+// 同一用户已经处理过结果后，后续演练不再重复生成现场；正常/未知仍允许明确广告或资料变化重新采集。
+async function backfillAdDryRunDecidedUsers(env) {
+	const owner = String(runtime().OWNER_IDS[0] || '');
+	if (!env?.DB || !owner || !(await ensureAdDryRunCloseTables(env))) return 0;
+	const rows = (await env.DB.prepare(
+		"SELECT l.id,l.user_id,l.session_id,l.decision,l.decision_by,l.evaluation FROM ad_dryrun_log l "
+		+ "WHERE l.decision IN ('ad','normal','unknown') AND l.decision_by=? AND l.id=(SELECT MAX(x.id) FROM ad_dryrun_log x WHERE x.user_id=l.user_id AND x.decision IN ('ad','normal','unknown')) "
+		+ 'ORDER BY l.id DESC LIMIT 200'
+	).bind(owner).all()).results || [];
+	let added = 0;
+	for (const row of rows) {
+		try {
+			const evaluation = adDryRunEvaluation(row), snapshot = evaluation.snapshot || {};
+			const uid = String(row.user_id || snapshot.sourceMessage?.from?.id || '');
+			if (!/^\d+$/.test(uid)) continue;
+			const profileKey = await adDryRunProfileKeyFromSnapshot(snapshot);
+			const source = snapshot.sourceMessage?.from || {
+				firstName: snapshot.originalProfile?.firstName || snapshot.name || '',
+				lastName: snapshot.originalProfile?.lastName || '',
+				username: snapshot.username || snapshot.originalProfile?.username || ''
+			};
+			const identityKey = await adDryRunIdentityKey(source);
+			let decidedAt = Number(evaluation.drillDecision?.at || snapshot.decidedAt || 0) || Math.floor(Date.now() / 1000);
+			if (decidedAt > 1e12) decidedAt = Math.floor(decidedAt / 1000);
+			await env.DB.prepare(
+				'INSERT INTO ad_dryrun_normal_users(user_id,profile_key,identity_key,session_id,row_id,decided_by,decided_at,checked_at,name,username,decision) VALUES(?,?,?,?,?,?,?,?,?,?,?) '
+				+ 'ON CONFLICT(user_id) DO UPDATE SET profile_key=excluded.profile_key,identity_key=excluded.identity_key,session_id=excluded.session_id,row_id=excluded.row_id,decided_by=excluded.decided_by,decided_at=excluded.decided_at,checked_at=0,name=excluded.name,username=excluded.username,decision=excluded.decision'
+			).bind(uid, profileKey, identityKey, Number(row.session_id) || 0, Number(row.id) || 0, String(row.decision_by || owner),
+				decidedAt, 0, String(snapshot.name || ''), String(snapshot.username || ''), String(row.decision)).run();
+			added += 1;
+		} catch (error) { console.warn('[演练决策池] 回填单条失败:', error?.message || error); }
+	}
+	return added;
 }
 
 async function deleteAdDryRunNormalUser(env, userId) {
@@ -39438,6 +39476,7 @@ async function shouldSuppressAdDryRunCapture(env, message) {
 	if (!/^\d+$/.test(uid)) return false;
 	const pool = await readAdDryRunNormalUser(env, uid);
 	if (!pool) return false;
+	if (String(pool.decision || 'normal') === 'ad') return true;
 	const identityKey = await adDryRunIdentityKey(message.from || {});
 	if (pool.identity_key && identityKey !== pool.identity_key) {
 		await deleteAdDryRunNormalUser(env, uid);
@@ -47214,12 +47253,16 @@ async function renderAdDryRunList(env, ownerId, filter = 'unjudged', page = 1, c
 	if (!(await ensureAdDryRunCloseTables(env))) {
 		return renderAdReviewPage(owner, callbackMessage, '❌ 演练存储未就绪，暂时无法筛选现场。', [[{ text: '重试', callback_data: 'dry:list:1:unjudged' }]]);
 	}
-	const session = await readAdDryRunSession(env, true);
+	let session = await readAdDryRunSession(env, true);
 	if (!session) {
 		return renderAdReviewPage(owner, callbackMessage, '🧪 演练筛选列表\n\n当前没有演练记录。', [[{ text: '重试', callback_data: 'dry:list:1:unjudged' }]]);
 	}
+	// 同一用户已在本轮有结论时，归并其余未判定流水，避免重复名字反复出现在未判定列表。
+	try { await reconcileAdDryRunDuplicateDecisions(env, session); } catch (error) { console.warn('[演练重复判定] 列表归并失败: '+String(error?.message||error)); }
+	session = await readAdDryRunSession(env, true) || session;
 	const counts = await env.DB.prepare(
 		"SELECT COUNT(*) AS total,COALESCE(SUM(CASE WHEN COALESCE(decision,'')='' AND COALESCE(fp,0)=0 AND COALESCE(done,0)=0 THEN 1 ELSE 0 END),0) AS unjudged,"
+		+ "COUNT(DISTINCT CASE WHEN COALESCE(decision,'')='' AND COALESCE(fp,0)=0 AND COALESCE(done,0)=0 THEN user_id END) AS unjudged_users,"
 		+ "COALESCE(SUM(CASE WHEN decision='ad' THEN 1 ELSE 0 END),0) AS ad,"
 		+ "COALESCE(SUM(CASE WHEN decision='normal' OR (COALESCE(decision,'')='' AND COALESCE(fp,0)=1) THEN 1 ELSE 0 END),0) AS normal,"
 		+ "COALESCE(SUM(CASE WHEN decision='unknown' THEN 1 ELSE 0 END),0) AS unknown "
@@ -47237,15 +47280,33 @@ async function renderAdDryRunList(env, ownerId, filter = 'unjudged', page = 1, c
 		: filter === 'ad' ? "decision='ad'"
 		: filter === 'normal' ? "(decision='normal' OR (COALESCE(decision,'')='' AND COALESCE(fp,0)=1))"
 		: filter === 'unknown' ? "decision='unknown'" : '1=1';
-	const order = filter === 'unjudged' ? 'id ASC' : 'id DESC';
-	const total = Number(counts[filter === 'all' ? 'total' : filter] || 0);
 	const perPage = 8;
-	const totalPages = Math.max(1, Math.ceil(total / perPage));
-	page = Math.max(1, Math.min(Number(page) || 1, totalPages));
-	const rows = (await env.DB.prepare(
-		'SELECT id,user_id,chat_id,decision,score,layer,reasons,snapshot,created_at FROM ad_dryrun_log WHERE session_id=? AND ' + where
-		+ ' ORDER BY ' + order + ' LIMIT ? OFFSET ?'
-	).bind(Number(session.id), perPage, (page - 1) * perPage).all()).results || [];
+	let total = 0, totalPages = 1, rows = [];
+	if (filter === 'unjudged') {
+		// 未判定列表按用户合并：同一用户多条未判定只显示一条，判定后其余流水自动继承同一结论。
+		const all = (await env.DB.prepare(
+			'SELECT id,user_id,chat_id,decision,score,layer,reasons,snapshot,created_at FROM ad_dryrun_log WHERE session_id=? AND ' + where + ' ORDER BY id ASC'
+		).bind(Number(session.id)).all()).results || [];
+		const groups = new Map();
+		for (const row of all) {
+			const uid = String(row.user_id || '');
+			if (!groups.has(uid)) groups.set(uid, { row, count: 0 });
+			groups.get(uid).count += 1;
+		}
+		const grouped = [...groups.values()].map((item) => ({ ...item.row, duplicate_count: item.count }));
+		total = grouped.length;
+		totalPages = Math.max(1, Math.ceil(total / perPage));
+		page = Math.max(1, Math.min(Number(page) || 1, totalPages));
+		rows = grouped.slice((page - 1) * perPage, page * perPage);
+	} else {
+		total = Number(counts[filter === 'all' ? 'total' : filter] || 0);
+		totalPages = Math.max(1, Math.ceil(total / perPage));
+		page = Math.max(1, Math.min(Number(page) || 1, totalPages));
+		rows = (await env.DB.prepare(
+			'SELECT id,user_id,chat_id,decision,score,layer,reasons,snapshot,created_at FROM ad_dryrun_log WHERE session_id=? AND ' + where
+			+ ' ORDER BY id DESC LIMIT ? OFFSET ?'
+		).bind(Number(session.id), perPage, (page - 1) * perPage).all()).results || [];
+	}
 	const rowLabel = (row) => {
 		let snap = {};
 		try { snap = JSON.parse(row.snapshot || '{}'); } catch (_) {}
@@ -47255,7 +47316,8 @@ async function renderAdDryRunList(env, ownerId, filter = 'unjudged', page = 1, c
 		const username = String(snap.username || snap.originalProfile?.username || from.username || '').trim();
 		const state = row.decision === 'ad' ? '广告' : row.decision === 'unknown' ? '未知' : (row.decision === 'normal' || Number(row.fp) === 1) ? '正常' : '未判定';
 		const shortName = name.length > 18 ? name.slice(0, 17) + '…' : name;
-		return '#' + row.id + ' · ' + state + ' · ' + shortName + (username ? ' @' + username : '');
+		const countSuffix = Number(row.duplicate_count) > 1 ? '（' + Number(row.duplicate_count) + ' 条）' : '';
+		return '#' + row.id + ' · ' + state + ' · ' + shortName + (username ? ' @' + username : '') + countSuffix;
 	};
 	const keyboard = [];
 	for (const row of rows) keyboard.push([{ text: rowLabel(row), callback_data: 'dry:open:' + row.id }]);
@@ -47273,18 +47335,18 @@ async function renderAdDryRunList(env, ownerId, filter = 'unjudged', page = 1, c
 		{ text: '🔄 刷新', callback_data: 'dry:list:' + page + ':' + filter }
 	]);
 	const currentLabel = (filters.find((item) => item[0] === filter) || ['', '未判定'])[1];
+	const unjudgedUsers = Number(counts.unjudged_users) || 0;
 	const lines = [
 		'🧪 全局演练 #' + session.id + ' · 筛选列表' + (session.status === 'open' ? '' : '（已结束，可补判未判定）'),
 		'',
-		'未判定 ' + (Number(counts.unjudged) || 0) + ' · 广告 ' + (Number(counts.ad) || 0)
+		'未判定 ' + (Number(counts.unjudged) || 0) + (unjudgedUsers ? '（' + unjudgedUsers + ' 人）' : '') + ' · 广告 ' + (Number(counts.ad) || 0)
 			+ ' · 正常 ' + (Number(counts.normal) || 0) + ' · 未知 ' + (Number(counts.unknown) || 0) + ' · 全部 ' + (Number(counts.total) || 0),
 		'当前筛选：' + currentLabel + ' · 第 ' + page + '/' + totalPages + ' 页 · 共 ' + total + ' 条',
 		'',
-		...(rows.length ? ['点下方条目打开现场逐条判定；关闭后的未判定现场仍可补判：判广告会重新进入收尾删除/处罚，判正常/未知不处罚。'] : ['当前筛选下没有现场。'])
+		...(rows.length ? ['点下方条目打开现场逐条判定；同一用户判定一次后，其余未判定流水自动继承该结论，不再重复检测。'] : ['当前筛选下没有现场。'])
 	];
 	return renderAdReviewPage(owner, callbackMessage, lines.join('\n'), keyboard);
 }
-
 async function renderAdDryRunCase(env,row,callbackMessage=null,page=1,knownSession=null) {
 	const owner=String(runtime().OWNER_IDS[0] || '');
 	if (!owner) return {ok:false};
@@ -47840,10 +47902,13 @@ async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
 				await recordAdNormalContextFeedback(env,evaluation.snapshot.groupAdContextKey);
 			}
 			if(decision==='normal'){
-				await recordAdDryRunNormalUser(env,evaluation,{...row,decision_by:actor});
+				await recordAdDryRunNormalUser(env,evaluation,{...row,decision_by:actor},'normal');
+			}else if(decision==='unknown'){
+				await recordAdDryRunNormalUser(env,evaluation,{...row,decision_by:actor},'unknown');
 			}else{
-				await deleteAdDryRunNormalUser(env,row.user_id);
+				await recordAdDryRunNormalUser(env,evaluation,{...row,decision_by:actor},'ad');
 			}
+			try{await resolveAdDryRunDuplicateRows(env,session,row,decision,actor,evaluation);}catch(error){console.warn('[演练重复判定] 归并失败 #'+rowId+': '+String(error?.message||error));}
 			if(decision==='unknown'){
 				await watchAdDryRunUnknownUser(env,{...row,decision_by:actor},evaluation);
 				try{
@@ -47862,6 +47927,77 @@ async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
 			await renderAdDryRunCase(env,updatedRow,callbackQuery.message,1,session);
 		});
 	} catch(error) { await answerAdVoteCallback(callbackQuery.id,String(error?.message||error).slice(0,180),true); }
+}
+
+// 同一用户在同一轮演练只处理一次：第一主人对某条现场下结论后，
+// 该用户其余未判定流水继承同一结论，不再留在未判定列表、也不重复学习/处罚。
+async function resolveAdDryRunDuplicateRows(env, session, row, decision, actor, parentEvaluation) {
+	const sid=Number(session?.id||row?.session_id)||0,rid=Number(row?.id)||0,uid=String(row?.user_id||'');
+	if(!env?.DB||!sid||!rid||!uid||!['ad','normal','unknown'].includes(String(decision)))return 0;
+	const dups=(await env.DB.prepare("SELECT * FROM ad_dryrun_log WHERE session_id=? AND user_id=? AND decision='' AND COALESCE(done,0)=0 AND id<>? ORDER BY id LIMIT 100")
+		.bind(sid,uid,rid).all()).results||[];
+	if(!dups.length)return 0;
+	const now=Math.floor(Date.now()/1000);let resolved=0;
+	for(const dup of dups){
+		const dupEval=adDryRunEvaluation(dup);
+		let nextEval;
+		if(decision==='ad'){
+			nextEval={...dupEval,verdict:'ban',layer:parentEvaluation?.layer||dupEval.layer,score:parentEvaluation?.score??dupEval.score,threshold:parentEvaluation?.threshold??dupEval.threshold,
+				reasons:parentEvaluation?.reasons||dupEval.reasons,positionHardBan:true,positionHardBase:true,
+				drillDecision:parentEvaluation?.drillDecision||dupEval.drillDecision,
+				learningPayload:parentEvaluation?.learningPayload||dupEval.learningPayload,
+				learningSnapshot:parentEvaluation?.learningSnapshot||dupEval.learningSnapshot,
+				globalDrillAssets:parentEvaluation?.globalDrillAssets||dupEval.globalDrillAssets,
+				featureLearning:{steps:{}},drillLearning:{steps:{},complete:true},
+				snapshot:{...dupEval.snapshot,humanReviewed:true,autoDuplicateOf:rid}};
+		}else if(decision==='normal'){
+			nextEval={...dupEval,verdict:'pass',positionHardBan:false,positionHardBase:false,
+				drillDecision:parentEvaluation?.drillDecision||dupEval.drillDecision,
+				featureLearning:{steps:{}},drillLearning:{steps:{},complete:true},
+				snapshot:{...dupEval.snapshot,humanReviewed:true,autoDuplicateOf:rid}};
+		}else{
+			nextEval={...dupEval,verdict:'unknown',
+				drillDecision:parentEvaluation?.drillDecision||dupEval.drillDecision,
+				featureLearning:{steps:{}},drillLearning:{steps:{},complete:true},
+				snapshot:{...dupEval.snapshot,humanReviewed:true,autoDuplicateOf:rid}};
+		}
+		const saved=await env.DB.prepare("UPDATE ad_dryrun_log SET decision=?,decision_by=?,decision_at=?,verdict=?,fp=?,evaluation=?,capture_status='decided',learning_done=1,learning_next=0 WHERE id=? AND decision=''")
+			.bind(decision,actor,now,decision==='ad'?'ban':decision==='normal'?'pass':'unknown',decision==='normal'?1:0,
+				serializeAdDryRunEvaluation(nextEval),dup.id).run();
+		if(Number(saved?.meta?.changes)!==1)continue;
+		if(decision==='ad'){
+			await env.DB.prepare("UPDATE ad_dryrun_close_cases SET status='pending',delete_done=0,delete_state='',ban_done=0,request_done=0,learning_done=1,normal_done=0,revert_done=0,normal_anchor=0,normal_tally='',error='',attempts=0,next_at=0 WHERE session_id=? AND row_id=?").bind(sid,dup.id).run();
+			await env.DB.prepare('DELETE FROM ad_dryrun_close_bans WHERE session_id=? AND source_row_id=?').bind(sid,dup.id).run();
+		}else if(decision==='normal'){
+			await env.DB.prepare("UPDATE ad_dryrun_close_cases SET status='done',normal_done=1,revert_done=1,learning_done=1,error='' WHERE session_id=? AND row_id=?").bind(sid,dup.id).run();
+		}else{
+			await env.DB.prepare("UPDATE ad_dryrun_close_cases SET status='skipped',error=?,delete_done=1,delete_state='skipped',learning_done=1 WHERE session_id=? AND row_id=?").bind('第一主人判定未知，仅归档；后续资料变化或发言走正常自动检测',sid,dup.id).run();
+		}
+		resolved+=1;
+	}
+	return resolved;
+}
+
+async function reconcileAdDryRunDuplicateDecisions(env, session) {
+	const sid=Number(session?.id)||0;
+	if(!env?.DB||!sid)return 0;
+	const rows=(await env.DB.prepare("SELECT l.id,l.user_id,l.decision,l.decision_by,l.evaluation FROM ad_dryrun_log l WHERE l.session_id=? AND l.decision IN ('ad','normal','unknown') AND EXISTS(SELECT 1 FROM ad_dryrun_log u WHERE u.session_id=l.session_id AND u.user_id=l.user_id AND u.decision='' AND COALESCE(u.done,0)=0) ORDER BY l.id DESC LIMIT 100")
+		.bind(sid).all()).results||[];
+	if(!rows.length)return 0;
+	const latest=new Map();for(const row of rows)if(!latest.has(String(row.user_id)))latest.set(String(row.user_id),row);
+	let resolved=0,reopen=false;
+	for(const parent of latest.values()){
+		try{
+			const count=await resolveAdDryRunDuplicateRows(env,session,parent,parent.decision,parent.decision_by,adDryRunEvaluation(parent));
+			resolved+=count;
+			if(count>0&&parent.decision==='ad')reopen=true;
+		}catch(error){console.warn('[演练重复判定] 归并失败 user='+String(parent.user_id||'')+': '+String(error?.message||error));}
+	}
+	if(reopen){
+		await env.DB.prepare("UPDATE ad_dryrun_sessions SET status='processing',next_at=0,report_ready=0,report_final=0,report_sent=0,report_refresh=1 WHERE id=? AND status IN ('closed','partial','processing','closing')").bind(sid).run();
+		if(!(await queueAdDryRunClose(env,sid,1)))await runAdDryRunCloseJob(env,sid);
+	}
+	return resolved;
 }
 
 // 关闭后补判：未判定现场判广告/正常时重新挂回收尾账本并触发删除/处罚/学习；
@@ -47913,7 +48049,7 @@ async function processAdDryRunDecision(env,rowId,options={}) {
 	try {
 		if(!isPrimaryOwner(row.decision_by)||await isIndependentGroupCurrent(env,row.chat_id))throw new Error('原判断人或来源群已不属于全局演练范围');
 		const payload=evaluation.learningPayload||{},snapshot=evaluation.snapshot;
-		if(row.decision==='ad')await deleteAdDryRunNormalUser(env,row.user_id);
+		if(row.decision==='ad')await recordAdDryRunNormalUser(env,evaluation,row,'ad');
 		const materialJobs=[];
 		if(payload.avatarId)materialJobs.push(['avatar',payload.avatarId,{fileId:snapshot.originalProfile?.avatarFileId}]);
 		if(payload.badgeId)materialJobs.push(['badge',payload.badgeId,snapshot.badgeMedia||{}]);
