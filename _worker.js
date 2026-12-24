@@ -18646,7 +18646,7 @@ async function ensureAdDryRunLogTable(env) {
 				for (const column of ['evaluation', 'fp', 'done', 'learned', 'sample',
 					'badges', 'avatars', 'images', 'shapes', 'links', 'packs', 'skeletons','fp_revert_pending','fp_revert_claim_until',
 					'session_id','source_key','decision','decision_by','decision_at','review_sources','capture_status','capture_until','capture_attempts','capture_next','notice_sent',
-					'learning_done','learning_until','learning_next','learning_error','message_date','delete_deadline']) {
+					'learning_done','learning_until','learning_next','learning_error','message_date','delete_deadline','forward_message_id']) {
 					try {
 						if (!(await d1ColumnExists(env, 'ad_dryrun_log', column))) {
 							await runD1SchemaStatement(env, 'ad_dryrun_log.' + column,
@@ -47106,6 +47106,26 @@ function adDryRunForwardTarget(row) {
 	return { chatId: cid, messageId: mid };
 }
 
+async function forwardAdDryRunOriginalToMainGroup(env, row) {
+	const rowId = Number(row?.id) || 0;
+	if (!env?.DB || !rowId) return { ok: false, error: '演练流水不存在' };
+	if (Number(row.forward_message_id) > 0) return { ok: true, skipped: true, messageId: Number(row.forward_message_id) };
+	const target = adDryRunForwardTarget(row);
+	if (!target) return { ok: false, error: '这一条没有原消息可转发' };
+	const mainGroup = String(runtime().GROUP_ID || '').trim();
+	if (!/^-?\d+$/.test(mainGroup)) return { ok: false, error: '未配置第一主群' };
+	const response = await fetch('https://api.telegram.org/bot' + runtime().BOT_TOKEN + '/forwardMessage', {
+		method: 'POST', headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ chat_id: mainGroup, from_chat_id: target.chatId, message_id: target.messageId, disable_notification: true }),
+		signal: AbortSignal.timeout(15000)
+	});
+	const result = await response.json();
+	if (!response.ok || !result.ok) return { ok: false, error: String(result?.description || ('HTTP ' + response.status)) };
+	const forwardedId = Number(result.result?.message_id) || 0;
+	if (forwardedId) await env.DB.prepare('UPDATE ad_dryrun_log SET forward_message_id=? WHERE id=? AND COALESCE(forward_message_id,0)=0').bind(forwardedId, rowId).run();
+	return { ok: true, messageId: forwardedId };
+}
+
 function adDryRunAssetLabel(source) {
 	const key = String(source?.key || '');
 	if (key === 'avatar') return '查看头像原图';
@@ -47294,10 +47314,7 @@ async function renderAdDryRunCase(env,row,callbackMessage=null,page=1,knownSessi
 	if(originalUrl)infoRow.push({text:'📍 打开原消息（群聊定位）',url:originalUrl});
 	infoRow.push({text:'🪪 资料卡快照',callback_data:'dry:profile:'+row.id});
 	keyboard.push(infoRow);
-	const copyRow=[];
-	if(originalUrl)copyRow.push({text:'📌 保存定位副本',callback_data:'dry:save:'+row.id});
-	copyRow.push({text:'📋 复制 TGID',copy_text:{text:String(row.user_id)}});
-	keyboard.push(copyRow);
+	keyboard.push([{text:'📋 复制 TGID',copy_text:{text:String(row.user_id)}}]);
 	if(writable)keyboard.push([{text:'✅ 确认所选位置是广告',callback_data:'dry:ok:'+row.id},
 		{text:'❌ 确认正常 / 误判',callback_data:'dry:no:'+row.id}]);
 	if(writable)keyboard.push([{text:'❓ 未知 / 无法判定（后续检测广告）',callback_data:'dry:unknown:'+row.id}]);
@@ -47322,7 +47339,7 @@ async function renderAdDryRunProfile(env,row,callbackMessage=null,page=1) {
 	if(profileUrl)linkButtons.push({text:'🔗 打开 Telegram 资料卡',url:profileUrl});
 	if(chatUrl)linkButtons.push({text:'💬 打开 Telegram 聊天窗口',url:chatUrl});
 	if(linkButtons.length)keyboard.push(linkButtons);
-	if(originalUrl)keyboard.push([{text:'📍 打开原消息（群聊定位）',url:originalUrl},{text:'📌 保存定位副本',callback_data:'dry:save:'+row.id}]);
+	if(originalUrl)keyboard.push([{text:'📍 打开原消息（群聊定位）',url:originalUrl}]);
 	for(const source of adDryRunSources(row).filter((item)=>['avatar','badge'].includes(item.key))){
 		keyboard.push([{text:adDryRunAssetLabel(source),callback_data:'dry:asset:'+row.id+':'+source.key}]);
 	}
@@ -47716,17 +47733,8 @@ async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
 				if(!(await ensureAdDryRunCloseTables(env)))throw new Error('演练存储未就绪');
 				const row=await readAdDryRunRow(env,rowId);
 				if(!row)throw new Error('演练流水不存在');
-				const target=adDryRunForwardTarget(row);
-				if(!target)throw new Error('这一条没有原消息可转发');
-				const mainGroup=String(runtime().GROUP_ID||'').trim();
-				if(!/^-?\d+$/.test(mainGroup))throw new Error('未配置第一主群');
-				const response=await fetch('https://api.telegram.org/bot'+runtime().BOT_TOKEN+'/forwardMessage',{
-					method:'POST',headers:{'Content-Type':'application/json'},
-					body:JSON.stringify({chat_id:mainGroup,from_chat_id:target.chatId,message_id:target.messageId,disable_notification:true}),
-					signal:AbortSignal.timeout(15000)
-				});
-				const result=await response.json();
-				if(!response.ok||!result.ok)throw new Error(String(result?.description||('HTTP '+response.status)));
+				const forwarded=await forwardAdDryRunOriginalToMainGroup(env,row);
+				if(!forwarded.ok)throw new Error(forwarded.error);
 				await answerAdVoteCallback(callbackQuery.id,'定位副本已转发到第一主群');
 			}catch(error){
 				const msg=String(error?.message||error);
@@ -47820,10 +47828,10 @@ async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
 		const answerText=postClose
 			?(decision==='ad'?'广告判定已保存；本轮已关闭，后台补删原消息并执行处罚/学习'
 				:decision==='normal'?'正常判定已保存；补写正常反例，不处罚'
-				:'未知判定已保存；后续继续按正常自动检测')
+				:'未知判定已保存；后台自动尝试备份原消息到第一主群，后续继续按正常自动检测')
 			:(decision==='ad'?'广告判定已保存并开始学习；关闭演练后处罚'
 				:decision==='normal'?'正常判定已保存，开始纠错并写入反例池'
-				:'未知判定已保存；不写正常反例，后续修改广告资料或发送广告内容将按正常检测处罚');
+				:'未知判定已保存；后台自动尝试备份原消息到第一主群，后续继续按正常检测处罚');
 		await answerAdVoteCallback(callbackQuery.id,answerText);
 		const updatedRow={...row,decision,decision_by:actor,decision_at:evaluation.drillDecision.at,verdict:evaluation.verdict,
 			fp:decision==='normal'?1:0,learning_done:decision==='unknown'?1:row.learning_done,evaluation:evaluationJson};
@@ -47838,6 +47846,13 @@ async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
 			}
 			if(decision==='unknown'){
 				await watchAdDryRunUnknownUser(env,{...row,decision_by:actor},evaluation);
+				try{
+					const forwarded=await forwardAdDryRunOriginalToMainGroup(env,row);
+					if(!forwarded.ok&&!/没有原消息|未配置/.test(String(forwarded.error||''))){
+						if(/message to forward not found|message not found|message_id_invalid/i.test(String(forwarded.error||'')))console.warn('[演练未知备份] 原消息已不存在 #'+rowId+'：'+forwarded.error);
+						else console.warn('[演练未知备份] #'+rowId+' 未保存：'+forwarded.error);
+					}
+				}catch(error){console.warn('[演练未知备份] #'+rowId+' '+String(error?.message||error));}
 			}
 			if(postClose){
 				await applyPostCloseAdDryRunDecision(env,session,{...row,decision_by:actor},decision);
