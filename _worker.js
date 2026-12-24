@@ -26482,12 +26482,13 @@ async function handleNoticeCommand(message, env, ctx) {
 	await sendTelegramMessage(chatId, [
 		'📢 <b>全体通知</b>（将发往 <b>' + noticeConfiguredGroupCount() + '</b> 个配置群）' + noticeSearchSkipNote(),
 		'',
-		'请把要广播的内容<b>作为下一条消息发给我</b>：',
-		'· 文本（支持排版）、图片、视频、文件、语音等任意消息都行',
-		'· 我会以机器人身份原样发到各配置群',
+		'<b>发送方式</b>',
+		'• 把要广播的内容<b>作为下一条消息发给我</b>',
+		'• 支持文本、图片、视频、文件、语音等任意消息',
+		'• 我会以机器人身份原样发到各配置群',
 		'',
-		'发完我给你预览并出「✅ 确认发送」按钮，点了才真正群发。',
-		'取消请发 /notice cancel（10 分钟未操作自动失效）。',
+		'发完会给出预览和「✅ 确认发送」按钮，点了才真正群发。',
+		'取消请发 <code>/notice cancel</code>（10 分钟未操作自动失效）。',
 	].join('\n'));
 	return true;
 }
@@ -51538,7 +51539,7 @@ async function handleAdVisionCommand(env, chatId, ctx) {
 		const cronImgQuota = await readImageVisionQuota(env, now, 'img');
 		const quotaLine = '📊 <b>额度</b>　头像 手动 ' + manualAvatarQuota.used + ' · cron ' + cronAvatarQuota.used
 			+ '　｜　图片 手动 ' + manualImgQuota.used + ' · cron ' + cronImgQuota.used
-			+ '<br><i>手动与 cron 各走各的池，手动跑满不会让当天 cron 早退</i>';
+			+ '\n<i>手动与 cron 各走各的池，手动跑满不会让当天 cron 早退</i>';
 		const brk = await readVisionBreakState(env, now);
 		const line = (label, s) => '<b>' + label + '</b>　队列 ' + Number(s.queued || 0)
 			+ '　完成 ' + Number(s.done || 0)
@@ -52328,9 +52329,12 @@ async function handleAdWhitelistCommand(env, chatId, ownerId, arg) {
 		lines.push('提示：一旦用 /whitelist add 添加任意域名，生效集合即切换为 D1 表内容，内置种子不再自动合并。');
 	}
 	lines.push('');
-	lines.push('支持 <code>*.example.com</code> 形式的泛域名；子域名自动向上匹配父域。');
-	lines.push('　↳ 第二重（永不学入指纹库）比第一重更关键：domain 指纹【命中即单独定罪】。'
-		+ '某域名一旦被学进去，此后任何人贴它都会被秒封 —— 白名单正是阻断这条链的入口。');
+	lines.push('支持 <code>*.example.com</code> 泛域名；子域名自动向上匹配父域。');
+	lines.push('');
+	lines.push('<b>说明</b>');
+	lines.push('• 第二重（永不学入指纹库）比第一重更关键：domain 指纹命中即单独定罪');
+	lines.push('• 某域名一旦被学进去，此后任何人贴它都会被秒封');
+	lines.push('• 白名单正是阻断这条链的入口');
 	await sendTelegramMessageChunks(chatId, lines.join('\n'));
 }
 
@@ -54955,41 +54959,47 @@ async function handleDryRunCommand(message, env, ctx = null, requestUrl = '') {
 	const retry = arg.match(/^retry\s+(\d+)$/);
 	if(retry){
 		const result=await retryAdDryRunCloseSession(env,Number(retry[1]),message);
-		await sendTelegramMessage(chatId,result.ok?'重试已登记；只补未完成步骤，已成功的删除和处罚不会重放，后台会自动续接。':'重试未执行：'+escapeHtml(result.error));return true;
+		await sendTelegramMessage(chatId,result.ok
+			? '✅ <b>重试已登记</b>\n只补未完成步骤，已成功的删除和处罚不会重放，后台会自动续接。'
+			: '❌ <b>重试未执行</b>\n' + escapeHtml(result.error));
+		return true;
 	}
 	const report = arg.match(/^report\s+(\d+)$/);
 	if(report){
 		await ensureAdDryRunCloseTables(env);
 		const session=await env.DB.prepare('SELECT * FROM ad_dryrun_sessions WHERE id=?').bind(Number(report[1])).first();
-		if(!session)await sendTelegramMessage(chatId,'演练轮次不存在。');
+		if(!session)await sendTelegramMessage(chatId,'❌ 演练轮次不存在。');
 		else if(!['closed','partial'].includes(session.status)&&!session.report_ready)await sendAdDryRunCloseProgress(env,session.id);
 		else{
 			await sendAdDryRunCloseReport(env,session.id,{force:true,requestUrl});
-			await sendTelegramMessage(chatId,'完整结果查看入口已重新生成；请点击下方汇总消息里的「在浏览器查看全部结果」按钮，不会重新处罚。');
+			await sendTelegramMessage(chatId,'✅ <b>完整结果入口已重新生成</b>\n请点击下方汇总消息里的「🌐 在浏览器查看全部结果」按钮；不会重新处罚。');
 		}
 		return true;
 	}
 	const sessionPromise = readAdDryRunSession(env).catch(() => null);
 	let state;
 	try { state = await readGlobalDryRunState(env,{strict:true}); }
-	catch (_) { await sessionPromise; await sendTelegramMessage(chatId,'无法读取演练状态，本次未切换，请稍后重试。'); return true; }
+	catch (_) { await sessionPromise; await sendTelegramMessage(chatId,'❌ 无法读取演练状态，本次未切换，请稍后重试。'); return true; }
 	if (!arg || /^(status|状态|all status|all)$/.test(arg)) {
 		const session = await sessionPromise;
 		const statusLabel = session ? ({ open: '进行中', closing: '收尾中', processing: '处理中', partial: '部分完成', closed: '已关闭' }[session.status] || session.status) : '';
 		const lines = [
 			'🧪 <b>全局演练</b>',
-			'当前状态：' + (state.on ? '开启' : '关闭'),
-			...(session ? ['当前轮次：#' + session.id + ' · ' + statusLabel] : []),
+			'',
+			'当前状态：' + (state.on ? '✅ 开启' : '⏹ 关闭'),
+			...(session ? ['当前轮次：<b>#' + session.id + '</b> · ' + statusLabel] : []),
 			'覆盖范围：非独立配置群、动态群、杀手群、辅助群（独立群不参与）',
 			'',
-			'<b>可用指令</b>',
+			'<b>🛠 可用指令</b>',
 			'• <code>/dryrun on</code> — 开启全局演练：采集所有用户现场，只有你能在私聊判定；期间不处罚',
 			'• <code>/dryrun off</code> — 关闭本轮：冻结判定，后台批量删除已确认广告并处罚/学习；完成后发汇总和浏览器报告按钮',
 			'• <code>/dryrun status</code> — 查看当前状态、轮次进度和收尾结果',
 			'• <code>/dryrun report 轮次ID</code> — 重新生成指定轮次的汇总和浏览器查看入口，不会重新处罚',
 			'• <code>/dryrun retry 轮次ID</code> — 重试指定轮次中未完成的收尾任务，不会重复已成功步骤',
 			'',
-			'判定方式：收到演练通知后，勾选实际广告位置，再点「确认所选位置是广告」；正常则点「确认正常 / 误判」。'
+			'<b>🎯 判定方式</b>',
+			'• 收到演练通知后，勾选实际广告位置，再点「确认所选位置是广告」',
+			'• 正常则点「确认正常 / 误判」'
 		];
 		await sendTelegramMessage(chatId, lines.join('\n'));
 		if (session && session.status !== 'open') await sendAdDryRunCloseProgress(env, session.id);
@@ -54998,22 +55008,54 @@ async function handleDryRunCommand(message, env, ctx = null, requestUrl = '') {
 	let on;
 	if (/^(on|开|开启|all on)$/.test(arg)) on = true;
 	else if (/^(off|关|关闭|all off)$/.test(arg)) on = false;
-	else { await sendTelegramMessage(chatId, '用法：<code>/dryrun on</code>、<code>/dryrun off</code>、<code>/dryrun status</code>、<code>/dryrun report 轮次ID</code>。'); return true; }
+	else { await sendTelegramMessage(chatId, ['用法：','• <code>/dryrun on</code>　开启全局演练','• <code>/dryrun off</code>　关闭本轮','• <code>/dryrun status</code>　查看状态','• <code>/dryrun report 轮次ID</code>　查看完整结果','• <code>/dryrun retry 轮次ID</code>　补跑未完成收尾'].join('\n')); return true; }
 	const saved = await setGlobalDryRun(env, on, message, requestUrl);
-	if (!saved.ok) { await sendTelegramMessage(chatId, '❌ 演练切换失败：' + escapeHtml(saved.error || '未知错误')); return true; }
+	if (!saved.ok) { await sendTelegramMessage(chatId, '❌ <b>演练切换失败</b>\n' + escapeHtml(saved.error || '未知错误')); return true; }
 	if (!on) {
-		const result=saved.complete
-			? saved.sessionId ? '✅ 本轮已关闭，已判定记录处理完成。'+(saved.reportSent?'最终结果已私聊发送。':'完整结果正在生成。') : '✅ 当前没有开启的演练。'
-			: '⏳ 演练已关闭，本轮边界及人工判定已冻结。优先按群批量删除已确认广告，后台分批完成处罚与剩余学习；未判定只归档。'
-				+ (saved.partial?'当前仍有失败项，已保存回执并自动重试。':'')
-				+ '\n无需重复发送关闭命令。完成后自动发送汇总和浏览器查看入口；进度：<code>/dryrun status</code>。';
-		await sendTelegramMessage(chatId,result);return true;
+		const result = saved.complete
+			? saved.sessionId
+				? '✅ <b>本轮已关闭，已判定记录处理完成</b>' + (saved.reportSent ? '\n最终结果已私聊发送。' : '\n完整结果正在生成。')
+				: '✅ 当前没有开启的演练。'
+			: [
+				'⏳ <b>演练已关闭</b>',
+				'本轮边界及人工判定已冻结，未判定只归档。',
+				'',
+				'<b>后台处理</b>',
+				'• 优先按群批量删除已确认广告',
+				'• 分批完成处罚与剩余学习',
+				(saved.partial ? '• 当前仍有失败项，已保存回执并自动重试' : ''),
+				'',
+				'无需重复发送关闭命令；完成后自动发送汇总和浏览器查看入口。',
+				'进度：<code>/dryrun status</code>'
+			].filter(Boolean).join('\n');
+		await sendTelegramMessage(chatId, result);
+		return true;
 	}
-	await sendTelegramMessage(chatId,'🧪 <b>全局演练已开启</b>\n非独立配置群、动态群、杀手群及辅助群，共 '+globalDryRunScopeGroupIds().length+' 群；独立群不参与。'
-		+'\n所有收到的用户现场进入演练，只有第一主人本人在 Telegram 私聊查看、勾选证据和判定。广告只学习选中的位置；正常现场进入反例池，单独勾选的正常素材才标为素材反例。'
-		+'\n<b>演练期间不处罚。</b>判定后立即记录并后台学习，关闭后才分批删除、拒绝申请和处罚。'
-		+'\n<b>时间保护：</b>本轮最长 24 小时；消息按原发送时间计算，普通删除须不足 48 小时，通常预留 12 小时收尾，收到更旧的历史编辑会立即提前结束。自动结束会私聊通知。'
-		+'\n结束请发送 <code>/dryrun off</code>，关闭后不再接受本轮新判定。');
+	await sendTelegramMessage(chatId, [
+		'🧪 <b>全局演练已开启</b>',
+		'',
+		'<b>📋 范围</b>',
+		'非独立配置群、动态群、杀手群及辅助群，共 <b>' + globalDryRunScopeGroupIds().length + '</b> 群',
+		'独立群不参与',
+		'',
+		'<b>🎯 判定方式</b>',
+		'• 所有收到的用户现场进入演练',
+		'• 仅第一主人本人在 Telegram 私聊查看、勾选证据并判定',
+		'• 广告只学习选中的位置；正常现场进入反例池',
+		'• 单独勾选的正常素材才标为素材反例',
+		'',
+		'<b>🛡 期间不处罚</b>',
+		'• 判定后立即记录并后台学习',
+		'• 关闭后才分批删除、拒绝申请和处罚',
+		'',
+		'<b>⏱ 时间保护</b>',
+		'• 本轮最长 24 小时',
+		'• 消息按原发送时间计算，普通删除须不足 48 小时',
+		'• 通常预留 12 小时收尾；收到更旧的历史编辑会立即提前结束',
+		'• 自动结束会私聊通知',
+		'',
+		'结束请发送 <code>/dryrun off</code>，关闭后不再接受本轮新判定。'
+	].join('\n'));
 	return true;
 }
 
