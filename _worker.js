@@ -47765,10 +47765,13 @@ async function enforceAdDetection(env, input, evaluation, options = {}) {
 	let automaticRoute = null;
 	if (automatic) {
 		try {
-		automaticRoute = await resolveAutomaticAdTargets(env,chatId,options);
-			// 【2026-11-26 主人口径】跨群联动取消：即使范围解析返回多个群，也只保留事发群。
-			automaticScopeGroupIds = automaticRoute.groupIds.filter((gid) => String(gid) === String(chatId));
-			if (!automaticScopeGroupIds.length) automaticScopeGroupIds = [String(chatId)];
+			automaticRoute = await resolveAutomaticAdTargets(env,chatId,options);
+			// 【2026-11-26 主人口径】日常自动处置跨群联动取消，只保留事发群；
+			// 【2026-12-24 演练收尾例外】冻结的多群目标必须全部执行，否则除来源群外全部卡失败。
+			automaticScopeGroupIds = options.drillCloseReplay === true
+				? automaticRoute.groupIds
+				: automaticRoute.groupIds.filter((gid) => String(gid) === String(chatId));
+			if (!automaticScopeGroupIds.length && options.drillCloseReplay !== true) automaticScopeGroupIds = [String(chatId)];
 			localScope = automaticRoute.local;
 			runtime().INDEPENDENT_GROUP_IDS = automaticRoute.independentIds;
 			if (localScope && (await resolveLocalAdDetectionSkip(env,chatId,userId)) === 'whitelisted') return { banned:false,seq:null,reason:'whitelisted' };
