@@ -1132,6 +1132,7 @@ const MINI_APP_BODY_LIMIT = 32768;
 const MINI_APP_NOTICE_MEDIA_BODY_LIMIT = 25 * 1024 * 1024;
 const MINI_APP_NOTICE_PHOTO_MAX_BYTES = 10 * 1024 * 1024;
 const MINI_APP_NOTICE_VIDEO_MAX_BYTES = 20 * 1024 * 1024;
+const MINI_APP_NOTICE_DOCUMENT_MAX_BYTES = 20 * 1024 * 1024;
 
 function miniAppJson(data, status = 200) {
 	return new Response(JSON.stringify(data), { status, headers: {
@@ -1605,7 +1606,8 @@ function renderMiniAppHtml() {
               <textarea id="notice-text" class="textarea" maxlength="4096" placeholder="输入通知文字；选择图片/视频后这里作为配文"></textarea>
               <label class="field" for="notice-file" style="margin:0">图片 / 视频（可选）</label>
               <input id="notice-file" class="input notice-file" type="file" accept="image/*,video/*">
-              <div id="notice-file-info" class="form-hint">未选择媒体：发送纯文字。可上传图片（≤10MB）或视频（≤20MB），选择后上方文字作为配文（≤1024 字）。</div>
+              <div id="notice-file-info" class="form-hint">未选择媒体：发送纯文字。可上传图片（≤10MB，以文件发送≤20MB）或视频（≤20MB），选择后上方文字作为配文（≤1024 字）。</div>
+              <label class="subtle" style="display:flex;align-items:center;gap:6px"><input id="notice-as-file" type="checkbox">以文件形式发送（保留原图/原视频，不压缩）</label>
               <div class="compose-foot"><span id="notice-char" class="char-count">0 / 4096</span><label class="subtle" style="display:flex;align-items:center;gap:6px"><input id="notice-silent" type="checkbox">静默发送（不响铃）</label></div>
               <button id="notice-send" class="button primary" type="button">发送通知</button>
             </div>
@@ -1838,28 +1840,31 @@ function renderMiniAppHtml() {
     }
     function noticeCharLimit() { var file = $('notice-file').files && $('notice-file').files[0]; return file ? 1024 : 4096; }
     function updateNoticeChar() { var length = $('notice-text').value.length; var limit = noticeCharLimit(); var label = $('notice-char'); label.textContent = length + ' / ' + limit + (limit === 1024 ? '（配文）' : ''); label.className = 'char-count' + (length > limit ? ' over' : ''); }
-    function describeNoticeFile(file) { if (!file) return '未选择媒体：发送纯文字。可上传图片（≤10MB）或视频（≤20MB），选择后上方文字作为配文（≤1024 字）。'; var type = String(file.type || ''); var isVideo = /^video\//i.test(type); var size = Number(file.size || 0); var limit = isVideo ? 20 : 10; return '已选择' + (isVideo ? '视频' : '图片') + '：' + file.name + '（' + (size >= 1048576 ? (size / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.ceil(size / 1024)) + ' KB') + '，上限 ' + limit + 'MB）；上方文字作为配文，最多 1024 字。'; }
+    function describeNoticeFile(file) { if (!file) return '未选择媒体：发送纯文字。可上传图片（≤10MB）或视频（≤20MB），勾选「以文件形式发送」可保留原文件（≤20MB），配文最多 1024 字。'; var type = String(file.type || ''); var isVideo = /^video\//i.test(type); var size = Number(file.size || 0); var limit = isVideo ? 20 : 10; return '已选择' + (isVideo ? '视频' : '图片') + '：' + file.name + '（' + (size >= 1048576 ? (size / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.ceil(size / 1024)) + ' KB') + '，普通发送上限 ' + limit + 'MB / 文件发送上限 20MB）；上方文字作为配文，最多 1024 字。'; }
     async function prepareNotice() {
       var file = $('notice-file').files && $('notice-file').files[0] || null;
       var content = $('notice-text').value.trim();
       if (!file && !content) { toast('请输入通知内容，或选择图片/视频。', 'error'); $('notice-text').focus(); return null; }
       var isVideo = false;
+      var asFile = $('notice-as-file') && $('notice-as-file').checked === true;
       if (file) {
         var type = String(file.type || ''); var name = String(file.name || '');
         isVideo = /^video\//i.test(type) || (!/^image\//i.test(type) && /\.(mp4|mov|webm|mkv|m4v)$/i.test(name));
         var isImage = /^image\//i.test(type) || (!isVideo && /\.(jpe?g|png|gif|webp|bmp)$/i.test(name));
         if (!isVideo && !isImage) { toast('只支持图片或视频文件。', 'error'); $('notice-file').focus(); return null; }
         if (content.length > 1024) { toast('媒体配文不能超过 1024 字。', 'error'); $('notice-text').focus(); return null; }
-        if (file.size > (isVideo ? 20 : 10) * 1024 * 1024) { toast(isVideo ? '视频不能超过 20MB。' : '图片不能超过 10MB。', 'error'); return null; }
+        var maxMB = asFile ? 20 : (isVideo ? 20 : 10);
+        if (file.size > maxMB * 1024 * 1024) { toast('文件不能超过 ' + maxMB + 'MB。', 'error'); return null; }
       } else if (content.length > 4096) { toast('通知内容不能超过 4096 字。', 'error'); return null; }
       var chatId = $('notice-target').value; var groups = (Array.isArray(state.groups) ? state.groups : []).filter(function (group) { return !group.noNotice; });
       var targetName = '全部治理群组（' + groups.length + ' 个）';
       if (chatId) { var found = groups.find(function (group) { return String(group.chatId) === chatId; }); targetName = found ? text(found.title, '未命名群组') + ' · ' + chatId : chatId; }
       var silent = $('notice-silent').checked;
-      var preview = file ? ('媒体：' + file.name + '（' + (isVideo ? '视频' : '图片') + '）' + (content ? '\n配文：' + content.slice(0, 200) : '')) : content.slice(0, 200);
-      var approved = await confirmAction({ title: '确认发送这条通知？', description: '将发送到：' + targetName + '\n\n' + preview + (content.length > 200 ? '…' : ''), object: silent ? '静默发送（不响铃）' : '', warning: chatId ? '' : '这会发往全部治理群组，发出后无法撤回。', label: '确认发送' });
+      var preview = file ? ('媒体：' + file.name + '（' + (isVideo ? '视频' : '图片') + (asFile ? ' · 以文件形式发送' : '') + '）' + (content ? '\n配文：' + content.slice(0, 200) : '')) : content.slice(0, 200);
+      var tags = []; if (silent) tags.push('静默发送（不响铃）'); if (file && asFile) tags.push('以文件形式发送');
+      var approved = await confirmAction({ title: '确认发送这条通知？', description: '将发送到：' + targetName + '\n\n' + preview + (content.length > 200 ? '…' : ''), object: tags.join(' · '), warning: chatId ? '' : '这会发往全部治理群组，发出后无法撤回。', label: '确认发送' });
       if (!approved) return null;
-      return { content: content, chatId: chatId, silent: silent, targetName: targetName, file: file };
+      return { content: content, chatId: chatId, silent: silent, targetName: targetName, file: file, asFile: file ? asFile : false };
     }
     async function deliverNotice(job) {
       var result;
@@ -1869,6 +1874,7 @@ function renderMiniAppHtml() {
         form.append('text', job.content || '');
         if (job.chatId) form.append('chatId', job.chatId);
         if (job.silent) form.append('silent', 'true');
+        if (job.asFile) form.append('asFile', 'true');
         form.append('file', job.file, job.file.name || 'notice-media');
         result = await apiUpload('notice/send', form);
       } else {
@@ -1877,7 +1883,7 @@ function renderMiniAppHtml() {
       var failures = result && Array.isArray(result.failures) ? result.failures : [];
       var message = result && result.complete === false ? '已发送 ' + result.sent + '/' + result.total + ' 个群组，' + failures.length + ' 个失败。' : '已发送到 ' + (result && result.sent !== undefined ? result.sent : 0) + ' 个群组。';
       toast(message, failures.length ? 'error' : 'success');
-      if (!failures.length && job.file) { $('notice-file').value = ''; $('notice-text').maxLength = 4096; $('notice-file-info').textContent = describeNoticeFile(null); updateNoticeChar(); }
+      if (!failures.length && job.file) { $('notice-file').value = ''; $('notice-text').maxLength = 4096; if ($('notice-as-file')) $('notice-as-file').checked = false; $('notice-file-info').textContent = describeNoticeFile(null); updateNoticeChar(); }
       var container = $('notice-result'); container.replaceChildren();
       var card = element('article', 'card'); card.append(element('h3', 'card-title', '最近一次发送'), element('div', 'card-subtitle', job.targetName + ' · ' + date(Date.now())));
       var grid = element('div', 'stat-grid');
@@ -2129,7 +2135,8 @@ const KILLER_MINI_APP_HTML_BODY = String.raw`<body>
               <label class="sr-only" for="notice-text">通知内容</label><textarea id="notice-text" class="textarea" maxlength="4096" placeholder="输入通知文字；选择图片/视频后这里作为配文"></textarea>
               <label class="field" for="notice-file" style="margin:0">图片 / 视频（可选）</label>
               <input id="notice-file" class="input notice-file" type="file" accept="image/*,video/*">
-              <div id="notice-file-info" class="form-hint">未选择媒体：发送纯文字。可上传图片（≤10MB）或视频（≤20MB），选择后上方文字作为配文（≤1024 字）。</div>
+              <div id="notice-file-info" class="form-hint">未选择媒体：发送纯文字。可上传图片（≤10MB，以文件发送≤20MB）或视频（≤20MB），选择后上方文字作为配文（≤1024 字）。</div>
+              <label class="subtle" style="display:flex;align-items:center;gap:6px"><input id="notice-as-file" type="checkbox">以文件形式发送（保留原图/原视频，不压缩）</label>
               <div class="compose-foot"><span id="notice-char" class="char-count">0 / 4096</span><label class="subtle" style="display:flex;align-items:center;gap:6px"><input id="notice-silent" type="checkbox">静默发送（不响铃）</label></div>
               <button id="notice-send" class="button primary" type="button">发送通知</button>
             </div>
@@ -2298,34 +2305,37 @@ const KILLER_MINI_APP_HTML_SCRIPT = String.raw`  <script>
     }
     function noticeCharLimit() { var file = $('notice-file').files && $('notice-file').files[0]; return file ? 1024 : 4096; }
     function updateNoticeChar() { var length = $('notice-text').value.length; var limit = noticeCharLimit(); var label = $('notice-char'); label.textContent = length + ' / ' + limit + (limit === 1024 ? '（配文）' : ''); label.className = 'char-count' + (length > limit ? ' over' : ''); }
-    function describeNoticeFile(file) { if (!file) return '未选择媒体：发送纯文字。可上传图片（≤10MB）或视频（≤20MB），选择后上方文字作为配文（≤1024 字）。'; var type = String(file.type || ''); var isVideo = /^video\//i.test(type); var size = Number(file.size || 0); var limit = isVideo ? 20 : 10; return '已选择' + (isVideo ? '视频' : '图片') + '：' + file.name + '（' + (size >= 1048576 ? (size / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.ceil(size / 1024)) + ' KB') + '，上限 ' + limit + 'MB）；上方文字作为配文，最多 1024 字。'; }
+    function describeNoticeFile(file) { if (!file) return '未选择媒体：发送纯文字。可上传图片（≤10MB）或视频（≤20MB），勾选「以文件形式发送」可保留原文件（≤20MB），配文最多 1024 字。'; var type = String(file.type || ''); var isVideo = /^video\//i.test(type); var size = Number(file.size || 0); var limit = isVideo ? 20 : 10; return '已选择' + (isVideo ? '视频' : '图片') + '：' + file.name + '（' + (size >= 1048576 ? (size / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.ceil(size / 1024)) + ' KB') + '，普通发送上限 ' + limit + 'MB / 文件发送上限 20MB）；上方文字作为配文，最多 1024 字。'; }
     async function sendNotice() {
       var file = $('notice-file').files && $('notice-file').files[0] || null;
       var content = $('notice-text').value.trim();
       if (!file && !content) { toast('请输入通知内容，或选择图片/视频。', 'error'); return; }
       var isVideo = false;
+      var asFile = $('notice-as-file') && $('notice-as-file').checked === true;
       if (file) {
         var type = String(file.type || ''); var name = String(file.name || '');
         isVideo = /^video\//i.test(type) || (!/^image\//i.test(type) && /\.(mp4|mov|webm|mkv|m4v)$/i.test(name));
         var isImage = /^image\//i.test(type) || (!isVideo && /\.(jpe?g|png|gif|webp|bmp)$/i.test(name));
         if (!isVideo && !isImage) { toast('只支持图片或视频文件。', 'error'); return; }
         if (content.length > 1024) { toast('媒体配文不能超过 1024 字。', 'error'); return; }
-        if (file.size > (isVideo ? 20 : 10) * 1024 * 1024) { toast(isVideo ? '视频不能超过 20MB。' : '图片不能超过 10MB。', 'error'); return; }
+        var maxMB = asFile ? 20 : (isVideo ? 20 : 10);
+        if (file.size > maxMB * 1024 * 1024) { toast('文件不能超过 ' + maxMB + 'MB。', 'error'); return; }
       } else if (content.length > 4096) { toast('通知内容不能超过 4096 字。', 'error'); return; }
       var chatId = $('notice-target').value; var targetName = chatId ? groupName(chatId) : '全部杀手群（' + state.groups.length + ' 个）'; var silent = $('notice-silent').checked;
-      var preview = file ? ('媒体：' + file.name + '（' + (isVideo ? '视频' : '图片') + '）' + (content ? '\n配文：' + content.slice(0, 200) : '')) : content.slice(0, 200);
-      var approved = await confirmAction({ title: '确认发送这条通知？', description: '将发送到：' + targetName + '\n\n' + preview + (content.length > 200 ? '…' : ''), object: silent ? '静默发送（不响铃）' : '', warning: '发出后无法撤回，第一主人会收到抄送。', label: '确认发送' }); if (!approved) return;
+      var preview = file ? ('媒体：' + file.name + '（' + (isVideo ? '视频' : '图片') + (asFile ? ' · 以文件形式发送' : '') + '）' + (content ? '\n配文：' + content.slice(0, 200) : '')) : content.slice(0, 200);
+      var tags = []; if (silent) tags.push('静默发送（不响铃）'); if (file && asFile) tags.push('以文件形式发送');
+      var approved = await confirmAction({ title: '确认发送这条通知？', description: '将发送到：' + targetName + '\n\n' + preview + (content.length > 200 ? '…' : ''), object: tags.join(' · '), warning: '发出后无法撤回，第一主人会收到抄送。', label: '确认发送' }); if (!approved) return;
       await actionButton($('notice-send'), 'notice', async function () {
         var result;
         if (file) {
-          var form = new FormData(); form.append('initData', tg && tg.initData || ''); form.append('text', content || ''); if (chatId) form.append('chatId', chatId); if (silent) form.append('silent', 'true'); form.append('file', file, file.name || 'notice-media');
+          var form = new FormData(); form.append('initData', tg && tg.initData || ''); form.append('text', content || ''); if (chatId) form.append('chatId', chatId); if (silent) form.append('silent', 'true'); if (asFile) form.append('asFile', 'true'); form.append('file', file, file.name || 'notice-media');
           result = await apiUpload('notice/send', form);
         } else {
           result = await api('notice/send', { text: content, chatId: chatId || undefined, silent: silent });
         }
         var failures = Array.isArray(result && result.failures) ? result.failures : [];
         toast('已发送到 ' + count(result && result.sent) + '/' + count(result && result.total) + ' 个杀手群。', failures.length ? 'error' : 'success');
-        if (!failures.length && file) { $('notice-file').value = ''; $('notice-text').maxLength = 4096; $('notice-file-info').textContent = describeNoticeFile(null); updateNoticeChar(); }
+        if (!failures.length && file) { $('notice-file').value = ''; $('notice-text').maxLength = 4096; if ($('notice-as-file')) $('notice-as-file').checked = false; $('notice-file-info').textContent = describeNoticeFile(null); updateNoticeChar(); }
         var box = $('notice-result'); box.replaceChildren(); var card = element('article', 'card'); card.append(element('h3', 'card-title', '最近一次发送'), element('div', 'card-subtitle', targetName + ' · ' + date(Date.now()))); failures.forEach(function (row) { card.append(element('div', 'subtle', groupName(row.groupId) + '：' + text(row.error, '未送达'))); }); box.append(card);
       });
     }
@@ -2498,6 +2508,7 @@ async function handleMiniAppApi(request, env, ctx, url = new URL(request.url)) {
 				text: String(form.get('text') || ''),
 				chatId: String(form.get('chatId') || ''),
 				silent: String(form.get('silent') || '') === 'true',
+				asFile: String(form.get('asFile') || '') === 'true',
 				noticeMedia: file && typeof file === 'object' && typeof file.arrayBuffer === 'function' ? file : null
 			};
 		} else {
@@ -3440,6 +3451,7 @@ async function miniAppSearch(env, payload) {
 async function miniAppNoticeSend(env, payload) {
 	const media = payload?.noticeMedia && typeof payload.noticeMedia === 'object' ? payload.noticeMedia : null;
 	const text = String(payload?.text || '').trim();
+	const asFile = Boolean(media) && payload?.asFile === true;
 	let mediaKind = '';
 	if (media) {
 		const type = String(media.type || '').toLowerCase();
@@ -3447,8 +3459,9 @@ async function miniAppNoticeSend(env, payload) {
 		const isVideo = /^video\//.test(type) || (!/^image\//.test(type) && /\.(mp4|mov|webm|mkv|m4v)$/i.test(name));
 		const isImage = /^image\//.test(type) || (!isVideo && /\.(jpe?g|png|gif|webp|bmp)$/i.test(name));
 		if (!isVideo && !isImage) throw new MiniAppError(400, '只支持图片或视频文件');
-		if (Number(media.size || 0) > (isVideo ? MINI_APP_NOTICE_VIDEO_MAX_BYTES : MINI_APP_NOTICE_PHOTO_MAX_BYTES)) {
-			throw new MiniAppError(413, isVideo ? '视频不能超过 20MB' : '图片不能超过 10MB');
+		const maxBytes = asFile ? MINI_APP_NOTICE_DOCUMENT_MAX_BYTES : (isVideo ? MINI_APP_NOTICE_VIDEO_MAX_BYTES : MINI_APP_NOTICE_PHOTO_MAX_BYTES);
+		if (Number(media.size || 0) > maxBytes) {
+			throw new MiniAppError(413, asFile ? '文件不能超过 20MB' : (isVideo ? '视频不能超过 20MB' : '图片不能超过 10MB'));
 		}
 		if (text.length > 1024) throw new MiniAppError(400, '媒体配文不能超过 1024 字');
 		mediaKind = isVideo ? 'video' : 'photo';
@@ -3466,7 +3479,7 @@ async function miniAppNoticeSend(env, payload) {
 	if (!target && !groups.length) throw new MiniAppError(400, '除杀手群 / 搜索群外没有可通知的群组');
 	const targets = target ? [target] : groups;
 	const result = media
-		? await sendMiniAppNoticeMedia(targets, media, mediaKind, text, payload?.silent === true)
+		? await sendMiniAppNoticeMedia(targets, media, mediaKind, text, payload?.silent === true, asFile)
 		: await sendMiniAppNoticeText(targets, text, payload?.silent === true);
 	return { ...result, skipped: target ? 0 : skipped };
 }
@@ -3505,9 +3518,9 @@ async function sendMiniAppNoticeText(groups, text, silent) {
 }
 
 // 图片 / 视频群发：同一份上传文件按群并发 3 发送，避免一次性占满内存和 Telegram 上传限制。
-async function sendMiniAppNoticeMedia(groups, media, kind, caption, silent) {
-	const method = kind === 'video' ? 'sendVideo' : 'sendPhoto';
-	const field = kind === 'video' ? 'video' : 'photo';
+async function sendMiniAppNoticeMedia(groups, media, kind, caption, silent, asFile = false) {
+	const method = asFile ? 'sendDocument' : (kind === 'video' ? 'sendVideo' : 'sendPhoto');
+	const field = asFile ? 'document' : (kind === 'video' ? 'video' : 'photo');
 	const fileName = String(media.name || '') || (kind === 'video' ? 'notice.mp4' : 'notice.jpg');
 	const results = await mapWithConcurrency(groups, 3, async (groupId) => {
 		try {
@@ -3838,6 +3851,7 @@ async function killerMiniAppSearch(env, payload) {
 async function killerMiniAppNoticeSend(env, payload, auth) {
 	const media = payload?.noticeMedia && typeof payload.noticeMedia === 'object' ? payload.noticeMedia : null;
 	const text = String(payload?.text || '').trim();
+	const asFile = Boolean(media) && payload?.asFile === true;
 	let mediaKind = '';
 	if (media) {
 		const type = String(media.type || '').toLowerCase();
@@ -3845,8 +3859,9 @@ async function killerMiniAppNoticeSend(env, payload, auth) {
 		const isVideo = /^video\//.test(type) || (!/^image\//.test(type) && /\.(mp4|mov|webm|mkv|m4v)$/i.test(name));
 		const isImage = /^image\//.test(type) || (!isVideo && /\.(jpe?g|png|gif|webp|bmp)$/i.test(name));
 		if (!isVideo && !isImage) throw new MiniAppError(400, '只支持图片或视频文件');
-		if (Number(media.size || 0) > (isVideo ? MINI_APP_NOTICE_VIDEO_MAX_BYTES : MINI_APP_NOTICE_PHOTO_MAX_BYTES)) {
-			throw new MiniAppError(413, isVideo ? '视频不能超过 20MB' : '图片不能超过 10MB');
+		const maxBytes = asFile ? MINI_APP_NOTICE_DOCUMENT_MAX_BYTES : (isVideo ? MINI_APP_NOTICE_VIDEO_MAX_BYTES : MINI_APP_NOTICE_PHOTO_MAX_BYTES);
+		if (Number(media.size || 0) > maxBytes) {
+			throw new MiniAppError(413, asFile ? '文件不能超过 20MB' : (isVideo ? '视频不能超过 20MB' : '图片不能超过 10MB'));
 		}
 		if (text.length > 1024) throw new MiniAppError(400, '媒体配文不能超过 1024 字');
 		mediaKind = isVideo ? 'video' : 'photo';
@@ -3857,9 +3872,9 @@ async function killerMiniAppNoticeSend(env, payload, auth) {
 	const target = killerMiniAppGroupArg(payload);
 	const groups = target ? [target] : killerScopeGroupIds();
 	const result = media
-		? await sendMiniAppNoticeMedia(groups, media, mediaKind, text, payload?.silent === true)
+		? await sendMiniAppNoticeMedia(groups, media, mediaKind, text, payload?.silent === true, asFile)
 		: await sendMiniAppNoticeText(groups, text, payload?.silent === true);
-	const mediaLabel = media ? ('[' + (mediaKind === 'video' ? '视频' : '图片') + '] ' + String(media.name || '')) : '';
+	const mediaLabel = media ? ('[' + (asFile ? '文件·' : '') + (mediaKind === 'video' ? '视频' : '图片') + '] ' + String(media.name || '')) : '';
 	const summary = media
 		? (mediaLabel + (text ? ' 配文：' + text : '')).slice(0, 300) + ((mediaLabel.length + text.length > 300) ? '…' : '')
 		: text.slice(0, 300) + (text.length > 300 ? '…' : '');
