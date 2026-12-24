@@ -17167,13 +17167,15 @@ async function renderAdReviewPage(actorId,callbackMessage,text,keyboard,blocks=n
 	// 无用户名用户不允许 tg://user?id= 作为 URL 按钮时，Telegram 会拒绝整条消息
 	// （BUTTON_USER_PRIVACY_RESTRICTED）。保留 URL 按钮给允许的用户；受限时自动降级为
 	// 回调按钮，绝不让演练通知/现场刷新失败。
-	if((!response.ok||!result.ok)&&/BUTTON_USER_PRIVACY_RESTRICTED/i.test(String(result.description||''))){
+	if((!response.ok||!result.ok)&&/BUTTON_USER_PRIVACY_RESTRICTED|URL_INVALID|BUTTON_URL_INVALID/i.test(String(result.description||''))){
 		let changed=false;
 		const sanitized=keyboard.map(row=>row.map(btn=>{
-			const m=btn&&typeof btn.url==='string'?btn.url.match(/^tg:\/\/user\?id=(\d+)$/):null;
-			if(!m)return btn;
-			changed=true;
-			return {text:btn.text,callback_data:'dry:url:0:'+m[1]};
+			if(!btn||typeof btn.url!=='string')return btn;
+			const user=btn.url.match(/^tg:\/\/user\?id=(\d+)$/);
+			if(user){changed=true;return {text:btn.text,callback_data:'dry:url:0:'+user[1]};}
+			const chat=btn.url.match(/^tg:\/\/openmessage\?user_id=(\d+)$/);
+			if(chat){changed=true;return {text:btn.text,callback_data:'dry:chat:0:'+chat[1]};}
+			return btn;
 		}));
 		if(changed){req=buildRequest(sanitized);({response,result}=await send());}
 	}
@@ -47073,10 +47075,17 @@ function adDryRunProfileUrl(row) {
 	const username = String(s.username || s.originalProfile?.username || '').replace(/^@+/, '').trim();
 	if (/^[A-Za-z0-9_]{4,32}$/.test(username)) return 'https://t.me/' + username;
 	const id = String(row?.user_id || '').trim();
-	// 没有用户名时：用 tg://user?id= 打开 Telegram 用户资料卡。
-	// tg://openmessage?user_id= 在 Telegram Desktop 上经常不跳转（尤其本地无该用户会话缓存时），
-	// 因此不要再用它作为主入口。
 	if (/^\d+$/.test(id)) return 'tg://user?id=' + id;
+	return '';
+}
+
+function adDryRunChatUrl(row) {
+	const s = adDryRunEvaluation(row).snapshot || {};
+	const username = String(s.username || s.originalProfile?.username || '').replace(/^@+/, '').trim();
+	if (/^[A-Za-z0-9_]{4,32}$/.test(username)) return 'https://t.me/' + username;
+	const id = String(row?.user_id || '').trim();
+	// 没有用户名时：用 tg://openmessage?user_id= 尝试直接打开与该用户的聊天窗口。
+	if (/^\d+$/.test(id)) return 'tg://openmessage?user_id=' + id;
 	return '';
 }
 
@@ -47257,11 +47266,14 @@ async function renderAdDryRunCase(env,row,callbackMessage=null,page=1,knownSessi
 		}
 		if(line.length)keyboard.push(line);
 	}
-	const profileUrl=adDryRunProfileUrl(row);
+	const profileUrl=adDryRunProfileUrl(row),chatUrl=adDryRunChatUrl(row);
 	keyboard.push([profileUrl
 		?{text:'🔗 打开 Telegram 资料卡',url:profileUrl}
 		:{text:'👤 查看资料卡',callback_data:'dry:profile:'+row.id},
-		{text:'📋 复制 TGID',copy_text:{text:String(row.user_id)}}]);
+		chatUrl
+			?{text:'💬 打开 Telegram 聊天窗口',url:chatUrl}
+			:{text:'💬 打开聊天窗口',callback_data:'dry:profile:'+row.id}]);
+	keyboard.push([{text:'📋 复制 TGID',copy_text:{text:String(row.user_id)}}]);
 	if(writable)keyboard.push([{text:'✅ 确认所选位置是广告',callback_data:'dry:ok:'+row.id},
 		{text:'❌ 确认正常 / 误判',callback_data:'dry:no:'+row.id}]);
 	if(writable)keyboard.push([{text:'❓ 未知 / 无法判定（后续检测广告）',callback_data:'dry:unknown:'+row.id}]);
@@ -47281,8 +47293,11 @@ async function renderAdDryRunProfile(env,row,callbackMessage=null,page=1) {
 	const pages=adReviewTextPages(adDryRunProfileText(row),3500);
 	page=Math.max(1,Math.min(Number(page)||1,pages.length));
 	const keyboard=[];
-	const profileUrl=adDryRunProfileUrl(row);
-	if(profileUrl)keyboard.push([{text:'🔗 打开 Telegram 资料卡',url:profileUrl}]);
+	const profileUrl=adDryRunProfileUrl(row),chatUrl=adDryRunChatUrl(row);
+	const linkButtons=[];
+	if(profileUrl)linkButtons.push({text:'🔗 打开 Telegram 资料卡',url:profileUrl});
+	if(chatUrl)linkButtons.push({text:'💬 打开 Telegram 聊天窗口',url:chatUrl});
+	if(linkButtons.length)keyboard.push(linkButtons);
 	for(const source of adDryRunSources(row).filter((item)=>['avatar','badge'].includes(item.key))){
 		keyboard.push([{text:adDryRunAssetLabel(source),callback_data:'dry:asset:'+row.id+':'+source.key}]);
 	}
@@ -47640,7 +47655,7 @@ function prepareAdDryRunUnknownDecision(row) {
 }
 
 async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
-	const match=String(callbackQuery?.data||'').match(/^dry:(ok|no|unknown|pick|open|page|asset|profile|list|url):(\+?\d+)(?::([a-z0-9]+))?$/);
+	const match=String(callbackQuery?.data||'').match(/^dry:(ok|no|unknown|pick|open|page|asset|profile|list|url|chat):(\+?\d+)(?::([a-z0-9]+))?$/);
 	if(!match){await answerAdVoteCallback(callbackQuery?.id);return;}
 	const [,action,id,key]=match,rowId=Number(id),actor=String(callbackQuery?.from?.id||'');
 	if(!isPrimaryOwner(actor)||!isTelegramOwnerPrivateInvocation({from:callbackQuery.from,chat:callbackQuery.message?.chat,
@@ -47661,6 +47676,13 @@ async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
 			if(!target){await answerAdVoteCallback(callbackQuery.id);return;}
 			const opened=await answerAdVoteCallback(callbackQuery.id,'',false,target);
 			if(!opened?.ok)await answerAdVoteCallback(callbackQuery.id,'该用户隐私设置限制直接打开资料卡，请复制 TGID 查看',true);
+			return;
+		}
+		if(action==='chat'){
+			const target=/^\d+$/.test(String(key||''))?'tg://openmessage?user_id='+String(key):'';
+			if(!target){await answerAdVoteCallback(callbackQuery.id);return;}
+			const opened=await answerAdVoteCallback(callbackQuery.id,'',false,target);
+			if(!opened?.ok)await answerAdVoteCallback(callbackQuery.id,'无法直接打开聊天窗口，请使用资料卡或复制 TGID 查看',true);
 			return;
 		}
 		// 所有导航/筛选/勾选先回执，避免昵称等按钮等 D1 读取和重渲染时一直转圈。
