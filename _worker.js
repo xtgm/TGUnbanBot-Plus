@@ -47089,6 +47089,15 @@ function adDryRunChatUrl(row) {
 	return '';
 }
 
+function adDryRunOriginalUrl(row) {
+	const s = adDryRunEvaluation(row).snapshot || {};
+	const mid = Number(s.dryRunMessageId || s.sourceMessage?.message_id) || 0;
+	if (!mid) return '';
+	const cid = String(s.dryRunChatId || s.sourceMessage?.chat?.id || row?.chat_id || '').trim();
+	const username = String(s.sourceMessage?.chat?.username || s.chatUsername || '').replace(/^@+/, '').trim();
+	return adCaseMessageLink(cid, mid, username);
+}
+
 function adDryRunAssetLabel(source) {
 	const key = String(source?.key || '');
 	if (key === 'avatar') return '查看头像原图';
@@ -47266,14 +47275,17 @@ async function renderAdDryRunCase(env,row,callbackMessage=null,page=1,knownSessi
 		}
 		if(line.length)keyboard.push(line);
 	}
-	const profileUrl=adDryRunProfileUrl(row),chatUrl=adDryRunChatUrl(row);
+	const profileUrl=adDryRunProfileUrl(row),chatUrl=adDryRunChatUrl(row),originalUrl=adDryRunOriginalUrl(row);
 	keyboard.push([profileUrl
 		?{text:'🔗 打开 Telegram 资料卡',url:profileUrl}
 		:{text:'👤 查看资料卡',callback_data:'dry:profile:'+row.id},
 		chatUrl
 			?{text:'💬 打开 Telegram 聊天窗口',url:chatUrl}
 			:{text:'💬 打开聊天窗口',callback_data:'dry:profile:'+row.id}]);
-	keyboard.push([{text:'📋 复制 TGID',copy_text:{text:String(row.user_id)}}]);
+	const secondLinkRow=[];
+	if(originalUrl)secondLinkRow.push({text:'📍 打开原消息（群聊定位）',url:originalUrl});
+	secondLinkRow.push({text:'📋 复制 TGID',copy_text:{text:String(row.user_id)}});
+	keyboard.push(secondLinkRow);
 	if(writable)keyboard.push([{text:'✅ 确认所选位置是广告',callback_data:'dry:ok:'+row.id},
 		{text:'❌ 确认正常 / 误判',callback_data:'dry:no:'+row.id}]);
 	if(writable)keyboard.push([{text:'❓ 未知 / 无法判定（后续检测广告）',callback_data:'dry:unknown:'+row.id}]);
@@ -47293,11 +47305,12 @@ async function renderAdDryRunProfile(env,row,callbackMessage=null,page=1) {
 	const pages=adReviewTextPages(adDryRunProfileText(row),3500);
 	page=Math.max(1,Math.min(Number(page)||1,pages.length));
 	const keyboard=[];
-	const profileUrl=adDryRunProfileUrl(row),chatUrl=adDryRunChatUrl(row);
+	const profileUrl=adDryRunProfileUrl(row),chatUrl=adDryRunChatUrl(row),originalUrl=adDryRunOriginalUrl(row);
 	const linkButtons=[];
 	if(profileUrl)linkButtons.push({text:'🔗 打开 Telegram 资料卡',url:profileUrl});
 	if(chatUrl)linkButtons.push({text:'💬 打开 Telegram 聊天窗口',url:chatUrl});
 	if(linkButtons.length)keyboard.push(linkButtons);
+	if(originalUrl)keyboard.push([{text:'📍 打开原消息（群聊定位）',url:originalUrl}]);
 	for(const source of adDryRunSources(row).filter((item)=>['avatar','badge'].includes(item.key))){
 		keyboard.push([{text:adDryRunAssetLabel(source),callback_data:'dry:asset:'+row.id+':'+source.key}]);
 	}
@@ -47675,14 +47688,14 @@ async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
 			const target=/^\d+$/.test(String(key||''))?'tg://user?id='+String(key):'';
 			if(!target){await answerAdVoteCallback(callbackQuery.id);return;}
 			const opened=await answerAdVoteCallback(callbackQuery.id,'',false,target);
-			if(!opened?.ok)await answerAdVoteCallback(callbackQuery.id,'该用户隐私设置限制直接打开资料卡，请复制 TGID 查看',true);
+			if(!opened?.ok)await answerAdVoteCallback(callbackQuery.id,'无法直接打开资料卡，请点「📍 打开原消息」在群内查看或复制 TGID',true);
 			return;
 		}
 		if(action==='chat'){
 			const target=/^\d+$/.test(String(key||''))?'tg://openmessage?user_id='+String(key):'';
 			if(!target){await answerAdVoteCallback(callbackQuery.id);return;}
 			const opened=await answerAdVoteCallback(callbackQuery.id,'',false,target);
-			if(!opened?.ok)await answerAdVoteCallback(callbackQuery.id,'无法直接打开聊天窗口，请使用资料卡或复制 TGID 查看',true);
+			if(!opened?.ok)await answerAdVoteCallback(callbackQuery.id,'无法直接打开聊天窗口，请点「📍 打开原消息」在群内查看或复制 TGID',true);
 			return;
 		}
 		// 所有导航/筛选/勾选先回执，避免昵称等按钮等 D1 读取和重渲染时一直转圈。
