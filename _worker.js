@@ -1271,7 +1271,7 @@ function renderMiniAppHtml() {
     .description{color:var(--muted);font-size:12px;margin:5px 0 0}
 
     /* 工具条与计数 */
-    .toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:20px 0 10px;padding-bottom:8px;border-bottom:1px solid var(--line-soft)}
+    .toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:20px 0 10px;padding-bottom:8px;border-bottom:1px solid var(--line-soft)}
     .section-label{font-size:12px;font-weight:650;margin:0;letter-spacing:.2px}
     .counter{font:11px var(--mono);color:var(--muted);white-space:nowrap}
 
@@ -1323,6 +1323,7 @@ function renderMiniAppHtml() {
     .detail-grid dt{color:var(--muted);white-space:nowrap}
     .detail-grid dd{margin:0;overflow-wrap:anywhere;white-space:pre-wrap}
     .detail-grid dd.mono{white-space:normal}
+    .card .detail-grid + .detail-grid{margin-top:10px;padding-top:10px;border-top:1px solid var(--line-soft)}
 
     /* 统计卡：窄屏 2×2，宽屏 4 列 */
     .stat-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:var(--gap)}
@@ -1362,7 +1363,7 @@ function renderMiniAppHtml() {
     .evidence summary:before{content:"▸ ";display:inline-block;transition:transform .15s}
     .evidence[open] summary:before{content:"▾ "}
     .evidence-text{font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--soft);padding:11px 12px;border-radius:9px;margin-top:9px;max-height:320px;overflow:auto;line-height:1.6}
-    .full-text{max-height:none;overflow:visible}
+    .full-text{max-height:none;overflow:visible;margin:0;background:transparent;padding:0;border-radius:0}
 
     /* 用户资料 */
     .profile-top{display:flex;align-items:center;gap:12px}
@@ -1562,10 +1563,9 @@ function renderMiniAppHtml() {
         </section>
         <section id="page-stats" class="page" role="tabpanel" aria-labelledby="tab-stats" hidden>
           <div class="page-head"><div class="page-head-text"><div class="eyebrow">03 / AD STATS</div><h1 class="page-title" tabindex="-1">广告检测</h1><p class="description">查看全面性广告检测统计（/adstats）。</p></div></div>
-          <div class="toolbar"><h2 class="section-label">全面性广告检测（/adstats）</h2></div>
+          <div class="toolbar"><h2 class="section-label">全面性广告检测（/adstats）</h2><button id="adstats-run" class="button small primary" type="button">刷新完整统计</button></div>
           <article class="card">
-            <div class="card-actions"><button id="adstats-run" class="button small primary" type="button">刷新完整统计</button></div>
-            <div id="adstats-content"><p class="subtle">点「刷新完整统计」读取判定配置、指纹、样本、识图、演练状态。</p></div>
+            <div id="adstats-content"><p class="subtle">正在读取或点「刷新完整统计」重新读取判定配置、指纹、样本、识图、演练状态。</p></div>
           </article>
         </section>
         <section id="page-users" class="page" role="tabpanel" aria-labelledby="tab-users" hidden>
@@ -25920,6 +25920,15 @@ async function readMemberEvents(env, userId, filterChatId) {
 	}
 }
 
+// 资料卡字段对齐：按全角宽度补齐到 10 个半角宽度，保持既有缩进并让值列对齐。
+function profileRow(label, value) {
+	const text = String(label || '');
+	let width = 0;
+	for (const ch of text) width += ch.codePointAt(0) >= 0x2E80 ? 2 : 1;
+	const pad = Math.max(2, 10 - width);
+	return text + '　'.repeat(Math.floor(pad / 2)) + (pad % 2 ? ' ' : '') + String(value ?? '');
+}
+
 // 资料卡 + 时间线：/profile 的主体输出。
 // options.scopeChatIds：只看这批群的进退群记录（杀手权限传杀手群，看不到别的群的时间线）。
 async function buildProfileBlock(env, groupId, tgid, isGroupChat = false, options = {}) {
@@ -25960,9 +25969,9 @@ async function buildProfileBlock(env, groupId, tgid, isGroupChat = false, option
 	const bio = liveFetched ? String(profile.bio || '') : String(profile.bio || savedProfile.bio || '');
 	const usedSaved = !liveFetched && Boolean(nick || username || bio);
 	lines.push('<b>━━ 基本资料 ━━</b>');
-	lines.push('昵称　　' + escapeHtml(nick || '未获取'));
-	lines.push('用户名　' + (username ? '@' + escapeHtml(username) : '未获取'));
-	lines.push('简介　　' + escapeHtml(bio || (profile.bioFetched ? '（空）' : '未获取')));
+	lines.push(profileRow('昵称', escapeHtml(nick || '未获取')));
+	lines.push(profileRow('用户名', username ? '@' + escapeHtml(username) : '未获取'));
+	lines.push(profileRow('简介', escapeHtml(bio || (profile.bioFetched ? '（空）' : '未获取'))));
 	if (usedSaved) lines.push('<i>（Telegram 实时资料暂不可取，以上为最近保存的资料）</i>');
 
 	// ── 群内身份 ──
@@ -25974,12 +25983,12 @@ async function buildProfileBlock(env, groupId, tgid, isGroupChat = false, option
 	if (isGroupChat && groupId) {
 		const groupTag = '（<code>' + escapeHtml(String(groupId)) + '</code>）';
 		if (identity?.error) {
-			lines.push('群内身份　❌ 未能查询（' + identity.error + '）' + groupTag);
+			lines.push(profileRow('群内身份', '❌ 未能查询（' + identity.error + '）' + groupTag));
 		} else if (identity?.status) {
 			// 拿到状态就是确定结论：left/kicked 即「真的不在」，不是查不到
-			lines.push('群内身份　' + escapeHtml(statusMap[identity.status] || identity.status) + groupTag);
+			lines.push(profileRow('群内身份', escapeHtml(statusMap[identity.status] || identity.status) + groupTag));
 		} else {
-			lines.push('群内身份　❌ 未能查询（API 未返回状态）' + groupTag);
+			lines.push(profileRow('群内身份', '❌ 未能查询（API 未返回状态）' + groupTag));
 		}
 	}
 
@@ -26010,8 +26019,8 @@ async function buildProfileBlock(env, groupId, tgid, isGroupChat = false, option
 	lines.push('');
 	lines.push('<b>━━ 时间线 ━━</b>');
 	if (!isGroupChat) lines.push('<i>（私聊查询无群上下文，以下为跨群原样记录）</i>');
-	lines.push('申请时间　' + latest('join_request') + '（群未开启入群审批则永不出现）');
-	lines.push('入群时间　' + (joinEv ? formatBeijingTime(joinEv.at) : (crossCount ? '本群无记录' : '未记录')));
+	lines.push(profileRow('申请时间', latest('join_request') + '（群未开启入群审批则永不出现）'));
+	lines.push(profileRow('入群时间', joinEv ? formatBeijingTime(joinEv.at) : (crossCount ? '本群无记录' : '未记录')));
 	if (!joinEv && crossCount) {
 		// 群名只是锦上添花：一次 getChat 失败就退回 chat_id，绝不因为拿不到名字
 		// 把整行跨群信息丢掉 —— 时间和次数才是这行要交代的事实。
@@ -26020,20 +26029,20 @@ async function buildProfileBlock(env, groupId, tgid, isGroupChat = false, option
 			const crossInfo = await resolveGroupInfoCached(crossJoin?.chat_id);
 			if (crossInfo?.title) crossTitle = crossInfo.title;
 		} catch (_) { /* 拿不到群名不影响主信息 */ }
-		lines.push('　　　　　跨群 ' + crossCount + ' 次 · 最近 ' + formatBeijingTime(crossJoin.at)
-			+ '（' + escapeHtml(crossTitle) + '）');
+		lines.push(profileRow('', '跨群 ' + crossCount + ' 次 · 最近 ' + formatBeijingTime(crossJoin.at)
+			+ '（' + escapeHtml(crossTitle) + '）'));
 	}
-	lines.push('退群时间　' + (latest('leave') !== '未记录' ? latest('leave') : latest('kicked')));
+	lines.push(profileRow('退群时间', latest('leave') !== '未记录' ? latest('leave') : latest('kicked')));
 	// 任命管理员：MTProto 协议【不提供任命时间】，这一项永远是未记录。
 	// 官方文档原文：channelParticipantAdmin 的 date = "When did the user join"（入群时间，
 	// 2026-10-02 查 core.telegram.org/constructor/channelParticipantAdmin 确认），promoted_by
 	// 只有「谁提的」没有「何时提的」，群主 ChannelParticipantCreator 连 date 都没有。
 	// 所以不能拿入群时间冒充任命时间 —— 早期版本按「date=任命时间」把回填数据存成 kind='promote'
 	// 是错的，已于同日把 D1 里 171 条 UPDATE 成 join。
-	lines.push('任命管理员　未记录（MTProto 协议不提供任命时间）');
-	lines.push('最早发言　' + (Number(m?.first_seen) > 0 ? formatBeijingTime(m.first_seen) : '未记录'));
-	lines.push('最后发言　' + (Number(m?.last_seen) > 0 ? formatBeijingTime(m.last_seen) : '未记录'));
-	lines.push('总入群　　' + (joinCount > 0 ? joinCount + ' 次'
+	lines.push(profileRow('任命管理员', '未记录（MTProto 协议不提供任命时间）'));
+	lines.push(profileRow('最早发言', Number(m?.first_seen) > 0 ? formatBeijingTime(m.first_seen) : '未记录'));
+	lines.push(profileRow('最后发言', Number(m?.last_seen) > 0 ? formatBeijingTime(m.last_seen) : '未记录'));
+	lines.push(profileRow('总入群', joinCount > 0 ? joinCount + ' 次'
 		: (crossCount ? '本群无记录 / 跨群 ' + crossCount + ' 次' : '未记录')));
 	// 黑名单与 GKY 不在这里查：/check 与 /profile 都要，由调用方的
 	// buildBanlistCheckResponse 统一查一次（GKY 是外部 HTTP，重复查浪费且更慢）。
