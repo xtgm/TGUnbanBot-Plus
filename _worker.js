@@ -18591,10 +18591,13 @@ async function handleGlobalDryRunMessage(message, env, options = {}) {
 		|| !options.profileOnly && (isTelegramServiceMessage(message) || !hasAdMessageContent(message))) return false;
 	if (!(await isDryRunGroup(env, chatId))) return false;
 	if (await isAdDryRunClosing(env)) return true;
-	// 【2026-12-01】有权限的人不参与演练：副主人、超管、任意配置群的群主/管理员都豁免。
-	// 演练只为普通用户画像，管理者身份本身就是安全信号，采样了他们只会污染特征分布。
-	// 用零成本判断（内存 + D1 缓存表），不在热路径发 Telegram API 请求。
-	if (isAdDetectionExemptUser(message.from.id) || await isConfiguredGroupAdmin(env, message.from.id)) return true;
+	// 有权限的人和用户白名单不参与演练：主人/副主人/超管/杀手权限、核实群主、
+	// 任意配置群的管理员、广告用户白名单都豁免。演练只为普通用户画像，
+	// 管理者/白名单身份是安全信号，采样只会污染特征分布。
+	// 全部走内存或 D1 缓存判断，不在热路径发 Telegram API 请求。
+	if (isAdDetectionExemptUser(message.from.id) || isVerifiedGroupOwner(chatId, message.from.id)
+		|| isWarmCachedAdAdmin(chatId, message.from.id) || await isConfiguredGroupAdmin(env, message.from.id)
+		|| await isAdUserWhitelisted(env, message.from.id)) return true;
 	// 第一主人判定正常的用户进入反例池：后续普通发言不重复建流水/通知；
 	// 明确广告、媒体/名片，或资料卡/昵称变化会绕过并重新采集。
 	try {
