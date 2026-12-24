@@ -4534,6 +4534,11 @@ async function d1ColumnExists(env, table, column) {
 	return (results || []).some((row) => String(row.name) === column);
 }
 
+async function d1TableColumns(env, table) {
+	const { results } = await retryD1Read(() => env.DB.prepare(`PRAGMA table_info(${table})`).all());
+	return new Set((results || []).map((row) => String(row.name)));
+}
+
 // 【2026-11-27 D1 读放大修复】sqlite_master 没有索引可建，每次查表存在性都要扫一遍
 // 整个 schema（线上实测 83 行/次，97 次/25 分钟）。而 readLocalReviewedMaterial 这类
 // 热路径每条消息都要问一次 —— 同一个 isolate 里反复问同一个表纯属白烧额度。
@@ -16083,42 +16088,49 @@ async function ensureAdDryRunCloseTables(env) {
 	if (!env?.DB || !(await ensureAdDryRunLogTable(env))) return false;
 	const cached=D1_AD_DRYRUN_CLOSE_INIT.get(env.DB); if(cached)return cached;
 	const work=(async()=>{
-	await env.DB.prepare("CREATE TABLE IF NOT EXISTS ad_dryrun_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, start_row_id INTEGER NOT NULL, cutoff_row_id INTEGER NOT NULL DEFAULT 0, opened_at TEXT NOT NULL, closed_at TEXT NOT NULL DEFAULT '', owner_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', lease_until INTEGER NOT NULL DEFAULT 0, lease_token TEXT NOT NULL DEFAULT '', report_sent INTEGER NOT NULL DEFAULT 0, report TEXT NOT NULL DEFAULT '', boundary_note TEXT NOT NULL DEFAULT '')").run();
-	if (!(await d1ColumnExists(env,'ad_dryrun_sessions','boundary_note'))) await env.DB.prepare("ALTER TABLE ad_dryrun_sessions ADD COLUMN boundary_note TEXT NOT NULL DEFAULT ''").run();
-	if (!(await d1ColumnExists(env,'ad_dryrun_sessions','normal_attempts'))) await env.DB.prepare('ALTER TABLE ad_dryrun_sessions ADD COLUMN normal_attempts INTEGER NOT NULL DEFAULT 0').run();
-	if (!(await d1ColumnExists(env,'ad_dryrun_sessions','ban_scope_snapshot'))) await env.DB.prepare("ALTER TABLE ad_dryrun_sessions ADD COLUMN ban_scope_snapshot TEXT NOT NULL DEFAULT ''").run();
-	if (!(await d1ColumnExists(env,'ad_dryrun_sessions','web_origin'))) await env.DB.prepare("ALTER TABLE ad_dryrun_sessions ADD COLUMN web_origin TEXT NOT NULL DEFAULT ''").run();
-	await env.DB.prepare("CREATE TABLE IF NOT EXISTS ad_dryrun_close_cases (session_id INTEGER NOT NULL, row_id INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', ban_done INTEGER NOT NULL DEFAULT 0, delete_done INTEGER NOT NULL DEFAULT 0, normal_done INTEGER NOT NULL DEFAULT 0, normal_anchor INTEGER NOT NULL DEFAULT 0, revert_done INTEGER NOT NULL DEFAULT 0, normal_tally TEXT NOT NULL DEFAULT '', delete_state TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', PRIMARY KEY(session_id,row_id))").run();
-	if (!(await d1ColumnExists(env,'ad_dryrun_close_cases','normal_tally'))) await env.DB.prepare("ALTER TABLE ad_dryrun_close_cases ADD COLUMN normal_tally TEXT NOT NULL DEFAULT ''").run();
-	for(const column of ['normal_anchor','revert_done'])if(!(await d1ColumnExists(env,'ad_dryrun_close_cases',column)))await env.DB.prepare('ALTER TABLE ad_dryrun_close_cases ADD COLUMN '+column+' INTEGER NOT NULL DEFAULT 0').run();
-	for(const column of ['target_group_ids','ban_policy'])if(!(await d1ColumnExists(env,'ad_dryrun_close_cases',column)))await env.DB.prepare("ALTER TABLE ad_dryrun_close_cases ADD COLUMN "+column+" TEXT NOT NULL DEFAULT ''").run();
-	await env.DB.prepare("CREATE TABLE IF NOT EXISTS ad_dryrun_close_bans (session_id INTEGER NOT NULL,user_id TEXT NOT NULL,target_chat_id TEXT NOT NULL,source_row_id INTEGER NOT NULL,status TEXT NOT NULL DEFAULT 'pending',error TEXT NOT NULL DEFAULT '',automatic_case_id TEXT NOT NULL,PRIMARY KEY(session_id,user_id,target_chat_id))").run();
-	for (const column of ['init_cursor','next_at','retry_round','report_cursor','report_part','report_complete','summary_sent','auto_close_at','auto_close_notice_sent','report_ready','report_final','report_version','report_refresh','report_lease_until']) {
-		if (!(await d1ColumnExists(env,'ad_dryrun_sessions',column))) await env.DB.prepare('ALTER TABLE ad_dryrun_sessions ADD COLUMN '+column+' INTEGER NOT NULL DEFAULT 0').run();
-	}
-	if (!(await d1ColumnExists(env,'ad_dryrun_sessions','report_lease_token'))) await env.DB.prepare("ALTER TABLE ad_dryrun_sessions ADD COLUMN report_lease_token TEXT NOT NULL DEFAULT ''").run();
-	for (const column of ['learning_done','request_done','attempts','next_at']) {
-		if (!(await d1ColumnExists(env,'ad_dryrun_close_cases',column))) await env.DB.prepare('ALTER TABLE ad_dryrun_close_cases ADD COLUMN '+column+' INTEGER NOT NULL DEFAULT 0').run();
-	}
-	if (!(await d1ColumnExists(env,'ad_dryrun_close_cases','delete_batch_size'))) await env.DB.prepare('ALTER TABLE ad_dryrun_close_cases ADD COLUMN delete_batch_size INTEGER NOT NULL DEFAULT 100').run();
-	await env.DB.prepare("CREATE TABLE IF NOT EXISTS ad_dryrun_report_parts (session_id INTEGER NOT NULL,part INTEGER NOT NULL,first_row_id INTEGER NOT NULL,last_row_id INTEGER NOT NULL,records INTEGER NOT NULL,content TEXT NOT NULL,sent INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(session_id,part))").run();
-	await env.DB.prepare('CREATE TABLE IF NOT EXISTS ad_dryrun_learning_receipts(event_key TEXT PRIMARY KEY,result TEXT NOT NULL)').run();
-	await env.DB.prepare("CREATE TABLE IF NOT EXISTS ad_dryrun_material_labels(kind TEXT NOT NULL,material_id TEXT NOT NULL,verdict TEXT NOT NULL,row_id INTEGER NOT NULL,decided_by TEXT NOT NULL,decided_at INTEGER NOT NULL,PRIMARY KEY(kind,material_id))").run();
-	// 第一主人确认正常的用户级反例池：后续普通发言不再逐条进演练采集；
-	// 明确广告内容或资料卡变化会绕过该池并重新采集，避免把整人永久放行。
-	await env.DB.prepare("CREATE TABLE IF NOT EXISTS ad_dryrun_normal_users(user_id TEXT PRIMARY KEY,profile_key TEXT NOT NULL DEFAULT '',identity_key TEXT NOT NULL DEFAULT '',session_id INTEGER NOT NULL DEFAULT 0,row_id INTEGER NOT NULL DEFAULT 0,decided_by TEXT NOT NULL DEFAULT '',decided_at INTEGER NOT NULL DEFAULT 0,checked_at INTEGER NOT NULL DEFAULT 0,name TEXT NOT NULL DEFAULT '',username TEXT NOT NULL DEFAULT '',decision TEXT NOT NULL DEFAULT 'normal')").run();
-	if(!(await d1ColumnExists(env,'ad_dryrun_normal_users','decision')))await env.DB.prepare("ALTER TABLE ad_dryrun_normal_users ADD COLUMN decision TEXT NOT NULL DEFAULT 'normal'").run();
-	try {
-		const existing = await env.DB.prepare('SELECT COUNT(*) AS c FROM ad_dryrun_normal_users').first();
-		if (!Number(existing?.c)) await backfillAdDryRunNormalUsers(env);
-	} catch (error) { console.error('[演练反例池] 回填失败:', error?.message || error); }
-	await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_dryrun_cases_work ON ad_dryrun_close_cases(session_id,status,next_at,row_id)').run();
-	await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_dryrun_bans_source ON ad_dryrun_close_bans(session_id,source_row_id)').run();
-	return true;
+		await env.DB.batch([
+			env.DB.prepare("CREATE TABLE IF NOT EXISTS ad_dryrun_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, start_row_id INTEGER NOT NULL, cutoff_row_id INTEGER NOT NULL DEFAULT 0, opened_at TEXT NOT NULL, closed_at TEXT NOT NULL DEFAULT '', owner_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', lease_until INTEGER NOT NULL DEFAULT 0, lease_token TEXT NOT NULL DEFAULT '', report_sent INTEGER NOT NULL DEFAULT 0, report TEXT NOT NULL DEFAULT '', boundary_note TEXT NOT NULL DEFAULT '')"),
+			env.DB.prepare("CREATE TABLE IF NOT EXISTS ad_dryrun_close_cases (session_id INTEGER NOT NULL, row_id INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', ban_done INTEGER NOT NULL DEFAULT 0, delete_done INTEGER NOT NULL DEFAULT 0, normal_done INTEGER NOT NULL DEFAULT 0, normal_anchor INTEGER NOT NULL DEFAULT 0, revert_done INTEGER NOT NULL DEFAULT 0, normal_tally TEXT NOT NULL DEFAULT '', delete_state TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', PRIMARY KEY(session_id,row_id))"),
+			env.DB.prepare("CREATE TABLE IF NOT EXISTS ad_dryrun_close_bans (session_id INTEGER NOT NULL,user_id TEXT NOT NULL,target_chat_id TEXT NOT NULL,source_row_id INTEGER NOT NULL,status TEXT NOT NULL DEFAULT 'pending',error TEXT NOT NULL DEFAULT '',automatic_case_id TEXT NOT NULL,PRIMARY KEY(session_id,user_id,target_chat_id))"),
+			env.DB.prepare("CREATE TABLE IF NOT EXISTS ad_dryrun_report_parts (session_id INTEGER NOT NULL,part INTEGER NOT NULL,first_row_id INTEGER NOT NULL,last_row_id INTEGER NOT NULL,records INTEGER NOT NULL,content TEXT NOT NULL,sent INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(session_id,part))"),
+			env.DB.prepare('CREATE TABLE IF NOT EXISTS ad_dryrun_learning_receipts(event_key TEXT PRIMARY KEY,result TEXT NOT NULL)'),
+			env.DB.prepare("CREATE TABLE IF NOT EXISTS ad_dryrun_material_labels(kind TEXT NOT NULL,material_id TEXT NOT NULL,verdict TEXT NOT NULL,row_id INTEGER NOT NULL,decided_by TEXT NOT NULL,decided_at INTEGER NOT NULL,PRIMARY KEY(kind,material_id))"),
+			env.DB.prepare("CREATE TABLE IF NOT EXISTS ad_dryrun_normal_users(user_id TEXT PRIMARY KEY,profile_key TEXT NOT NULL DEFAULT '',identity_key TEXT NOT NULL DEFAULT '',session_id INTEGER NOT NULL DEFAULT 0,row_id INTEGER NOT NULL DEFAULT 0,decided_by TEXT NOT NULL DEFAULT '',decided_at INTEGER NOT NULL DEFAULT 0,checked_at INTEGER NOT NULL DEFAULT 0,name TEXT NOT NULL DEFAULT '',username TEXT NOT NULL DEFAULT '',decision TEXT NOT NULL DEFAULT 'normal')")
+		]);
+		// 每张表只读一次 PRAGMA，缺列合并成一个 batch 补齐，避免冷启动几十次 D1 往返。
+		const [sessionCols,caseCols,poolCols]=await Promise.all([
+			d1TableColumns(env,'ad_dryrun_sessions'),
+			d1TableColumns(env,'ad_dryrun_close_cases'),
+			d1TableColumns(env,'ad_dryrun_normal_users')
+		]);
+		const alters=[];
+		const addColumns=(table,cols,defs)=>{for(const [column,definition] of Object.entries(defs))if(!cols.has(column))alters.push(env.DB.prepare('ALTER TABLE '+table+' ADD COLUMN '+column+' '+definition));};
+		addColumns('ad_dryrun_sessions',sessionCols,{
+			boundary_note:"TEXT NOT NULL DEFAULT ''",normal_attempts:'INTEGER NOT NULL DEFAULT 0',ban_scope_snapshot:"TEXT NOT NULL DEFAULT ''",web_origin:"TEXT NOT NULL DEFAULT ''",
+			init_cursor:'INTEGER NOT NULL DEFAULT 0',next_at:'INTEGER NOT NULL DEFAULT 0',retry_round:'INTEGER NOT NULL DEFAULT 0',report_cursor:'INTEGER NOT NULL DEFAULT 0',
+			report_part:'INTEGER NOT NULL DEFAULT 0',report_complete:'INTEGER NOT NULL DEFAULT 0',summary_sent:'INTEGER NOT NULL DEFAULT 0',auto_close_at:'INTEGER NOT NULL DEFAULT 0',
+			auto_close_notice_sent:'INTEGER NOT NULL DEFAULT 0',report_ready:'INTEGER NOT NULL DEFAULT 0',report_final:'INTEGER NOT NULL DEFAULT 0',report_version:'INTEGER NOT NULL DEFAULT 0',
+			report_refresh:'INTEGER NOT NULL DEFAULT 0',report_lease_until:'INTEGER NOT NULL DEFAULT 0',report_lease_token:"TEXT NOT NULL DEFAULT ''"
+		});
+		addColumns('ad_dryrun_close_cases',caseCols,{
+			normal_tally:"TEXT NOT NULL DEFAULT ''",normal_anchor:'INTEGER NOT NULL DEFAULT 0',revert_done:'INTEGER NOT NULL DEFAULT 0',
+			target_group_ids:"TEXT NOT NULL DEFAULT ''",ban_policy:"TEXT NOT NULL DEFAULT ''",
+			learning_done:'INTEGER NOT NULL DEFAULT 0',request_done:'INTEGER NOT NULL DEFAULT 0',attempts:'INTEGER NOT NULL DEFAULT 0',next_at:'INTEGER NOT NULL DEFAULT 0',delete_batch_size:'INTEGER NOT NULL DEFAULT 100'
+		});
+		addColumns('ad_dryrun_normal_users',poolCols,{decision:"TEXT NOT NULL DEFAULT 'normal'"});
+		if(alters.length)await env.DB.batch(alters);
+		try {
+			const existing = await env.DB.prepare('SELECT COUNT(*) AS c FROM ad_dryrun_normal_users').first();
+			if (!Number(existing?.c)) await backfillAdDryRunNormalUsers(env);
+		} catch (error) { console.error('[演练反例池] 回填失败:', error?.message || error); }
+		await env.DB.batch([
+			env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_dryrun_cases_work ON ad_dryrun_close_cases(session_id,status,next_at,row_id)'),
+			env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_dryrun_bans_source ON ad_dryrun_close_bans(session_id,source_row_id)')
+		]);
+		return true;
 	})();
 	return rememberD1Initialization(D1_AD_DRYRUN_CLOSE_INIT,env.DB,work);
 }
-
 async function readAdDryRunSession(env, strict = false) {
 	try { return await env.DB.prepare('SELECT * FROM ad_dryrun_sessions ORDER BY id DESC LIMIT 1').first(); }
 	catch (error) { if(strict)throw error; return null; }
@@ -16144,9 +16156,9 @@ function adDryRunOrigin(env, requestUrl, session = null) {
 	return String(env?.PUBLIC_ORIGIN || env?.WEB_ORIGIN || env?.WORKER_URL || '').trim().replace(/\/+$/, '');
 }
 
-async function startAdDryRunSession(env, at, legacy = false, requestUrl = '') {
+async function startAdDryRunSession(env, at, legacy = false, requestUrl = '', knownSession = undefined) {
 	if (!(await ensureAdDryRunCloseTables(env))) throw new Error('演练会话存储未就绪');
-	const current = await readAdDryRunSession(env,true);
+	const current = knownSession !== undefined ? knownSession : await readAdDryRunSession(env,true);
 	if (current && ['open','closing','processing'].includes(current.status)) {
 		const origin = adDryRunOrigin(env, requestUrl, current);
 		if (origin && String(current.web_origin || '') !== origin) {
@@ -16228,19 +16240,19 @@ function isPrimaryOwnerDryRunInvocation(message) {
 		&& isPrimaryOwner(actor) && message.from.is_bot !== true;
 }
 
-async function setGlobalDryRun(env, on, message, requestUrl = '') {
+async function setGlobalDryRun(env, on, message, requestUrl = '', prefetched = {}) {
 	if (!isPrimaryOwnerDryRunInvocation(message)) return { ok: false, error: '演练仅限第一主人私聊或已验证后台命令台控制' };
 	if (!env.DB) return { ok: false, error: '未绑定 D1 存储空间' };
 	if (!(await ensureDryRunTable(env))) return { ok: false, error: 'D1 演练模式表初始化失败' };
 	try {
 		await ensureAdDryRunCloseTables(env);
-		const existing = await readGlobalDryRunState(env,{strict:true});
-		let session = await readAdDryRunSession(env,true);
+		const existing = prefetched.state || await readGlobalDryRunState(env,{strict:true});
+		let session = prefetched.session !== undefined ? prefetched.session : await readAdDryRunSession(env,true);
 		if (!on) return await closeGlobalDryRun(env, message, existing, session, requestUrl);
 		if (session && ['closing','processing'].includes(session.status)) return { ok: false, error: '本轮演练仍在收尾，请先查看 /dryrun status' };
-		if (existing.on) { session = await startAdDryRunSession(env, existing.at, true, requestUrl); return { ok: true, on: true, sessionId: session.id }; }
+		if (existing.on) { session = await startAdDryRunSession(env, existing.at, true, requestUrl, session); return { ok: true, on: true, sessionId: session.id }; }
 		const at = new Date().toISOString();
-		session = await startAdDryRunSession(env, at, false, requestUrl);
+		session = await startAdDryRunSession(env, at, false, requestUrl, session);
 		await env.DB.batch([
 			env.DB.prepare('UPDATE dryrun_groups SET enabled = 0'),
 			env.DB.prepare('INSERT OR REPLACE INTO dryrun_groups (chat_id, enabled, by_user, at) VALUES (?, ?, ?, ?)')
@@ -18644,28 +18656,26 @@ async function ensureAdDryRunLogTable(env) {
 			// 否则一次演练拍板会让头像与资料形状的 hits 各 +1，直接顶到封禁档。
 			// 各类计数服务于关演练时的汇总回执（summarizeDryRunLearning），
 			// 说清这一轮实际学了多少；新增列默认 0，不给历史流水编造数量。
-			if (await d1TableExists(env, 'ad_dryrun_log')) {
-				for (const column of ['evaluation', 'fp', 'done', 'learned', 'sample',
-					'badges', 'avatars', 'images', 'shapes', 'links', 'packs', 'skeletons','fp_revert_pending','fp_revert_claim_until',
-					'session_id','source_key','decision','decision_by','decision_at','review_sources','capture_status','capture_until','capture_attempts','capture_next','notice_sent',
-					'learning_done','learning_until','learning_next','learning_error','message_date','delete_deadline','forward_message_id']) {
-					try {
-						if (!(await d1ColumnExists(env, 'ad_dryrun_log', column))) {
-							await runD1SchemaStatement(env, 'ad_dryrun_log.' + column,
-								'ALTER TABLE ad_dryrun_log ADD COLUMN ' + column
-								+ (['evaluation','source_key','decision','decision_by','review_sources','capture_status','learning_error'].includes(column)
-									? ' TEXT NOT NULL DEFAULT \'\''
-									: ' INTEGER NOT NULL DEFAULT 0'));
-						}
-					} catch (error) {
-						const message = formatD1SchemaError(error).toLowerCase();
-						if (!message.includes('duplicate') && !message.includes('exists')) throw error;
-					}
-				}
+			// 一次 PRAGMA 读全列，缺列批量 ALTER：原实现每列一次 PRAGMA，
+			// 新 isolate 冷启动要发三十多次 D1 查询，导致 /dryrun on/off 明显变慢。
+			const columns = await d1TableColumns(env, 'ad_dryrun_log');
+			const missing = [];
+			for (const column of ['evaluation', 'fp', 'done', 'learned', 'sample',
+				'badges', 'avatars', 'images', 'shapes', 'links', 'packs', 'skeletons','fp_revert_pending','fp_revert_claim_until',
+				'session_id','source_key','decision','decision_by','decision_at','review_sources','capture_status','capture_until','capture_attempts','capture_next','notice_sent',
+				'learning_done','learning_until','learning_next','learning_error','message_date','delete_deadline','forward_message_id']) {
+				if (columns.has(column)) continue;
+				missing.push(env.DB.prepare('ALTER TABLE ad_dryrun_log ADD COLUMN ' + column
+					+ (['evaluation','source_key','decision','decision_by','review_sources','capture_status','learning_error'].includes(column)
+						? ' TEXT NOT NULL DEFAULT \'\''
+						: ' INTEGER NOT NULL DEFAULT 0')));
 			}
-			await env.DB.prepare("CREATE UNIQUE INDEX IF NOT EXISTS idx_dryrun_source ON ad_dryrun_log(session_id,source_key) WHERE source_key!=''").run();
-			await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_dryrun_capture ON ad_dryrun_log(session_id,capture_status,capture_next)').run();
-			await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_dryrun_decision ON ad_dryrun_log(session_id,decision,learning_done,learning_next)').run();
+			if (missing.length) await env.DB.batch(missing);
+			await env.DB.batch([
+				env.DB.prepare("CREATE UNIQUE INDEX IF NOT EXISTS idx_dryrun_source ON ad_dryrun_log(session_id,source_key) WHERE source_key!=''"),
+				env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_dryrun_capture ON ad_dryrun_log(session_id,capture_status,capture_next)'),
+				env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_dryrun_decision ON ad_dryrun_log(session_id,decision,learning_done,learning_next)')
+			]);
 			return true;
 		} catch (error) {
 			console.error('[演练模式] 建流水表失败:', error?.message || error);
@@ -39417,6 +39427,7 @@ async function backfillAdDryRunDecidedUsers(env) {
 		+ 'ORDER BY l.id DESC LIMIT 200'
 	).bind(owner).all()).results || [];
 	let added = 0;
+	const statements = [];
 	for (const row of rows) {
 		try {
 			const evaluation = adDryRunEvaluation(row), snapshot = evaluation.snapshot || {};
@@ -39431,13 +39442,18 @@ async function backfillAdDryRunDecidedUsers(env) {
 			const identityKey = await adDryRunIdentityKey(source);
 			let decidedAt = Number(evaluation.drillDecision?.at || snapshot.decidedAt || 0) || Math.floor(Date.now() / 1000);
 			if (decidedAt > 1e12) decidedAt = Math.floor(decidedAt / 1000);
-			await env.DB.prepare(
+			statements.push(env.DB.prepare(
 				'INSERT INTO ad_dryrun_normal_users(user_id,profile_key,identity_key,session_id,row_id,decided_by,decided_at,checked_at,name,username,decision) VALUES(?,?,?,?,?,?,?,?,?,?,?) '
 				+ 'ON CONFLICT(user_id) DO UPDATE SET profile_key=excluded.profile_key,identity_key=excluded.identity_key,session_id=excluded.session_id,row_id=excluded.row_id,decided_by=excluded.decided_by,decided_at=excluded.decided_at,checked_at=0,name=excluded.name,username=excluded.username,decision=excluded.decision'
 			).bind(uid, profileKey, identityKey, Number(row.session_id) || 0, Number(row.id) || 0, String(row.decision_by || owner),
-				decidedAt, 0, String(snapshot.name || ''), String(snapshot.username || ''), String(row.decision)).run();
+				decidedAt, 0, String(snapshot.name || ''), String(snapshot.username || ''), String(row.decision)));
 			added += 1;
 		} catch (error) { console.warn('[演练决策池] 回填单条失败:', error?.message || error); }
+	}
+	// 合并成 50 条一批写入，避免打开演练时串行 200 次 D1 写拖慢响应。
+	for (let i = 0; i < statements.length; i += 50) {
+		try { await env.DB.batch(statements.slice(i, i + 50)); }
+		catch (error) { console.warn('[演练决策池] 回填批量写入失败:', error?.message || error); }
 	}
 	return added;
 }
@@ -39567,8 +39583,8 @@ async function freezeAdDryRunCloseScope(env) {
 	return JSON.stringify(scopes);
 }
 
-async function freezeAdDryRunSession(env,session,reason='第一主人关闭',requestUrl='') {
-	const scope=await freezeAdDryRunCloseScope(env);
+async function freezeAdDryRunSession(env,session,reason='第一主人关闭',requestUrl='',precomputedScope='') {
+	const scope=precomputedScope||await freezeAdDryRunCloseScope(env);
 	const origin=adDryRunOrigin(env,requestUrl,session);
 	const results=await env.DB.batch([
 		env.DB.prepare("UPDATE ad_dryrun_sessions SET cutoff_row_id=(SELECT COALESCE(MAX(id),0) FROM ad_dryrun_log),closed_at=?,ban_scope_snapshot=?,web_origin=CASE WHEN web_origin='' THEN ? ELSE web_origin END,status='closing',init_cursor=start_row_id-1,report_cursor=start_row_id-1,report_sent=0,next_at=0,boundary_note=boundary_note || ? WHERE id=? AND status='open'")
@@ -39600,9 +39616,12 @@ async function closeGlobalDryRun(env,message,state,session,requestUrl='') {
 	if(session.status==='open'){
 		// 未判定现场不阻塞关闭，也不自动处罚/不写入任何反例或白名单：
 		// 只归档保留在报告里；关闭后这些用户的新发言继续走正常自动检测。
-		const pendingRows=(await env.DB.prepare("SELECT chat_id FROM ad_dryrun_log WHERE id>=? AND COALESCE(decision,'')='' AND COALESCE(fp,0)=0 AND COALESCE(done,0)=0").bind(Number(session.start_row_id)||0).all()).results||[];
-		unjudged=pendingRows.filter(row=>isGlobalDryRunScopeGroup(row.chat_id)&&!isIndependentGroup(row.chat_id)).length;
-		session=await freezeAdDryRunSession(env,session,'第一主人关闭',requestUrl);
+		// 统计与关闭范围查询并行，减少 /dryrun off 的一次串行 D1 往返。
+		const pendingPromise=env.DB.prepare("SELECT chat_id,COUNT(*) AS c FROM ad_dryrun_log WHERE id>=? AND COALESCE(decision,'')='' AND COALESCE(fp,0)=0 AND COALESCE(done,0)=0 GROUP BY chat_id").bind(Number(session.start_row_id)||0).all();
+		const scopePromise=freezeAdDryRunCloseScope(env);
+		const [pendingResult,scope]=await Promise.all([pendingPromise,scopePromise]);
+		unjudged=(pendingResult?.results||[]).filter(row=>isGlobalDryRunScopeGroup(row.chat_id)&&!isIndependentGroup(row.chat_id)).reduce((sum,row)=>sum+(Number(row.c)||0),0);
+		session=await freezeAdDryRunSession(env,session,'第一主人关闭',requestUrl,scope);
 	}
 	if(session.status==='closed'){
 		const reportSent=Number(session.report_sent)===1&&Number(session.report_final)===1;
@@ -55785,12 +55804,11 @@ async function handleDryRunCommand(message, env, ctx = null, requestUrl = '') {
 		await renderAdDryRunList(env, chatId, filter, Number(listArg[2]) || 1);
 		return true;
 	}
-	const sessionPromise = readAdDryRunSession(env).catch(() => null);
 	let state;
 	try { state = await readGlobalDryRunState(env,{strict:true}); }
-	catch (_) { await sessionPromise; await sendTelegramMessage(chatId,'❌ 无法读取演练状态，本次未切换，请稍后重试。'); return true; }
+	catch (_) { await sendTelegramMessage(chatId,'❌ 无法读取演练状态，本次未切换，请稍后重试。'); return true; }
 	if (!arg || /^(status|状态|all status|all)$/.test(arg)) {
-		const session = await sessionPromise;
+		const session = await readAdDryRunSession(env).catch(() => null);
 		const statusLabel = session ? ({ open: '进行中', closing: '收尾中', processing: '处理中', partial: '部分完成', closed: '已关闭' }[session.status] || session.status) : '';
 		const lines = [
 			'🧪 <b>全局演练</b>',
@@ -55820,7 +55838,7 @@ async function handleDryRunCommand(message, env, ctx = null, requestUrl = '') {
 	if (/^(on|开|开启|all on)$/.test(arg)) on = true;
 	else if (/^(off|关|关闭|all off)$/.test(arg)) on = false;
 	else { await sendTelegramMessage(chatId, ['用法：','• <code>/dryrun on</code>　开启全局演练','• <code>/dryrun off</code>　关闭本轮','• <code>/dryrun status</code>　查看状态','• <code>/dryrun report 轮次ID</code>　查看完整结果','• <code>/dryrun retry 轮次ID</code>　补跑未完成收尾'].join('\n')); return true; }
-	const saved = await setGlobalDryRun(env, on, message, requestUrl);
+	const saved = await setGlobalDryRun(env, on, message, requestUrl, { state });
 	if (!saved.ok) {
 		const markup=/未判定/.test(String(saved.error||''))?{inline_keyboard:[[{text:'📋 打开未判定列表',callback_data:'dry:list:1:unjudged'}]]}:null;
 		await sendTelegramMessage(chatId, '❌ <b>演练切换失败</b>\n' + escapeHtml(saved.error || '未知错误'), markup);
