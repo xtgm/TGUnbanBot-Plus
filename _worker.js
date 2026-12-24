@@ -2052,7 +2052,14 @@ const KILLER_MINI_APP_HTML_HEAD = String.raw`<!doctype html>
     .trend-bar{height:8px;border-radius:4px;background:var(--accent);opacity:.75;min-width:2px}
     .trend-day,.trend-num{font-family:var(--mono);color:var(--muted)}
     .trend-num{text-align:right}
-    .filters{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;margin-bottom:12px}
+    .filters{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.5fr);gap:10px;margin-bottom:12px;align-items:start}
+    .filter-field{display:flex;flex-direction:column;gap:5px;min-width:0}
+    .filter-label{font-size:10px;font-weight:600;color:var(--muted);letter-spacing:.2px}
+    .range-chips{display:flex;flex-wrap:wrap;gap:6px}
+    .range-chips .button{min-height:32px;padding:6px 10px;font-size:12px}
+    .range-chips .button.active{border-color:var(--accent);color:var(--accent);background:color-mix(in srgb,var(--accent) 10%,var(--surface))}
+    .stats-meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 10px}
+    @media(max-width:520px){.filters{grid-template-columns:minmax(0,1fr)}}
   </style>
 </head>
 `;
@@ -2115,19 +2122,22 @@ const KILLER_MINI_APP_HTML_BODY = String.raw`<body>
           <article class="card">
             <div class="compose">
               <label class="sr-only" for="notice-target">发送目标</label><select id="notice-target" class="select"><option value="">全部杀手群</option></select>
-              <label class="sr-only" for="notice-text">通知内容</label><textarea id="notice-text" class="textarea" maxlength="4096" placeholder="输入要发送的通知内容（纯文本）"></textarea>
+              <label class="sr-only" for="notice-text">通知内容</label><textarea id="notice-text" class="textarea" maxlength="4096" placeholder="输入通知文字；选择图片/视频后这里作为配文"></textarea>
+              <label class="field" for="notice-file" style="margin:0">图片 / 视频（可选）</label>
+              <input id="notice-file" class="input notice-file" type="file" accept="image/*,video/*">
+              <div id="notice-file-info" class="form-hint">未选择媒体：发送纯文字。可上传图片（≤10MB）或视频（≤20MB），选择后上方文字作为配文（≤1024 字）。</div>
               <div class="compose-foot"><span id="notice-char" class="char-count">0 / 4096</span><label class="subtle" style="display:flex;align-items:center;gap:6px"><input id="notice-silent" type="checkbox">静默发送（不响铃）</label></div>
               <button id="notice-send" class="button primary" type="button">发送通知</button>
             </div>
-            <p class="form-hint">发送前会弹出确认框。纯文本发送，不解析 Markdown 或 HTML。</p>
+            <p class="form-hint">发送前会弹出确认框，显示目标与内容摘要。纯文本或图片/视频配文均不解析 Markdown 或 HTML。</p>
           </article>
           <div id="notice-result"></div>
         </section>
         <section id="page-stats" class="page" role="tabpanel" aria-labelledby="tab-stats" hidden>
           <div class="page-head"><div class="page-head-text"><div class="eyebrow">05 / STATISTICS</div><h1 class="page-title" tabindex="-1">统计</h1><p class="description">杀手群的发言与进退群数据，只读。</p></div></div>
           <div class="filters">
-            <label class="sr-only" for="stats-group">群组</label><select id="stats-group" class="select"></select>
-            <label class="sr-only" for="stats-range">时间</label><select id="stats-range" class="select"><option value="day">今日</option><option value="yesterday">昨天</option><option value="week">本周</option><option value="lastweek">上周</option><option value="month">本月</option><option value="7d">近 7 天</option><option value="30d">近 30 天</option></select>
+            <label class="filter-field" for="stats-group"><span class="filter-label">杀手群</span><select id="stats-group" class="select"></select></label>
+            <div class="filter-field"><span class="filter-label">时间范围</span><div id="stats-range-chips" class="range-chips" role="group" aria-label="时间范围"></div><select id="stats-range" class="sr-only" aria-hidden="true" tabindex="-1"><option value="day">今日</option><option value="yesterday">昨天</option><option value="week">本周</option><option value="lastweek">上周</option><option value="month">本月</option><option value="7d">近 7 天</option><option value="30d">近 30 天</option></select></div>
           </div>
           <div id="stats-content"></div><div id="stats-pager"></div>
         </section>
@@ -2182,6 +2192,17 @@ const KILLER_MINI_APP_HTML_SCRIPT = String.raw`  <script>
         if (!response.ok || !result || result.success !== true) throw new Error(text(result && result.error, '操作失败，请稍后重试。'));
         return result.data;
       } catch (err) { if (err.name === 'AbortError') throw new Error(isWrite ? '处理仍可能在继续。请先刷新确认结果，再决定是否重试。' : '请求超时，请稍后重试。'); if (err instanceof TypeError) throw new Error('网络连接失败，请检查连接后重试。'); throw err; } finally { clearTimeout(timeout); }
+    }
+    async function apiUpload(action, formData) {
+      if (!tg || !tg.initData) throw new Error('请从 Telegram 机器人菜单打开杀手后台。');
+      var controller = new AbortController(); var timeout = setTimeout(function () { controller.abort(); }, 120000);
+      try {
+        var response = await fetch('/app/api/killer/' + action, { method: 'POST', credentials: 'same-origin', body: formData, signal: controller.signal });
+        var result; try { result = await response.json(); } catch (_) { throw new Error('服务暂时无法响应，请稍后重试。'); }
+        if (response.status === 401 || (response.status === 403 && action === 'bootstrap')) { var denied = new Error(text(result.error, '暂无权限，请使用已授权的 Telegram 账号打开。')); denied.auth = true; state.authenticated = false; authMessage('无法进入', denied.message, false); throw denied; }
+        if (!response.ok || !result || result.success !== true) throw new Error(text(result && result.error, '操作失败，请稍后重试。'));
+        return result.data;
+      } catch (err) { if (err.name === 'AbortError') throw new Error('上传或发送耗时较长，请稍后确认结果，避免重复发送。'); if (err instanceof TypeError) throw new Error('连接中断。请先刷新确认结果，再决定是否重试。'); throw err; } finally { clearTimeout(timeout); }
     }
     function showDialog(dialog) { if (typeof dialog.showModal === 'function') dialog.showModal(); else dialog.setAttribute('open', ''); document.body.classList.add('dialog-open'); updateBackButton(); }
     function closeDialog(dialog) { if (typeof dialog.close === 'function') dialog.close(); else { dialog.removeAttribute('open'); dialog.dispatchEvent(new Event('close')); } if (!document.querySelector('dialog[open]')) document.body.classList.remove('dialog-open'); updateBackButton(); }
@@ -2271,24 +2292,64 @@ const KILLER_MINI_APP_HTML_SCRIPT = String.raw`  <script>
       var list = element('div', 'result-list'); rows.forEach(function (row) { var item = element('div', 'result-item'); var head = element('div', 'result-head'); head.append(element('span', 'result-who', 'ID ' + text(row.from_id)), element('span', 'result-when', date(row.created_at))); item.append(head, element('div', 'result-text', text(row.text_norm, '（无正文）')), element('div', 'result-chat', groupName(row.chat_id))); if (/^\d{1,20}$/.test(String(row.from_id))) clickable(item, '查询发言人 ' + text(row.from_id) + ' 的资料与记录', function () { return openUser(row.from_id); }); list.append(item); }); container.append(list);
       pager($('search-pager'), data, function (page) { return loadSearch(page); });
     }
+    function noticeCharLimit() { var file = $('notice-file').files && $('notice-file').files[0]; return file ? 1024 : 4096; }
+    function updateNoticeChar() { var length = $('notice-text').value.length; var limit = noticeCharLimit(); var label = $('notice-char'); label.textContent = length + ' / ' + limit + (limit === 1024 ? '（配文）' : ''); label.className = 'char-count' + (length > limit ? ' over' : ''); }
+    function describeNoticeFile(file) { if (!file) return '未选择媒体：发送纯文字。可上传图片（≤10MB）或视频（≤20MB），选择后上方文字作为配文（≤1024 字）。'; var type = String(file.type || ''); var isVideo = /^video\//i.test(type); var size = Number(file.size || 0); var limit = isVideo ? 20 : 10; return '已选择' + (isVideo ? '视频' : '图片') + '：' + file.name + '（' + (size >= 1048576 ? (size / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.ceil(size / 1024)) + ' KB') + '，上限 ' + limit + 'MB）；上方文字作为配文，最多 1024 字。'; }
     async function sendNotice() {
-      var content = $('notice-text').value.trim(); if (!content) { toast('请输入通知内容。', 'error'); return; } if (content.length > 4096) { toast('通知内容不能超过 4096 字。', 'error'); return; }
+      var file = $('notice-file').files && $('notice-file').files[0] || null;
+      var content = $('notice-text').value.trim();
+      if (!file && !content) { toast('请输入通知内容，或选择图片/视频。', 'error'); return; }
+      var isVideo = false;
+      if (file) {
+        var type = String(file.type || ''); var name = String(file.name || '');
+        isVideo = /^video\//i.test(type) || (!/^image\//i.test(type) && /\.(mp4|mov|webm|mkv|m4v)$/i.test(name));
+        var isImage = /^image\//i.test(type) || (!isVideo && /\.(jpe?g|png|gif|webp|bmp)$/i.test(name));
+        if (!isVideo && !isImage) { toast('只支持图片或视频文件。', 'error'); return; }
+        if (content.length > 1024) { toast('媒体配文不能超过 1024 字。', 'error'); return; }
+        if (file.size > (isVideo ? 20 : 10) * 1024 * 1024) { toast(isVideo ? '视频不能超过 20MB。' : '图片不能超过 10MB。', 'error'); return; }
+      } else if (content.length > 4096) { toast('通知内容不能超过 4096 字。', 'error'); return; }
       var chatId = $('notice-target').value; var targetName = chatId ? groupName(chatId) : '全部杀手群（' + state.groups.length + ' 个）'; var silent = $('notice-silent').checked;
-      var approved = await confirmAction({ title: '确认发送这条通知？', description: '将发送到：' + targetName + '\n\n' + content.slice(0, 200) + (content.length > 200 ? '…' : ''), object: silent ? '静默发送（不响铃）' : '', warning: '发出后无法撤回，第一主人会收到抄送。', label: '确认发送' }); if (!approved) return;
-      await actionButton($('notice-send'), 'notice', async function () { var result = await api('notice/send', { text: content, chatId: chatId || undefined, silent: silent }); var failures = Array.isArray(result && result.failures) ? result.failures : []; toast('已发送到 ' + count(result && result.sent) + '/' + count(result && result.total) + ' 个杀手群。', failures.length ? 'error' : 'success'); var box = $('notice-result'); box.replaceChildren(); var card = element('article', 'card'); card.append(element('h3', 'card-title', '最近一次发送'), element('div', 'card-subtitle', targetName + ' · ' + date(Date.now()))); failures.forEach(function (row) { card.append(element('div', 'subtle', groupName(row.groupId) + '：' + text(row.error, '未送达'))); }); box.append(card); });
+      var preview = file ? ('媒体：' + file.name + '（' + (isVideo ? '视频' : '图片') + '）' + (content ? '\n配文：' + content.slice(0, 200) : '')) : content.slice(0, 200);
+      var approved = await confirmAction({ title: '确认发送这条通知？', description: '将发送到：' + targetName + '\n\n' + preview + (content.length > 200 ? '…' : ''), object: silent ? '静默发送（不响铃）' : '', warning: '发出后无法撤回，第一主人会收到抄送。', label: '确认发送' }); if (!approved) return;
+      await actionButton($('notice-send'), 'notice', async function () {
+        var result;
+        if (file) {
+          var form = new FormData(); form.append('initData', tg && tg.initData || ''); form.append('text', content || ''); if (chatId) form.append('chatId', chatId); if (silent) form.append('silent', 'true'); form.append('file', file, file.name || 'notice-media');
+          result = await apiUpload('notice/send', form);
+        } else {
+          result = await api('notice/send', { text: content, chatId: chatId || undefined, silent: silent });
+        }
+        var failures = Array.isArray(result && result.failures) ? result.failures : [];
+        toast('已发送到 ' + count(result && result.sent) + '/' + count(result && result.total) + ' 个杀手群。', failures.length ? 'error' : 'success');
+        if (!failures.length && file) { $('notice-file').value = ''; $('notice-text').maxLength = 4096; $('notice-file-info').textContent = describeNoticeFile(null); updateNoticeChar(); }
+        var box = $('notice-result'); box.replaceChildren(); var card = element('article', 'card'); card.append(element('h3', 'card-title', '最近一次发送'), element('div', 'card-subtitle', targetName + ' · ' + date(Date.now()))); failures.forEach(function (row) { card.append(element('div', 'subtle', groupName(row.groupId) + '：' + text(row.error, '未送达'))); }); box.append(card);
+      });
+    }
+    function renderStatsRangeChips() {
+      var select = $('stats-range'); var box = $('stats-range-chips'); if (!select || !box) return;
+      box.replaceChildren();
+      Array.from(select.options).forEach(function (option) {
+        var active = select.value === option.value;
+        var chip = makeButton(option.textContent, 'small' + (active ? ' active' : ''), function () { select.value = option.value; return loadStats(1); });
+        chip.setAttribute('aria-pressed', active ? 'true' : 'false');
+        box.append(chip);
+      });
     }
     async function loadStats(page) {
+      renderStatsRangeChips();
       state.statsPage = Math.max(1, Number(page) || 1); var chatId = $('stats-group').value; if (!chatId) { empty($('stats-content'), '没有可查的杀手群', '请主人配置 KILLER_MODE_GROUPS。'); return; }
       var seq = begin('stats'); loading($('stats-content'), '正在读取统计…'); $('stats-pager').replaceChildren();
       try { var data = await api('stats', { chatId: chatId, range: $('stats-range').value, page: state.statsPage }); if (!current('stats', seq)) return; renderStats(data || {}); state.loaded.stats = true; } catch (err) { if (err.auth || !current('stats', seq)) return; empty($('stats-content'), '统计读取失败', err.message, function () { return loadStats(state.statsPage); }); }
     }
     function renderStats(data) {
       var container = $('stats-content'); container.replaceChildren(); var s = data.summary || {};
-      container.append(element('p', 'form-hint', text(data.label) + '　' + (data.start === data.end ? text(data.start) : text(data.start) + ' ~ ' + text(data.end)) + '（北京时间）'));
+      var meta = element('div', 'stats-meta');
+      meta.append(element('span', 'badge accent', text(data.label)), element('span', 'subtle', (data.start === data.end ? text(data.start) : text(data.start) + ' ~ ' + text(data.end)) + '（北京时间）'));
+      container.append(meta);
       // 「发言」「活跃人数」点开跳到发言排行；「入群」「退群」点开在卡片下方列出是哪些人（再点一次收起）；排行与明细每行点开查这个人。
       var rankLabel = element('h2', 'section-label', '发言排行'); rankLabel.tabIndex = -1;
       var members = element('div'); members.id = 'stats-members';
-      var grid = element('div', 'stat-grid'); [['发言', s.totalMsg, true, ''], ['活跃人数', s.activeUsers, false, ''], ['入群', s.join, false, 'join'], ['退群', Number(s.leave || 0) + Number(s.kicked || 0), false, 'leave']].forEach(function (row) { var stat = element('div', 'stat' + (row[2] ? ' emphasis' : '')); stat.append(element('div', 'stat-value', count(row[1])), element('div', 'stat-label', row[0])); if (!row[3]) clickable(stat, row[0] + ' ' + count(row[1]) + '，点击跳到发言排行', function () { jumpTo(rankLabel); }); else clickable(stat, row[0] + ' ' + count(row[1]) + '，点击查看是哪些人', function () { if (stat.classList.contains('active')) { stat.classList.remove('active'); members.replaceChildren(); return; } grid.querySelectorAll('.stat.active').forEach(function (el) { el.classList.remove('active'); }); stat.classList.add('active'); return loadStatMembers(members, data, row[3], 1); }); grid.append(stat); }); container.append(grid, members);
+      var grid = element('div', 'stat-grid'); [['发言', s.totalMsg, false, ''], ['活跃人数', s.activeUsers, false, ''], ['入群', s.join, false, 'join'], ['退群', Number(s.leave || 0) + Number(s.kicked || 0), false, 'leave']].forEach(function (row) { var stat = element('div', 'stat'); stat.append(element('div', 'stat-value', count(row[1])), element('div', 'stat-label', row[0])); if (!row[3]) clickable(stat, row[0] + ' ' + count(row[1]) + '，点击跳到发言排行', function () { jumpTo(rankLabel); }); else clickable(stat, row[0] + ' ' + count(row[1]) + '，点击查看是哪些人', function () { if (stat.classList.contains('active')) { stat.classList.remove('active'); members.replaceChildren(); return; } grid.querySelectorAll('.stat.active').forEach(function (el) { el.classList.remove('active'); }); stat.classList.add('active'); return loadStatMembers(members, data, row[3], 1); }); grid.append(stat); }); container.append(grid, members);
       var rank = element('article', 'card'); var rh = element('div', 'card-heading'); rh.append(rankLabel, element('span', 'counter', count(data.ranking && data.ranking.total) + ' 人')); rank.append(rh); var rows = (data.ranking && data.ranking.rows) || [];
       if (!rows.length) rank.append(element('p', 'subtle', '这个时间段没有发言记录。')); else rows.forEach(function (r) { var row = element('div', 'rank-row'); var person = personCell(r); var name = person.name; row.append(element('span', 'rank-no', '#' + r.rank), person.cell, element('span', 'rank-count', count(r.count) + ' 条')); if (/^\d{1,20}$/.test(String(r.userId))) clickable(row, '查询 ' + name + ' 的资料与记录', function () { return openUser(r.userId); }); rank.append(row); });
       container.append(rank); if (data.ranking) pager($('stats-pager'), data.ranking, function (page) { return loadStats(page); });
@@ -2326,7 +2387,8 @@ const KILLER_MINI_APP_HTML_SCRIPT = String.raw`  <script>
     $('blacklist-search').addEventListener('submit', function (event) { event.preventDefault(); loadBlacklist(1, $('blacklist-query').value).catch(function (err) { toast(err.message, 'error'); }); });
     $('user-search').addEventListener('submit', function (event) { event.preventDefault(); queryUser($('user-query').value).catch(function (err) { toast(err.message, 'error'); }); });
     $('search-form').addEventListener('submit', function (event) { event.preventDefault(); loadSearch(1, $('search-query').value).catch(function (err) { toast(err.message, 'error'); }); });
-    $('notice-text').addEventListener('input', function () { var length = $('notice-text').value.length; $('notice-char').textContent = length + ' / 4096'; $('notice-char').className = 'char-count' + (length > 4096 ? ' over' : ''); });
+    $('notice-text').addEventListener('input', updateNoticeChar);
+    $('notice-file').addEventListener('change', function () { var file = this.files && this.files[0]; $('notice-file-info').textContent = describeNoticeFile(file || null); $('notice-text').maxLength = file ? 1024 : 4096; if (file && $('notice-text').value.length > 1024) { toast('媒体配文不能超过 1024 字，请先精简文字。', 'error'); } updateNoticeChar(); });
     $('notice-send').addEventListener('click', function () { sendNotice().catch(function (err) { toast(err.message || '发送失败，请稍后重试。', 'error'); }); });
     $('stats-group').addEventListener('change', function () { loadStats(1).catch(function (err) { toast(err.message, 'error'); }); });
     $('stats-range').addEventListener('change', function () { loadStats(1).catch(function (err) { toast(err.message, 'error'); }); });
@@ -2421,7 +2483,7 @@ async function handleMiniAppApi(request, env, ctx, url = new URL(request.url)) {
 		if (!MINI_APP_ACTIONS.has(action) && !KILLER_MINI_APP_ACTIONS.has(action)) throw new MiniAppError(404, '接口不存在');
 		const contentType = request.headers.get('Content-Type') || '';
 		let body;
-		if (action === 'notice/send' && /^multipart\/form-data(?:\s*;|\s*$)/i.test(contentType)) {
+		if ((action === 'notice/send' || action === 'killer/notice/send') && /^multipart\/form-data(?:\s*;|\s*$)/i.test(contentType)) {
 			const declaredSize = Number(request.headers.get('Content-Length') || 0);
 			if (declaredSize > MINI_APP_NOTICE_MEDIA_BODY_LIMIT) throw new MiniAppError(413, '图片或视频文件过大');
 			let form;
@@ -3770,17 +3832,38 @@ async function killerMiniAppSearch(env, payload) {
 }
 
 async function killerMiniAppNoticeSend(env, payload, auth) {
+	const media = payload?.noticeMedia && typeof payload.noticeMedia === 'object' ? payload.noticeMedia : null;
 	const text = String(payload?.text || '').trim();
-	if (!text) throw new MiniAppError(400, '请输入通知内容');
-	if (text.length > 4096) throw new MiniAppError(400, '通知内容不能超过 4096 字');
+	let mediaKind = '';
+	if (media) {
+		const type = String(media.type || '').toLowerCase();
+		const name = String(media.name || '');
+		const isVideo = /^video\//.test(type) || (!/^image\//.test(type) && /\.(mp4|mov|webm|mkv|m4v)$/i.test(name));
+		const isImage = /^image\//.test(type) || (!isVideo && /\.(jpe?g|png|gif|webp|bmp)$/i.test(name));
+		if (!isVideo && !isImage) throw new MiniAppError(400, '只支持图片或视频文件');
+		if (Number(media.size || 0) > (isVideo ? MINI_APP_NOTICE_VIDEO_MAX_BYTES : MINI_APP_NOTICE_PHOTO_MAX_BYTES)) {
+			throw new MiniAppError(413, isVideo ? '视频不能超过 20MB' : '图片不能超过 10MB');
+		}
+		if (text.length > 1024) throw new MiniAppError(400, '媒体配文不能超过 1024 字');
+		mediaKind = isVideo ? 'video' : 'photo';
+	} else {
+		if (!text) throw new MiniAppError(400, '请输入通知内容');
+		if (text.length > 4096) throw new MiniAppError(400, '通知内容不能超过 4096 字');
+	}
 	const target = killerMiniAppGroupArg(payload);
 	const groups = target ? [target] : killerScopeGroupIds();
-	const result = await sendMiniAppNoticeText(groups, text, payload?.silent === true);
+	const result = media
+		? await sendMiniAppNoticeMedia(groups, media, mediaKind, text, payload?.silent === true)
+		: await sendMiniAppNoticeText(groups, text, payload?.silent === true);
+	const mediaLabel = media ? ('[' + (mediaKind === 'video' ? '视频' : '图片') + '] ' + String(media.name || '')) : '';
+	const summary = media
+		? (mediaLabel + (text ? ' 配文：' + text : '')).slice(0, 300) + ((mediaLabel.length + text.length > 300) ? '…' : '')
+		: text.slice(0, 300) + (text.length > 300 ? '…' : '');
 	await notifyOwnerOfKillerMiniApp(auth, [
 		'📢 <b>杀手子后台通知</b>',
 		'发往 ' + groups.length + ' 个杀手群，成功 ' + result.sent + ' 个',
 		'',
-		escapeHtml(text.slice(0, 300)) + (text.length > 300 ? '…' : '')
+		escapeHtml(summary)
 	].join('\n'));
 	return result;
 }
@@ -12807,18 +12890,20 @@ async function handleChatMemberUpdate(chatMember, env, ctx) {
 		else if (_inGroup(oldMember) && _ns === 'kicked') _kind = 'kicked';
 
 		if (_kind) {
-			await recordMemberEvent(env, chat.id, _kind);
 			// 第2批：同时写明细（谁、何时、被谁操作、走哪条邀请链接）供 /profile 时间线读。
 			// 时间用 ChatMemberUpdated.date（官方字段），拿不到才退回当前时刻。
-			await recordMemberEventDetail(env, chat.id, targetIdStr, _kind,
-				Number(chatMember?.date) > 0 ? chatMember.date * 1000 : Date.now(), {
-					actorId: fromIdStr,
-					inviteLink: chatMember?.invite_link?.invite_link || null,
-					viaRequest: chatMember?.via_join_request === true,
-					firstName: targetUser.first_name || '',
-					lastName: targetUser.last_name || '',
-					username: targetUser.username || '',
-				});
+			// 先写明细再用是否新插入决定计数：Telegram 重投同一事件时明细主键去重，
+			// stat_member 不再重复 +1；同时统计日期按事件发生时间，不按处理时间。
+			const _atMs = Number(chatMember?.date) > 0 ? chatMember.date * 1000 : Date.now();
+			const detail = await recordMemberEventDetail(env, chat.id, targetIdStr, _kind, _atMs, {
+				actorId: fromIdStr,
+				inviteLink: chatMember?.invite_link?.invite_link || null,
+				viaRequest: chatMember?.via_join_request === true,
+				firstName: targetUser.first_name || '',
+				lastName: targetUser.last_name || '',
+				username: targetUser.username || '',
+			});
+			if (!detail?.ok || detail.inserted) await recordMemberEvent(env, chat.id, _kind, _atMs);
 		}
 	};
 
@@ -52911,8 +52996,10 @@ async function tryRecordSpeechStat(message, env, chatId, ctx) {
 	if (Array.isArray(message.new_chat_members) && message.new_chat_members.length) return;
 	// message_id 交给写入端做幂等：Telegram webhook 重投同一条消息时不再重复 +1。
 	const msgId = Number(message?.message_id) || 0;
-	if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(recordSpeechStat(env, chatId, message.from, Date.now(), msgId));
-	else await recordSpeechStat(env, chatId, message.from, Date.now(), msgId);
+	// 统计日期按消息事件时间（Telegram message.date）切天，避免延迟重投/补发把旧消息算到今天。
+	const eventMs = Number(message?.date) > 0 ? Number(message.date) * 1000 : Date.now();
+	if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(recordSpeechStat(env, chatId, message.from, eventMs, msgId));
+	else await recordSpeechStat(env, chatId, message.from, eventMs, msgId);
 }
 
 // 记一次发言（+1）。真人非服务消息由 handleMessage 钩子调用；用 ctx.waitUntil 后台写，不阻塞热路径。
@@ -53003,6 +53090,8 @@ async function ensureStatMemberEventsTable(env) {
 			}
 			await runD1SchemaStatement(env, 'idx_stat_member_events_user',
 				'CREATE INDEX IF NOT EXISTS idx_stat_member_events_user ON stat_member_events (user_id, at)', { optional: true });
+			await runD1SchemaStatement(env, 'idx_stat_member_events_chat_kind_at',
+				'CREATE INDEX IF NOT EXISTS idx_stat_member_events_chat_kind_at ON stat_member_events (chat_id, kind, at)', { optional: true });
 			return true;
 		} catch (error) {
 			console.error('[入群记录] 建表失败:', formatD1SchemaError(error));
@@ -53018,14 +53107,14 @@ async function ensureStatMemberEventsTable(env) {
 // 拿不到才退回 Date.now()：两条通道给的都是「事件发生时刻」，差值在秒级以内，兜底是安全的。
 // at 存 unix 秒，与 formatBeijingTime 兼容（它同时接受秒 / 毫秒 / ISO）。
 async function recordMemberEventDetail(env, chatId, userId, kind, atMs = Date.now(), meta = {}) {
-	if (!env?.DB || !userId || !kind) return;
+	if (!env?.DB || !userId || !kind) return { ok: false, inserted: false };
 	// 只收事件流真正产生的四种 kind。曾短暂加过 'promote'（第3批回填），但官方文档确认
 	// channelParticipantAdmin.date 就是入群时间（"When did the user join"），不存在
 	// 单独的任命时间 —— 那个 kind 已从 D1 清除、这里也一并去掉，不留一个永不写入的白名单项。
-	if (!['join', 'leave', 'kicked', 'join_request'].includes(kind)) return;
-	if (!(await ensureStatMemberEventsTable(env))) return;
+	if (!['join', 'leave', 'kicked', 'join_request'].includes(kind)) return { ok: false, inserted: false };
+	if (!(await ensureStatMemberEventsTable(env))) return { ok: false, inserted: false };
 	try {
-		await env.DB.prepare(
+		const result = await env.DB.prepare(
 			'INSERT INTO stat_member_events (chat_id, user_id, kind, at, actor_id, invite_link, via_request, display_name, username) '
 			+ 'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) '
 			+ 'ON CONFLICT(chat_id, user_id, kind, at) DO NOTHING'
@@ -53041,8 +53130,10 @@ async function recordMemberEventDetail(env, chatId, userId, kind, atMs = Date.no
 			[meta.firstName, meta.lastName].filter(Boolean).map(String).join(' ').slice(0, 128),
 			String(meta.username || '').slice(0, 64)
 		).run();
+		return { ok: true, inserted: Number(result?.meta?.changes || 0) > 0 };
 	} catch (error) {
 		console.error('[入群记录] 写入失败: ' + formatD1SchemaError(error));
+		return { ok: false, inserted: false };
 	}
 }
 
@@ -53235,13 +53326,39 @@ async function queryStatTrend(env, chatId, days, nowMs = Date.now()) {
 			const row = byDay.get(String(r.day));
 			if (row) { row.msg = Number(r.msg) || 0; row.active = Number(r.users) || 0; }
 		}
-		const member = await env.DB.prepare(
-			'SELECT day, COALESCE(SUM(join_count),0) AS j, COALESCE(SUM(leave_count),0) AS l '
-			+ 'FROM stat_member WHERE chat_id = ? AND day >= ? AND day <= ? GROUP BY day'
-		).bind(String(chatId), startDay, endDay).all();
-		for (const r of member.results || []) {
-			const row = byDay.get(String(r.day));
-			if (row) { row.join = Number(r.j) || 0; row.leave = Number(r.l) || 0; }
+		try {
+			const member = await env.DB.prepare(
+				'SELECT day, COALESCE(SUM(join_count),0) AS j, COALESCE(SUM(leave_count),0)+COALESCE(SUM(kicked_count),0) AS l '
+				+ 'FROM stat_member WHERE chat_id = ? AND day >= ? AND day <= ? GROUP BY day'
+			).bind(String(chatId), startDay, endDay).all();
+			for (const r of member?.results || []) {
+				const row = byDay.get(String(r.day));
+				if (row) { row.join = Number(r.j) || 0; row.leave = Number(r.l) || 0; }
+			}
+		} catch (error) {
+			console.error('[群统计] 趋势旧计数读取失败:', error);
+		}
+		try {
+			if (await d1TableExists(env, 'stat_member_events')) {
+				const offsetSec = getStatTzOffsetHours(env) * 3600;
+				const fromSec = Date.parse(startDay + 'T00:00:00Z') / 1000 - offsetSec;
+				const toSec = Date.parse(endDay + 'T00:00:00Z') / 1000 + 86400 - offsetSec;
+				const events = await env.DB.prepare(
+					"SELECT DATE(at + ?, 'unixepoch') AS day, kind, COUNT(*) AS c FROM stat_member_events"
+					+ " WHERE chat_id = ? AND kind IN ('join', 'leave', 'kicked') AND at >= ? AND at < ? GROUP BY day, kind"
+				).bind(offsetSec, String(chatId), fromSec, toSec).all();
+				const evJoin = new Map(), evLeave = new Map();
+				for (const r of events?.results || []) {
+					const day = String(r.day);
+					const c = Number(r.c) || 0;
+					if (r.kind === 'join') evJoin.set(day, (evJoin.get(day) || 0) + c);
+					else evLeave.set(day, (evLeave.get(day) || 0) + c);
+				}
+				for (const [day, c] of evJoin) { const row = byDay.get(day); if (row && c > 0) row.join = c; }
+				for (const [day, c] of evLeave) { const row = byDay.get(day); if (row && c > 0) row.leave = c; }
+			}
+		} catch (error) {
+			console.error('[群统计] 趋势事件明细失败，保留 stat_member:', error);
 		}
 	} catch (error) { console.error('[群统计] 趋势查询失败:', error); }
 
@@ -54653,25 +54770,59 @@ async function resumeAdJoinNotices(env,ctx=null){
 }
 
 // 汇总：某群某粒度的总发言、活跃人数、入群、退群、被移出。
+// 进/退/被移出以去重后的 stat_member_events 为口径；事件表不存在时才回退旧计数表。
 async function queryStatSummary(env, chatId, range, nowMs = Date.now()) {
 	const empty = { totalMsg: 0, activeUsers: 0, join: 0, leave: 0, kicked: 0 };
 	if (!(await statReady(env))) return empty;
 	const { start, end } = statRangeDays(env, range, nowMs);
+	const offsetSec = getStatTzOffsetHours(env) * 3600;
+	const fromSec = Date.parse(start + 'T00:00:00Z') / 1000 - offsetSec;
+	const toSec = Date.parse(end + 'T00:00:00Z') / 1000 + 86400 - offsetSec;
+	const memberPromise = (async () => {
+		let legacy = { join: 0, leave: 0, kicked: 0 };
+		try {
+			const m = await env.DB.prepare(
+				'SELECT COALESCE(SUM(join_count),0) AS j, COALESCE(SUM(leave_count),0) AS l, COALESCE(SUM(kicked_count),0) AS k '
+				+ 'FROM stat_member WHERE chat_id = ? AND day >= ? AND day <= ?'
+			).bind(String(chatId), start, end).first();
+			legacy = { join: Number(m?.j) || 0, leave: Number(m?.l) || 0, kicked: Number(m?.k) || 0 };
+		} catch (error) {
+			console.error('[群统计] 汇总查询失败:', error);
+		}
+		try {
+			if (await d1TableExists(env, 'stat_member_events')) {
+				const events = await env.DB.prepare(
+					"SELECT kind, COUNT(*) AS c FROM stat_member_events"
+					+ " WHERE chat_id = ? AND kind IN ('join', 'leave', 'kicked') AND at >= ? AND at < ? GROUP BY kind"
+				).bind(String(chatId), fromSec, toSec).all();
+				const ev = { join: 0, leave: 0, kicked: 0 };
+				for (const row of events?.results || []) {
+					if (row.kind === 'join') ev.join = Number(row.c) || 0;
+					else if (row.kind === 'leave') ev.leave = Number(row.c) || 0;
+					else if (row.kind === 'kicked') ev.kicked = Number(row.c) || 0;
+				}
+				// 事件明细有值时以去重后的明细为准；明细为空时保留旧计数（兼容未写明细的旧路径/测试数据）。
+				return { join: ev.join > 0 ? ev.join : legacy.join, leave: ev.leave > 0 ? ev.leave : legacy.leave, kicked: ev.kicked > 0 ? ev.kicked : legacy.kicked };
+			}
+		} catch (error) {
+			console.error('[群统计] 事件明细汇总失败，回退 stat_member:', error);
+		}
+		return legacy;
+	})();
 	try {
-		const s = await env.DB.prepare(
-			'SELECT COALESCE(SUM(msg_count),0) AS total, COUNT(DISTINCT user_id) AS users '
-			+ 'FROM stat_speech WHERE chat_id = ? AND day >= ? AND day <= ?'
-		).bind(String(chatId), start, end).first();
-		const m = await env.DB.prepare(
-			'SELECT COALESCE(SUM(join_count),0) AS j, COALESCE(SUM(leave_count),0) AS l, COALESCE(SUM(kicked_count),0) AS k '
-			+ 'FROM stat_member WHERE chat_id = ? AND day >= ? AND day <= ?'
-		).bind(String(chatId), start, end).first();
+		const [s, m] = await Promise.all([
+			env.DB.prepare(
+				'SELECT COALESCE(SUM(msg_count),0) AS total, COUNT(DISTINCT user_id) AS users '
+				+ 'FROM stat_speech WHERE chat_id = ? AND day >= ? AND day <= ?'
+			).bind(String(chatId), start, end).first(),
+			memberPromise
+		]);
 		return {
 			totalMsg: Number(s?.total) || 0,
 			activeUsers: Number(s?.users) || 0,
-			join: Number(m?.j) || 0,
-			leave: Number(m?.l) || 0,
-			kicked: Number(m?.k) || 0
+			join: Number(m?.join) || 0,
+			leave: Number(m?.leave) || 0,
+			kicked: Number(m?.kicked) || 0
 		};
 	} catch (error) { console.error('[群统计] 汇总查询失败:', error); return empty; }
 }
