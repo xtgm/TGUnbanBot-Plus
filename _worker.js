@@ -47208,9 +47208,8 @@ async function renderAdDryRunCase(env,row,callbackMessage=null,page=1,knownSessi
 	if(page>1)navigation.push({text:'上一页',callback_data:'dry:page:'+row.id+':'+(page-1)});
 	if(page<pages.length)navigation.push({text:'下一页',callback_data:'dry:page:'+row.id+':'+(page+1)});
 	if(navigation.length)keyboard.push(navigation);
-	keyboard.push([{text:'🪪 资料卡快照',callback_data:'dry:profile:'+row.id},
-		{text:'刷新学习状态',callback_data:'dry:open:'+row.id}]);
-	keyboard.push([{text:'📋 筛选列表',callback_data:'dry:list:1:unjudged'}]);
+	keyboard.push([{text:'🔄 刷新学习状态',callback_data:'dry:open:'+row.id},
+		{text:'📋 筛选列表',callback_data:'dry:list:1:unjudged'}]);
 	const text='第 '+page+'/'+pages.length+' 页 · 已选 '+selected.length+' 个位置\n\n'+pages[page-1];
 	return renderAdReviewPage(owner,callbackMessage,text,keyboard);
 }
