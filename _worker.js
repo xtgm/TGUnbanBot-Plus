@@ -21364,17 +21364,19 @@ async function editTelegramMedia(chatId, messageId, media, caption, replyMarkup 
 	}
 }
 
-async function answerAdVoteCallback(callbackQueryId, text = '', showAlert = false) {
+async function answerAdVoteCallback(callbackQueryId, text = '', showAlert = false, url = '') {
 	if (!callbackQueryId) return { ok: false, error: 'callback_query_id 缺失' };
 	try {
+		const body = {
+			callback_query_id: callbackQueryId,
+			text: String(text || '').slice(0, 200),
+			show_alert: Boolean(showAlert),
+		};
+		if (url) body.url = String(url).slice(0, 2048);
 		const response = await fetch('https://api.telegram.org/bot' + runtime().BOT_TOKEN + '/answerCallbackQuery', {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({
-				callback_query_id: callbackQueryId,
-				text: String(text || '').slice(0, 200),
-				show_alert: Boolean(showAlert),
-			}),
+			body: JSON.stringify(body),
 		});
 		const result = await response.json();
 		return response.ok && result?.ok ? result : { ok: false, error: result?.description || ('HTTP ' + response.status) };
@@ -47234,10 +47236,14 @@ async function renderAdDryRunCase(env,row,callbackMessage=null,page=1,knownSessi
 		if(line.length)keyboard.push(line);
 	}
 	const profileUrl=adDryRunProfileUrl(row);
-	keyboard.push([profileUrl
+	// 无用户名时不能把 tg://user?id= 放进 URL 按钮：Telegram 会按用户隐私设置
+	// 拒绝整条消息（BUTTON_USER_PRIVACY_RESTRICTED）。改走回调，由 answerCallbackQuery
+	// 的 url 参数尝试打开；失败再提示，不再让演练通知发送失败。
+	const profileButton=/^https?:\/\//.test(profileUrl)
 		?{text:'🔗 打开 Telegram 资料卡',url:profileUrl}
-		:{text:'👤 查看资料卡',callback_data:'dry:profile:'+row.id},
-		{text:'📋 复制 TGID',copy_text:{text:String(row.user_id)}}]);
+		:profileUrl?{text:'🔗 打开 Telegram 资料卡',callback_data:'dry:url:'+row.id+':'+String(row.user_id)}
+		:{text:'👤 查看资料卡',callback_data:'dry:profile:'+row.id};
+	keyboard.push([profileButton,{text:'📋 复制 TGID',copy_text:{text:String(row.user_id)}}]);
 	if(writable)keyboard.push([{text:'✅ 确认所选位置是广告',callback_data:'dry:ok:'+row.id},
 		{text:'❌ 确认正常 / 误判',callback_data:'dry:no:'+row.id}]);
 	if(writable)keyboard.push([{text:'❓ 未知 / 无法判定（后续检测广告）',callback_data:'dry:unknown:'+row.id}]);
@@ -47258,7 +47264,9 @@ async function renderAdDryRunProfile(env,row,callbackMessage=null,page=1) {
 	page=Math.max(1,Math.min(Number(page)||1,pages.length));
 	const keyboard=[];
 	const profileUrl=adDryRunProfileUrl(row);
-	if(profileUrl)keyboard.push([{text:'🔗 打开 Telegram 资料卡',url:profileUrl}]);
+	if(profileUrl)keyboard.push([/^https?:\/\//.test(profileUrl)
+		?{text:'🔗 打开 Telegram 资料卡',url:profileUrl}
+		:{text:'🔗 打开 Telegram 资料卡',callback_data:'dry:url:'+row.id+':'+String(row.user_id)}]);
 	for(const source of adDryRunSources(row).filter((item)=>['avatar','badge'].includes(item.key))){
 		keyboard.push([{text:adDryRunAssetLabel(source),callback_data:'dry:asset:'+row.id+':'+source.key}]);
 	}
@@ -47616,7 +47624,7 @@ function prepareAdDryRunUnknownDecision(row) {
 }
 
 async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
-	const match=String(callbackQuery?.data||'').match(/^dry:(ok|no|unknown|pick|open|page|asset|profile|list):(\+?\d+)(?::([a-z0-9]+))?$/);
+	const match=String(callbackQuery?.data||'').match(/^dry:(ok|no|unknown|pick|open|page|asset|profile|list|url):(\+?\d+)(?::([a-z0-9]+))?$/);
 	if(!match){await answerAdVoteCallback(callbackQuery?.id);return;}
 	const [,action,id,key]=match,rowId=Number(id),actor=String(callbackQuery?.from?.id||'');
 	if(!isPrimaryOwner(actor)||!isTelegramOwnerPrivateInvocation({from:callbackQuery.from,chat:callbackQuery.message?.chat,
@@ -47632,6 +47640,13 @@ async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
 		return task;
 	};
 	try {
+		if(action==='url'){
+			const target=/^\d+$/.test(String(key||''))?'tg://user?id='+String(key):'';
+			if(!target){await answerAdVoteCallback(callbackQuery.id);return;}
+			const opened=await answerAdVoteCallback(callbackQuery.id,'',false,target);
+			if(!opened?.ok)await answerAdVoteCallback(callbackQuery.id,'该用户隐私设置限制直接打开资料卡，请复制 TGID 查看',true);
+			return;
+		}
 		// 所有导航/筛选/勾选先回执，避免昵称等按钮等 D1 读取和重渲染时一直转圈。
 		if(action==='list'){
 			const filter=['unjudged','ad','normal','unknown','all'].includes(String(key||''))?String(key):'unjudged';
@@ -47682,8 +47697,10 @@ async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
 					if(Number(changed?.meta?.changes)!==1)throw new Error('本轮已冻结或选择刚刚变化，请刷新');
 					await renderAdDryRunCase(env,{...row,review_sources:JSON.stringify(next)},callbackQuery.message,Math.floor(sources.findIndex(source=>source.key===key)/6)+1,session);
 				}catch(error){
+					const msg=String(error?.message||error);
+					if(/本条判定已保存|未接受新标注/.test(msg)){console.warn('[演练按钮] pick 忽略过期点击: '+msg);return;}
 					console.error('[演练按钮后台] pick '+formatD1SchemaError(error));
-					await sendTelegramMessage(actor,'❌ 选择未保存：'+String(error?.message||error).slice(0,160));
+					await sendTelegramMessage(actor,'❌ 选择未保存：'+msg.slice(0,160));
 				}
 			});
 			return;
