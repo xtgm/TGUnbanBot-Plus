@@ -1129,6 +1129,9 @@ const MINI_APP_ACTIONS = new Set(['bootstrap', 'groups/list', 'groups/add', 'gro
 const MINI_APP_DISABLED_AD_ACTIONS = new Set(['ads/summary', 'ads/pending', 'ads/ignore', 'ads/fingerprints', 'ads/samples', 'ads/observing', 'ads/llm', 'ads/dryrun', 'ads/whitelist', 'ads/whitelist/add', 'ads/whitelist/remove', 'ads/exempt-keywords']);
 const KILLER_MINI_APP_ACTIONS = new Set(['killer/bootstrap', 'killer/groups', 'killer/health', 'killer/blacklist/list', 'killer/blacklist/ban', 'killer/blacklist/unban', 'killer/users/query', 'killer/search', 'killer/notice/send', 'killer/stats', 'killer/stats/members']);
 const MINI_APP_BODY_LIMIT = 32768;
+const MINI_APP_NOTICE_MEDIA_BODY_LIMIT = 25 * 1024 * 1024;
+const MINI_APP_NOTICE_PHOTO_MAX_BYTES = 10 * 1024 * 1024;
+const MINI_APP_NOTICE_VIDEO_MAX_BYTES = 20 * 1024 * 1024;
 
 function miniAppJson(data, status = 200) {
 	return new Response(JSON.stringify(data), { status, headers: {
@@ -1345,6 +1348,7 @@ function renderMiniAppHtml() {
     .drill-links{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;padding-top:12px;border-top:1px solid var(--line-soft)}
     .drill-links .button.active{border-color:var(--accent);color:var(--accent)}
     .whitelist-add{margin:0 0 4px}
+    .notice-file{padding:8px 10px;font-size:12px}
     .card-actions .subtle{align-self:center;margin:0}
     .group-detail:empty{display:none}
     .group-detail{margin-top:12px;padding-top:12px;border-top:1px solid var(--line-soft);display:flex;flex-direction:column;gap:14px}
@@ -1364,6 +1368,12 @@ function renderMiniAppHtml() {
     .evidence[open] summary:before{content:"▾ "}
     .evidence-text{font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--soft);padding:11px 12px;border-radius:9px;margin-top:9px;max-height:320px;overflow:auto;line-height:1.6}
     .full-text{max-height:none;overflow:visible;margin:0;background:transparent;padding:0;border-radius:0}
+    .report-section{margin-top:16px}
+    .report-section:first-child{margin-top:0}
+    .report-title{font-size:12px;font-weight:650;line-height:1.55;margin:0 0 7px;color:var(--text);overflow-wrap:anywhere}
+    .report-note{font-size:12px;color:var(--muted);line-height:1.6;margin:8px 0 0;white-space:pre-wrap;overflow-wrap:anywhere}
+    .report .detail-grid{margin-top:0}
+    .report .detail-grid + .detail-grid{margin-top:8px;padding-top:8px;border-top:1px solid var(--line-soft)}
 
     /* 用户资料 */
     .profile-top{display:flex;align-items:center;gap:12px}
@@ -1592,11 +1602,14 @@ function renderMiniAppHtml() {
               <label class="sr-only" for="notice-target">发送目标</label>
               <select id="notice-target" class="select"><option value="">全部治理群组</option></select>
               <label class="sr-only" for="notice-text">通知内容</label>
-              <textarea id="notice-text" class="textarea" maxlength="4096" placeholder="输入要发送的通知内容（纯文本，链接会自动识别）"></textarea>
+              <textarea id="notice-text" class="textarea" maxlength="4096" placeholder="输入通知文字；选择图片/视频后这里作为配文"></textarea>
+              <label class="field" for="notice-file" style="margin:0">图片 / 视频（可选）</label>
+              <input id="notice-file" class="input notice-file" type="file" accept="image/*,video/*">
+              <div id="notice-file-info" class="form-hint">未选择媒体：发送纯文字。可上传图片（≤10MB）或视频（≤20MB），选择后上方文字作为配文（≤1024 字）。</div>
               <div class="compose-foot"><span id="notice-char" class="char-count">0 / 4096</span><label class="subtle" style="display:flex;align-items:center;gap:6px"><input id="notice-silent" type="checkbox">静默发送（不响铃）</label></div>
               <button id="notice-send" class="button primary" type="button">发送通知</button>
             </div>
-            <p class="form-hint">发送前会弹出确认框，显示目标与内容摘要。纯文本发送，不解析 Markdown 或 HTML。</p>
+            <p class="form-hint">发送前会弹出确认框，显示目标与内容摘要。纯文本或图片/视频配文均不解析 Markdown 或 HTML。</p>
           </article>
           <div id="notice-result"></div>
         </section>
@@ -1654,6 +1667,17 @@ function renderMiniAppHtml() {
         if (!response.ok || !result || result.success !== true) throw new Error(text(result && result.error, '操作失败，请稍后重试。'));
         return result.data;
       } catch (err) { if (err.name === 'AbortError') throw new Error(isWrite ? '处理仍可能在继续。请先刷新确认结果，再决定是否重试。' : '请求超时，请稍后重试。'); if (err instanceof TypeError) throw new Error(isWrite ? '连接中断。请先刷新确认处理结果，再决定是否重试。' : '网络连接失败，请检查连接后重试。'); throw err; } finally { clearTimeout(timeout); }
+    }
+    async function apiUpload(action, formData) {
+      if (!tg || !tg.initData) throw new Error('请从 Telegram 机器人菜单打开群务台。');
+      var controller = new AbortController(); var timeout = setTimeout(function () { controller.abort(); }, 120000);
+      try {
+        var response = await fetch('/app/api/' + action, { method: 'POST', credentials: 'same-origin', body: formData, signal: controller.signal });
+        var result; try { result = await response.json(); } catch (_) { throw new Error('服务暂时无法响应，请稍后重试。'); }
+        if (response.status === 401 || response.status === 403) { var denied = new Error(text(result.error, '暂无管理权限，请使用已授权的 Telegram 账号打开。')); denied.auth = true; expireSession(denied.message); throw denied; }
+        if (!response.ok || !result || result.success !== true) throw new Error(text(result && result.error, '操作失败，请稍后重试。'));
+        return result.data;
+      } catch (err) { if (err.name === 'AbortError') throw new Error('上传或发送耗时较长，请稍后确认结果，避免重复发送。'); if (err instanceof TypeError) throw new Error('连接中断。请先刷新确认结果，再决定是否重试。'); throw err; } finally { clearTimeout(timeout); }
     }
     function showDialog(dialog) { if (typeof dialog.showModal === 'function') dialog.showModal(); else dialog.setAttribute('open', ''); document.body.classList.add('dialog-open'); updateBackButton(); }
     function closeDialog(dialog) { if (typeof dialog.close === 'function') dialog.close(); else { dialog.removeAttribute('open'); dialog.dispatchEvent(new Event('close')); } if (!document.querySelector('dialog[open]')) document.body.classList.remove('dialog-open'); updateBackButton(); }
@@ -1812,23 +1836,48 @@ function renderMiniAppHtml() {
       var badge = $('notice-target-badge'); badge.textContent = groups.length + ' 个群'; badge.hidden = !groups.length;
       $('notice-send').disabled = !groups.length;
     }
+    function noticeCharLimit() { var file = $('notice-file').files && $('notice-file').files[0]; return file ? 1024 : 4096; }
+    function updateNoticeChar() { var length = $('notice-text').value.length; var limit = noticeCharLimit(); var label = $('notice-char'); label.textContent = length + ' / ' + limit + (limit === 1024 ? '（配文）' : ''); label.className = 'char-count' + (length > limit ? ' over' : ''); }
+    function describeNoticeFile(file) { if (!file) return '未选择媒体：发送纯文字。可上传图片（≤10MB）或视频（≤20MB），选择后上方文字作为配文（≤1024 字）。'; var type = String(file.type || ''); var isVideo = /^video\//i.test(type); var size = Number(file.size || 0); var limit = isVideo ? 20 : 10; return '已选择' + (isVideo ? '视频' : '图片') + '：' + file.name + '（' + (size >= 1048576 ? (size / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.ceil(size / 1024)) + ' KB') + '，上限 ' + limit + 'MB）；上方文字作为配文，最多 1024 字。'; }
     async function prepareNotice() {
+      var file = $('notice-file').files && $('notice-file').files[0] || null;
       var content = $('notice-text').value.trim();
-      if (!content) { toast('请输入通知内容。', 'error'); $('notice-text').focus(); return null; }
-      if (content.length > 4096) { toast('通知内容不能超过 4096 字。', 'error'); return null; }
+      if (!file && !content) { toast('请输入通知内容，或选择图片/视频。', 'error'); $('notice-text').focus(); return null; }
+      var isVideo = false;
+      if (file) {
+        var type = String(file.type || ''); var name = String(file.name || '');
+        isVideo = /^video\//i.test(type) || (!/^image\//i.test(type) && /\.(mp4|mov|webm|mkv|m4v)$/i.test(name));
+        var isImage = /^image\//i.test(type) || (!isVideo && /\.(jpe?g|png|gif|webp|bmp)$/i.test(name));
+        if (!isVideo && !isImage) { toast('只支持图片或视频文件。', 'error'); $('notice-file').focus(); return null; }
+        if (content.length > 1024) { toast('媒体配文不能超过 1024 字。', 'error'); $('notice-text').focus(); return null; }
+        if (file.size > (isVideo ? 20 : 10) * 1024 * 1024) { toast(isVideo ? '视频不能超过 20MB。' : '图片不能超过 10MB。', 'error'); return null; }
+      } else if (content.length > 4096) { toast('通知内容不能超过 4096 字。', 'error'); return null; }
       var chatId = $('notice-target').value; var groups = (Array.isArray(state.groups) ? state.groups : []).filter(function (group) { return !group.noNotice; });
       var targetName = '全部治理群组（' + groups.length + ' 个）';
       if (chatId) { var found = groups.find(function (group) { return String(group.chatId) === chatId; }); targetName = found ? text(found.title, '未命名群组') + ' · ' + chatId : chatId; }
       var silent = $('notice-silent').checked;
-      var approved = await confirmAction({ title: '确认发送这条通知？', description: '将发送到：' + targetName + '\n\n' + content.slice(0, 200) + (content.length > 200 ? '…' : ''), object: silent ? '静默发送（不响铃）' : '', warning: chatId ? '' : '这会发往全部治理群组，发出后无法撤回。', label: '确认发送' });
+      var preview = file ? ('媒体：' + file.name + '（' + (isVideo ? '视频' : '图片') + '）' + (content ? '\n配文：' + content.slice(0, 200) : '')) : content.slice(0, 200);
+      var approved = await confirmAction({ title: '确认发送这条通知？', description: '将发送到：' + targetName + '\n\n' + preview + (content.length > 200 ? '…' : ''), object: silent ? '静默发送（不响铃）' : '', warning: chatId ? '' : '这会发往全部治理群组，发出后无法撤回。', label: '确认发送' });
       if (!approved) return null;
-      return { content: content, chatId: chatId, silent: silent, targetName: targetName };
+      return { content: content, chatId: chatId, silent: silent, targetName: targetName, file: file };
     }
     async function deliverNotice(job) {
-      var result = await api('notice/send', { text: job.content, chatId: job.chatId || undefined, silent: job.silent });
+      var result;
+      if (job.file) {
+        var form = new FormData();
+        form.append('initData', tg && tg.initData || '');
+        form.append('text', job.content || '');
+        if (job.chatId) form.append('chatId', job.chatId);
+        if (job.silent) form.append('silent', 'true');
+        form.append('file', job.file, job.file.name || 'notice-media');
+        result = await apiUpload('notice/send', form);
+      } else {
+        result = await api('notice/send', { text: job.content, chatId: job.chatId || undefined, silent: job.silent });
+      }
       var failures = result && Array.isArray(result.failures) ? result.failures : [];
       var message = result && result.complete === false ? '已发送 ' + result.sent + '/' + result.total + ' 个群组，' + failures.length + ' 个失败。' : '已发送到 ' + (result && result.sent !== undefined ? result.sent : 0) + ' 个群组。';
       toast(message, failures.length ? 'error' : 'success');
+      if (!failures.length && job.file) { $('notice-file').value = ''; $('notice-text').maxLength = 4096; $('notice-file-info').textContent = describeNoticeFile(null); updateNoticeChar(); }
       var container = $('notice-result'); container.replaceChildren();
       var card = element('article', 'card'); card.append(element('h3', 'card-title', '最近一次发送'), element('div', 'card-subtitle', job.targetName + ' · ' + date(Date.now())));
       var grid = element('div', 'stat-grid');
@@ -1875,10 +1924,53 @@ function renderMiniAppHtml() {
       var timeline = element('ol', 'timeline'); var labels = { ban: '封禁', unban: '解封', kick: '移出群组', mute: '禁言', unmute: '解除禁言', warn: '警告', ad: '广告判定', ad_ignore: '撤销广告判定', ignored: '已撤销', auto: '自动处理', manual: '人工处理', leave: '离开群组', join: '加入群组' };
       entries.forEach(function (row) { if (!row || typeof row !== 'object') { var simple = element('li', 'timeline-item'); simple.append(element('div', 'timeline-title', displayValue(row))); timeline.append(simple); return; } var rawTitle = valueFrom(row, ['title', 'action', 'type', 'event', 'kind', 'event_type', 'status']); var titleText = labels[rawTitle] || text(rawTitle, isCase ? '广告判定' : '处理记录'); var seq = valueFrom(row, ['seq', 'caseId', 'case_id', 'id']); var item = element('li', 'timeline-item'); item.append(element('div', 'timeline-title', titleText + (seq !== null ? ' · #' + seq : '')), element('div', 'timeline-time', date(valueFrom(row, ['at', 'createdAt', 'created_at', 'timestamp', 'time', 'date'])))); var pieces = []; var reason = valueFrom(row, ['reasons', 'reason', 'description', 'message', 'text', 'note', 'detail']); var group = valueFrom(row, ['chatId', 'groupId', 'chat_id', 'group_id']); var by = valueFrom(row, ['by', 'operatorId', 'operator_id', 'actor_id']); if (reason && (!Array.isArray(reason) || reason.length)) pieces.push(displayValue(reason)); if (isCase && row.score !== null && row.score !== undefined) pieces.push('广告评分 ' + text(row.score)); if (group) pieces.push('群组 ' + displayValue(group)); if (by) pieces.push('操作人 ' + displayValue(by)); if (row.revoked || row.ignored || row.reverted) pieces.push('此记录已撤销'); else if (isCase && row.processed) pieces.push('处理状态：' + ({ ignored: '已标为误报', done: '已完成', banned: '已封禁', pending: '待处理', true: '已处理' }[String(row.processed)] || text(row.processed))); if (pieces.length) item.append(element('div', 'timeline-detail', pieces.join('\n'))); if (isCase && row.snapshot) { var snapshot = row.snapshot; var evidence = element('details', 'evidence'); evidence.append(element('summary', '', '查看判定时的资料与内容')); var content = []; [['姓名', snapshot.name], ['用户名', snapshot.username], ['简介', snapshot.bio], ['内容', snapshot.text]].forEach(function (pair) { if (pair[1]) content.push(pair[0] + '：' + displayValue(pair[1])); }); evidence.append(element('div', 'evidence-text', content.length ? content.join('\n\n') : '暂无文字快照。')); item.append(evidence); } timeline.append(item); }); card.append(timeline); container.append(card);
     }
+    // 把资料卡/封禁查询的文本报告拆成「标题 + 字段行」，避免整段硬排版文字堆在一起。
+    function renderTextReport(raw, emptyLabel) {
+      var content = String(raw || '').trim();
+      var root = element('div', 'report');
+      if (!content) { root.append(element('p', 'subtle', emptyLabel || '暂无资料')); return root; }
+      var section = null, rows = [];
+      function flushRows() {
+        if (!rows.length) return;
+        var dl = element('dl', 'detail-grid');
+        rows.forEach(function (r) { dl.append(element('dt', '', r[0]), element('dd', '', r[1])); });
+        if (section) section.append(dl);
+        rows = [];
+      }
+      function ensureSection(title) {
+        flushRows();
+        section = element('section', 'report-section');
+        if (title) section.append(element('h4', 'report-title', title));
+        root.append(section);
+      }
+      String(content).split(String.fromCharCode(10)).forEach(function (line) {
+        line = String(line || '').replace(String.fromCharCode(13), '');
+        var trimmed = String(line || '').trim();
+        if (!trimmed) return;
+        var header = trimmed.match(/^━+\s*(.*?)\s*━+$/);
+        if (header) { ensureSection(header[1]); return; }
+        if (/^[🔍👤📌]/.test(trimmed)) {
+          var title = trimmed.replace(/^[^A-Za-z0-9一-鿿]+/, '').replace(/　+/g, ' · ');
+          ensureSection(title);
+          return;
+        }
+        var row = trimmed.match(/^([^　]+?)　+(.*)$/);
+        if (row) {
+          if (!section) ensureSection('');
+          rows.push([row[1], row[2]]);
+          return;
+        }
+        if (!section) ensureSection('');
+        flushRows();
+        section.append(element('p', 'report-note', trimmed));
+      });
+      flushRows();
+      return root;
+    }
     async function loadProfile() {
       var id = $('profile-query').value.trim(); if (!/^\d{1,20}$/.test(id)) { toast('请输入有效的数字用户 ID。', 'error'); $('profile-query').focus(); return; }
       var seq = begin('profile'); setFormBusy($('profile-form'), true); loading($('profile-content'), '正在读取资料卡…');
-      try { var data = await api('profile', { userId: id }); if (!current('profile', seq)) return; var box = element('div', 'card'); var pre = element('pre', 'evidence-text full-text'); pre.style.whiteSpace = 'pre-wrap'; pre.textContent = text(data && data.text, '暂无资料'); box.append(pre); put('profile-content', box); }
+      try { var data = await api('profile', { userId: id }); if (!current('profile', seq)) return; var box = element('div', 'card'); box.append(renderTextReport(data && data.text, '暂无资料')); put('profile-content', box); }
       catch (err) { if (err.auth || !current('profile', seq)) return; empty($('profile-content'), '资料卡读取失败', err.message, loadProfile); }
       finally { if (state.generation.profile === seq) setFormBusy($('profile-form'), false); }
     }
@@ -1908,7 +2000,8 @@ function renderMiniAppHtml() {
     $('search-form').addEventListener('submit', function (event) { event.preventDefault(); loadSearch(1, $('search-query').value).catch(function (err) { toast(err.message, 'error'); }); });
     $('health-run').addEventListener('click', function () { actionButton($('health-run'), 'health', loadHealth).catch(function (err) { toast(err.message, 'error'); }); });
     $('admins-run').addEventListener('click', function () { actionButton($('admins-run'), 'admins', loadAdmins).catch(function (err) { toast(err.message, 'error'); }); });
-    $('notice-text').addEventListener('input', function () { var length = $('notice-text').value.length; var label = $('notice-char'); label.textContent = length + ' / 4096'; label.className = 'char-count' + (length > 4096 ? ' over' : ''); });
+    $('notice-text').addEventListener('input', updateNoticeChar);
+    $('notice-file').addEventListener('change', function () { var file = this.files && this.files[0]; $('notice-file-info').textContent = describeNoticeFile(file || null); $('notice-text').maxLength = file ? 1024 : 4096; if (file && $('notice-text').value.length > 1024) { toast('媒体配文不能超过 1024 字，请先精简文字。', 'error'); } updateNoticeChar(); });
     $('notice-send').addEventListener('click', async function () { try { var job = await prepareNotice(); if (!job) return; await actionButton($('notice-send'), 'notice-send', function () { return deliverNotice(job); }); } catch (err) { toast(err.message || '发送失败，请稍后重试。', 'error'); } });
     $('profile-form').addEventListener('submit', function (event) { event.preventDefault(); loadProfile().catch(function (err) { toast(err.message, 'error'); }); });
     $('job-form').addEventListener('submit', function (event) { event.preventDefault(); loadJob(1).catch(function (err) { toast(err.message, 'error'); }); });
@@ -2326,7 +2419,24 @@ async function handleMiniAppApi(request, env, ctx, url = new URL(request.url)) {
 		if (origin && origin !== url.origin) throw new MiniAppError(403, '请求来源不受支持');
 		const action = url.pathname.slice('/app/api/'.length);
 		if (!MINI_APP_ACTIONS.has(action) && !KILLER_MINI_APP_ACTIONS.has(action)) throw new MiniAppError(404, '接口不存在');
-		const body = await readMiniAppBody(request);
+		const contentType = request.headers.get('Content-Type') || '';
+		let body;
+		if (action === 'notice/send' && /^multipart\/form-data(?:\s*;|\s*$)/i.test(contentType)) {
+			const declaredSize = Number(request.headers.get('Content-Length') || 0);
+			if (declaredSize > MINI_APP_NOTICE_MEDIA_BODY_LIMIT) throw new MiniAppError(413, '图片或视频文件过大');
+			let form;
+			try { form = await request.formData(); } catch (_) { throw new MiniAppError(400, '表单格式无效'); }
+			const file = form.get('file');
+			body = {
+				initData: String(form.get('initData') || ''),
+				text: String(form.get('text') || ''),
+				chatId: String(form.get('chatId') || ''),
+				silent: String(form.get('silent') || '') === 'true',
+				noticeMedia: file && typeof file === 'object' && typeof file.arrayBuffer === 'function' ? file : null
+			};
+		} else {
+			body = await readMiniAppBody(request);
+		}
 		const auth = await validateMiniAppInitData(body.initData, env.BOT_TOKEN);
 		const config = loadRequiredConfig(env);
 		const owners = config.OWNER_IDS;
@@ -3262,9 +3372,24 @@ async function miniAppSearch(env, payload) {
 // chatId 为空 = 发往全部配置群（排除搜索群）；指定群必须先在治理范围内，杜绝往任意 chat 发公告。
 // 指定搜索群同样拒绝：搜索群不收全体通知，单发也不开口子。
 async function miniAppNoticeSend(env, payload) {
+	const media = payload?.noticeMedia && typeof payload.noticeMedia === 'object' ? payload.noticeMedia : null;
 	const text = String(payload?.text || '').trim();
-	if (!text) throw new MiniAppError(400, '请输入通知内容');
-	if (text.length > 4096) throw new MiniAppError(400, '通知内容不能超过 4096 字');
+	let mediaKind = '';
+	if (media) {
+		const type = String(media.type || '').toLowerCase();
+		const name = String(media.name || '');
+		const isVideo = /^video\//.test(type) || (!/^image\//.test(type) && /\.(mp4|mov|webm|mkv|m4v)$/i.test(name));
+		const isImage = /^image\//.test(type) || (!isVideo && /\.(jpe?g|png|gif|webp|bmp)$/i.test(name));
+		if (!isVideo && !isImage) throw new MiniAppError(400, '只支持图片或视频文件');
+		if (Number(media.size || 0) > (isVideo ? MINI_APP_NOTICE_VIDEO_MAX_BYTES : MINI_APP_NOTICE_PHOTO_MAX_BYTES)) {
+			throw new MiniAppError(413, isVideo ? '视频不能超过 20MB' : '图片不能超过 10MB');
+		}
+		if (text.length > 1024) throw new MiniAppError(400, '媒体配文不能超过 1024 字');
+		mediaKind = isVideo ? 'video' : 'photo';
+	} else {
+		if (!text) throw new MiniAppError(400, '请输入通知内容');
+		if (text.length > 4096) throw new MiniAppError(400, '通知内容不能超过 4096 字');
+	}
 	const configured = [...new Set((runtime().GROUP_IDS || []).map(String).filter(Boolean))];
 	if (!configured.length) throw new MiniAppError(400, '还没有配置治理群组');
 	const target = String(payload?.chatId || '').trim();
@@ -3273,7 +3398,10 @@ async function miniAppNoticeSend(env, payload) {
 	if (target && isStatSearchGroup(target)) throw new MiniAppError(400, '该群是搜索群，不收全体通知');
 	const { groups, skipped } = noticeTargetGroups();
 	if (!target && !groups.length) throw new MiniAppError(400, '除杀手群 / 搜索群外没有可通知的群组');
-	const result = await sendMiniAppNoticeText(target ? [target] : groups, text, payload?.silent === true);
+	const targets = target ? [target] : groups;
+	const result = media
+		? await sendMiniAppNoticeMedia(targets, media, mediaKind, text, payload?.silent === true)
+		: await sendMiniAppNoticeText(targets, text, payload?.silent === true);
 	return { ...result, skipped: target ? 0 : skipped };
 }
 
@@ -3290,6 +3418,41 @@ async function sendMiniAppNoticeText(groups, text, silent) {
 					disable_notification: silent,
 					disable_web_page_preview: true
 				})
+			});
+			const result = await response.json();
+			if (!response.ok || result?.ok !== true) {
+				const { 中文 } = translateTelegramError(result?.description || `HTTP ${response.status}`);
+				return { groupId, ok: false, error: 中文 };
+			}
+			return { groupId, ok: true, error: '' };
+		} catch (error) {
+			return { groupId, ok: false, error: '网络错误，未送达' };
+		}
+	});
+	const failures = results.filter((row) => !row.ok);
+	return {
+		total: groups.length,
+		sent: groups.length - failures.length,
+		complete: failures.length === 0,
+		failures
+	};
+}
+
+// 图片 / 视频群发：同一份上传文件按群并发 3 发送，避免一次性占满内存和 Telegram 上传限制。
+async function sendMiniAppNoticeMedia(groups, media, kind, caption, silent) {
+	const method = kind === 'video' ? 'sendVideo' : 'sendPhoto';
+	const field = kind === 'video' ? 'video' : 'photo';
+	const fileName = String(media.name || '') || (kind === 'video' ? 'notice.mp4' : 'notice.jpg');
+	const results = await mapWithConcurrency(groups, 3, async (groupId) => {
+		try {
+			const form = new FormData();
+			form.append('chat_id', String(groupId));
+			form.append('disable_notification', silent ? 'true' : 'false');
+			if (caption) form.append('caption', caption);
+			form.append(field, media, fileName);
+			const response = await fetch(`https://api.telegram.org/bot${runtime().BOT_TOKEN}/${method}`, {
+				method: 'POST',
+				body: form
 			});
 			const result = await response.json();
 			if (!response.ok || result?.ok !== true) {
