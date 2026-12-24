@@ -46911,7 +46911,7 @@ async function renderAdDryRunCase(env,row,callbackMessage=null,page=1,knownSessi
 	}
 	const profileUrl=adDryRunProfileUrl(row);
 	keyboard.push([profileUrl
-		?{text:'👤 查看资料卡',url:profileUrl}
+		?{text:'🔗 打开 Telegram 资料卡',url:profileUrl}
 		:{text:'👤 查看资料卡',callback_data:'dry:profile:'+row.id},
 		{text:'📋 复制 TGID',copy_text:{text:String(row.user_id)}}]);
 	if(writable)keyboard.push([{text:'✅ 确认所选位置是广告',callback_data:'dry:ok:'+row.id},
@@ -46951,8 +46951,55 @@ async function sendAdDryRunMaterial(env,row,key) {
 	const e=adDryRunEvaluation(row),s=e.snapshot;
 	const source=adDryRunSources(row).find(item=>item.key===key);
 	if (!source) throw new Error('未保存这个位置');
-	let media=key==='avatar'?{fileId:s.originalProfile?.avatarFileId,kind:'photo'}
-		:key==='badge'?s.badgeMedia:key.startsWith('emoji')?s.customEmojiMedia?.[Number(key.slice(5))]:s.originalMedia;
+	const assetLabel=key==='avatar'?'头像原图':key==='badge'?'会员标原素材':key==='image'?'图片原图':key==='sticker'?'贴纸原图':key.startsWith('emoji')?'正文表情原素材':String(source.label||key);
+	const replyMarkup={inline_keyboard:[[{text:'返回演练流水 #'+row.id,callback_data:'dry:open:'+row.id}]]};
+	if (key === 'avatar') {
+		// ChatPhoto 的 file_id 不能直接传给 sendPhoto（Telegram 会报 can't use file of type ChatPhoto as Photo）。
+		// 用 getFile 取原文件路径 → 下载字节 → 以 multipart 重新上传，才能查看检测时保存的头像原图。
+		const token=runtime().BOT_TOKEN;
+		const download = async (fileId) => {
+			const fileRes=await fetch(`https://api.telegram.org/bot${token}/getFile`,{
+				method:'POST',headers:{'Content-Type':'application/json'},
+				body:JSON.stringify({file_id:fileId}),signal:AbortSignal.timeout(15000)
+			});
+			const fileData=await fileRes.json();
+			const path=fileData?.result?.file_path;
+			if(!fileRes.ok||fileData?.ok!==true||!path)throw new Error(fileData?.description||'getFile 失败');
+			const bin=await fetch(`https://api.telegram.org/file/bot${token}/${path}`,{signal:AbortSignal.timeout(15000)});
+			if(!bin.ok)throw new Error('头像原图下载失败');
+			return {blob:await bin.blob(),path};
+		};
+		let downloaded=null;
+		const storedId=String(s.originalProfile?.avatarFileId||s.avatarFileId||'').trim();
+		if(storedId){
+			try{downloaded=await download(storedId);}catch(error){console.warn('[演练原素材] 检测时头像文件下载失败，尝试当前头像:',error?.message||error);}
+		}
+		if(!downloaded&&/^\d+$/.test(String(row.user_id||''))){
+			try{
+				const photosRes=await fetch(`https://api.telegram.org/bot${token}/getUserProfilePhotos`,{
+					method:'POST',headers:{'Content-Type':'application/json'},
+					body:JSON.stringify({user_id:Number(row.user_id),limit:1}),signal:AbortSignal.timeout(15000)
+				});
+				const photos=await photosRes.json();
+				const sizes=photos?.result?.photos?.[0]||[];
+				const currentId=sizes.length?sizes[sizes.length-1]?.file_id:'';
+				if(currentId)downloaded=await download(currentId);
+			}catch(error){console.warn('[演练原素材] 当前头像读取失败:',error?.message||error);}
+		}
+		if(!downloaded)throw new Error('头像原图未取得；未用用户当前的新素材替换原现场');
+		const ext=(String(downloaded.path).match(/\.[A-Za-z0-9]+$/)||['.jpg'])[0];
+		const form=new FormData();
+		form.append('chat_id',String(runtime().OWNER_IDS[0]));
+		form.append('photo',downloaded.blob,'avatar'+ext);
+		form.append('caption','演练原素材 · 流水 #'+row.id+' · '+assetLabel);
+		form.append('reply_markup',JSON.stringify(replyMarkup));
+		const response=await fetch('https://api.telegram.org/bot'+token+'/sendPhoto',
+			{method:'POST',body:form,signal:AbortSignal.timeout(20000)});
+		const result=await response.json();
+		if(!response.ok||!result.ok)throw new Error(result.description || '头像原图发送失败');
+		return;
+	}
+	let media=key==='badge'?s.badgeMedia:key.startsWith('emoji')?s.customEmojiMedia?.[Number(key.slice(5))]:s.originalMedia;
 	if (!media?.fileId && (key==='badge' || key.startsWith('emoji'))) {
 		const id=key==='badge'?s.badgeId:media?.id;
 		if(id)media=(await resolveCustomEmojiStickers(env,[String(id)],{requireMedia:true}))[id]?.media;
@@ -46960,10 +47007,8 @@ async function sendAdDryRunMaterial(env,row,key) {
 	const fileId=media?.fileId || media?.visionFileId;
 	if(!fileId)throw new Error('原文件未取得；未用用户当前的新素材替换原现场');
 	const method=media.kind==='sticker'?'sendSticker':media.kind==='photo'?'sendPhoto':'sendDocument';
-	const field=method==='sendSticker'?'sticker':method==='sendPhoto'?'photo':'document';
-	const body={chat_id:String(runtime().OWNER_IDS[0]),[field]:fileId,
-		reply_markup:{inline_keyboard:[[{text:'返回演练流水 #'+row.id,callback_data:'dry:open:'+row.id}]]}};
-	const assetLabel=key==='avatar'?'头像原图':key==='badge'?'会员标原素材':key==='image'?'图片原图':key==='sticker'?'贴纸原图':key.startsWith('emoji')?'正文表情原素材':String(source.label||key);
+	const field=method==='sendSticker'?'sticker':method==='photo'?'photo':'document';
+	const body={chat_id:String(runtime().OWNER_IDS[0]),[field]:fileId,reply_markup:replyMarkup};
 	if(method!=='sendSticker')body.caption='演练原素材 · 流水 #'+row.id+' · '+assetLabel;
 	const response=await fetch('https://api.telegram.org/bot'+runtime().BOT_TOKEN+'/'+method,
 		{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(15000)});
