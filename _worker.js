@@ -1362,6 +1362,7 @@ function renderMiniAppHtml() {
     .evidence summary:before{content:"▸ ";display:inline-block;transition:transform .15s}
     .evidence[open] summary:before{content:"▾ "}
     .evidence-text{font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--soft);padding:11px 12px;border-radius:9px;margin-top:9px;max-height:320px;overflow:auto;line-height:1.6}
+    .full-text{max-height:none;overflow:visible}
 
     /* 用户资料 */
     .profile-top{display:flex;align-items:center;gap:12px}
@@ -1877,20 +1878,20 @@ function renderMiniAppHtml() {
     async function loadProfile() {
       var id = $('profile-query').value.trim(); if (!/^\d{1,20}$/.test(id)) { toast('请输入有效的数字用户 ID。', 'error'); $('profile-query').focus(); return; }
       var seq = begin('profile'); setFormBusy($('profile-form'), true); loading($('profile-content'), '正在读取资料卡…');
-      try { var data = await api('profile', { userId: id }); if (!current('profile', seq)) return; var box = element('div', 'card'); var pre = element('pre', 'evidence-text'); pre.style.whiteSpace = 'pre-wrap'; pre.textContent = text(data && data.text, '暂无资料'); box.append(pre); put('profile-content', box); }
+      try { var data = await api('profile', { userId: id }); if (!current('profile', seq)) return; var box = element('div', 'card'); var pre = element('pre', 'evidence-text full-text'); pre.style.whiteSpace = 'pre-wrap'; pre.textContent = text(data && data.text, '暂无资料'); box.append(pre); put('profile-content', box); }
       catch (err) { if (err.auth || !current('profile', seq)) return; empty($('profile-content'), '资料卡读取失败', err.message, loadProfile); }
       finally { if (state.generation.profile === seq) setFormBusy($('profile-form'), false); }
     }
     async function loadJob(page) {
       var id = $('job-id').value.trim(); if (!id) { toast('请输入任务 ID。', 'error'); $('job-id').focus(); return; }
       var seq = begin('job'); setFormBusy($('job-form'), true); loading($('job-content'), '正在查询批量任务…');
-      try { var data = await api('job', { jobId: id, page: page || 1 }); if (!current('job', seq)) return; var box = element('div', 'card'); var pre = element('pre', 'evidence-text'); pre.style.whiteSpace = 'pre-wrap'; pre.textContent = text(data && data.text, '暂无任务信息'); box.append(pre); var pagerBox = element('div'); box.append(pagerBox); put('job-content', box); if (data && data.totalPages) pager(pagerBox, data, function (p) { return loadJob(p); }); }
+      try { var data = await api('job', { jobId: id, page: page || 1 }); if (!current('job', seq)) return; var box = element('div', 'card'); var pre = element('pre', 'evidence-text full-text'); pre.style.whiteSpace = 'pre-wrap'; pre.textContent = text(data && data.text, '暂无任务信息'); box.append(pre); var pagerBox = element('div'); box.append(pagerBox); put('job-content', box); if (data && data.totalPages) pager(pagerBox, data, function (p) { return loadJob(p); }); }
       catch (err) { if (err.auth || !current('job', seq)) return; empty($('job-content'), '任务查询失败', err.message, function () { return loadJob(page); }); }
       finally { if (state.generation.job === seq) setFormBusy($('job-form'), false); }
     }
     async function loadAdStats() {
       var seq = begin('adstats'); loading($('adstats-content'), '正在读取广告检测统计…');
-      try { var data = await api('ads/adstats'); if (!current('adstats', seq)) return; var box = element('div'); var pre = element('pre', 'evidence-text'); pre.style.whiteSpace = 'pre-wrap'; pre.textContent = text(data && data.text, '暂无统计'); box.append(pre); put('adstats-content', box); }
+      try { var data = await api('ads/adstats'); if (!current('adstats', seq)) return; var box = element('div'); var pre = element('pre', 'evidence-text full-text'); pre.style.whiteSpace = 'pre-wrap'; pre.textContent = text(data && data.text, '暂无统计'); box.append(pre); put('adstats-content', box); }
       catch (err) { if (err.auth || !current('adstats', seq)) return; empty($('adstats-content'), '统计读取失败', err.message, loadAdStats); }
     }
     async function navigate(tab, load) { if (!state.authenticated) return; state.active = tab; document.querySelectorAll('[data-tab]').forEach(function (button) { var active = button.dataset.tab === tab; button.setAttribute('aria-selected', String(active)); button.tabIndex = active ? 0 : -1; $('page-' + button.dataset.tab).hidden = !active; }); updateBackButton(); var heading = $('page-' + tab).querySelector('h1'); heading.focus({ preventScroll: true }); window.scrollTo({ top: 0, behavior: 'instant' }); if (load === false) return; if (tab === 'notice') { await loadNotice(); return; } if (tab === 'stats') { await loadAdStats(); return; } if (state.loaded[tab]) return; if (tab === 'groups') await loadGroups(); else if (tab === 'blacklist') await loadBlacklist(state.blacklistPage); else if (state.queriedUser) await queryUser(state.queriedUser); else userEmpty(); }
