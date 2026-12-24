@@ -1837,8 +1837,8 @@ function renderMiniAppHtml() {
       if (failures.length) { var list = element('div', 'result-list'); failures.forEach(function (row) { var item = element('div', 'result-item'); item.append(element('div', 'result-who', text(row.groupId)), element('div', 'result-text', text(row.error, '未送达'))); list.append(item); }); card.append(list); }
       container.append(card);
     }
-    async function openUser(id) { $('user-query').value = String(id); state.queriedUser = String(id); await navigate('users', false); return queryUser(id); }
-    async function queryUser(userId) { var id = String(userId || $('user-query').value).trim(); if (!/^\d{1,20}$/.test(id)) { toast('请输入有效的数字用户 ID。', 'error'); $('user-query').focus(); return; } state.queriedUser = id; var seq = begin('users'); setFormBusy($('user-search'), true); loading($('users-content'), '正在查询用户资料与记录…'); try { var data = await api('users/query', { userId: id }); if (!current('users', seq)) return; renderUser(data || {}, id); state.loaded.users = true; } catch (err) { if (err.auth || !current('users', seq)) return; empty($('users-content'), '用户查询失败', err.message, function () { return queryUser(id); }); } finally { if (state.generation.users === seq) setFormBusy($('user-search'), false); } }
+    async function openUser(id) { $('user-query').value = String(id); $('profile-query').value = String(id); state.queriedUser = String(id); await navigate('users', false); return queryUser(id); }
+    async function queryUser(userId) { var id = String(userId || $('user-query').value).trim(); if (!/^\d{1,20}$/.test(id)) { toast('请输入有效的数字用户 ID。', 'error'); $('user-query').focus(); return; } state.queriedUser = id; $('profile-query').value = id; var seq = begin('users'); setFormBusy($('user-search'), true); loading($('users-content'), '正在查询用户资料与记录…'); try { var data = await api('users/query', { userId: id }); if (!current('users', seq)) return; renderUser(data || {}, id); state.loaded.users = true; } catch (err) { if (err.auth || !current('users', seq)) return; empty($('users-content'), '用户查询失败', err.message, function () { return queryUser(id); }); } finally { if (state.generation.users === seq) setFormBusy($('user-search'), false); } }
     // 封禁结论横幅：把 /check 的判定结论摆到用户页最上面。
     // 数据全部来自 users/query 已有的两个来源（本地黑名单 + 外部风险库），不额外请求。
     function renderVerdict(data, id) {
@@ -1862,7 +1862,7 @@ function renderMiniAppHtml() {
       return box;
     }
     function renderUser(data, requestedId) {
-      var container = $('users-content'); container.replaceChildren(); var id = text(data.userId, requestedId); container.append(renderVerdict(data, id)); var profile = data.profile || {}; var card = element('article', 'card'); var head = element('div', 'profile-top'); var name = text(profile.name || [profile.first_name, profile.last_name].filter(Boolean).join(' '), '用户 ' + id); var info = element('div', 'profile-info'); info.append(element('h2', '', name), element('div', 'mono muted', 'ID ' + id)); if (profile.username) info.append(element('div', 'card-subtitle', (String(profile.username).startsWith('@') ? '' : '@') + profile.username)); head.append(element('div', 'avatar', Array.from(name)[0]), info); card.append(head); var badges = element('div', 'profile-badges'); badges.append(element('span', 'badge ' + (data.blacklist ? 'danger' : 'accent'), data.blacklist ? '黑名单中' : '未列入黑名单')); if (!data.profile) badges.append(element('span', 'badge', '暂无保存的资料')); card.append(badges); var speech = data.speech || {}; var stats = element('div', 'speech-stats'); [['发言记录', count(speech.count)], ['首次发言', date(speech.first, true)], ['最近发言', date(speech.last, true)]].forEach(function (pair) { var cell = element('div'); cell.append(element('span', '', pair[0]), element('strong', '', pair[1])); stats.append(cell); }); card.append(stats); container.append(card);
+      var container = $('users-content'); container.replaceChildren(); var id = text(data.userId, requestedId); container.append(renderVerdict(data, id)); var profile = data.profile || {}; var card = element('article', 'card'); var head = element('div', 'profile-top'); var name = text(profile.name || [profile.first_name, profile.last_name].filter(Boolean).join(' '), '用户 ' + id); var info = element('div', 'profile-info'); info.append(element('h2', '', name), element('div', 'mono muted', 'ID ' + id)); if (profile.username) info.append(element('div', 'card-subtitle', (String(profile.username).startsWith('@') ? '' : '@') + profile.username)); head.append(element('div', 'avatar', Array.from(name)[0]), info); card.append(head); var badges = element('div', 'profile-badges'); badges.append(element('span', 'badge ' + (data.blacklist ? 'danger' : 'accent'), data.blacklist ? '黑名单中' : '未列入黑名单')); if (!data.profile) badges.append(element('span', 'badge', '暂无保存的资料')); if (profile.savedFallback) badges.append(element('span', 'badge', '资料来自最近保存')); card.append(badges); var speech = data.speech || {}; var stats = element('div', 'speech-stats'); [['发言记录', count(speech.count)], ['首次发言', date(speech.first, true)], ['最近发言', date(speech.last, true)]].forEach(function (pair) { var cell = element('div'); cell.append(element('span', '', pair[0]), element('strong', '', pair[1])); stats.append(cell); }); card.append(stats); container.append(card);
       var errors = data.errors || {}; if (Object.keys(errors).length) { var labels = { profile: '用户资料', blacklist: '黑名单状态', groupBans: '本群黑名单', events: '处理时间线', cases: '处罚记录', speech: '发言统计' }; var notice = element('div', 'notice'); notice.append(element('div', '', '部分记录暂时无法读取')); Object.keys(errors).forEach(function (key) { if (errors[key]) notice.append(element('div', '', (labels[key] || '记录') + '：' + text(errors[key]))); }); notice.append(makeButton('重新查询', 'small quiet', function () { return queryUser(id); })); container.append(notice); if (errors.blacklist) badges.firstChild.textContent = '黑名单状态暂时未知'; }
       if (data.blacklist) { var black = data.blacklist; var blackCard = element('article', 'card'); blackCard.append(element('h2', 'section-label', '黑名单记录'), detailList([['原因', text(black.reason)], ['备注', text(black.note)], ['操作人', text(black.by), true], ['记录时间', date(black.at || black.created_at)]])); var actions = element('div', 'card-actions'); actions.append(makeButton('解除封禁', 'small danger', async function (button) { var completed = await unban(button, Object.assign({}, black, { id: id })); if (completed && state.active === 'users' && state.queriedUser === id) await queryUser(id); })); blackCard.append(actions); container.append(blackCard); }
       var groupBans = Array.isArray(data.groupBans) ? data.groupBans : []; if (groupBans.length) { var gbCard = element('article', 'card'); var gbHead = element('div', 'card-heading'); gbHead.append(element('h2', 'section-label', '群级封禁记录'), element('span', 'counter', count(groupBans.length) + ' 条')); gbCard.append(gbHead); groupBans.forEach(function (b) { gbCard.append(detailList([['群组', text(b.chatId) + (b.independent ? '（独立群）' : '（全局群，本群记录仍生效）'), true], ['原因', text(b.reason)], ['备注', text(b.note)], ['记录时间', date(b.at)]])); }); gbCard.append(element('p', 'subtle', '本群记录由该群管理员在该群发 /unban 解除。')); container.append(gbCard); }
@@ -3015,20 +3015,36 @@ async function miniAppUserQuery(env, payload) {
 		errors
 	};
 	const readyTask = adDetectionReady(env);
+	const memberPromise = readAdGroupMember(env, userId);
 
 	// 资料、本地状态、发言、外部风险库互不依赖，并发读取以减少等待。
 	const tasks = [];
 	tasks.push((async () => {
-		// 资料：fetchAdUserProfile 自带 5 分钟缓存，反复点不会反复拉。
+		// 资料：fetchAdUserProfile 自带 5 分钟缓存，反复点不会反复拉；
+		// 取不到时回退到广告名册和最近保存的判定快照，避免有用户名却显示空资料。
 		try {
-			const profile = await fetchAdUserProfile(userId, {});
+			const [profile, savedProfile, member] = await Promise.all([
+				fetchAdUserProfile(userId, {}),
+				readSavedAdProfileSnapshot(env, userId),
+				memberPromise
+			]);
+			const liveFetched = profile.bioFetched === true;
+			const liveName = [profile.firstName, profile.lastName].filter(Boolean).join(' ').trim();
+			const memberName = [member?.first_name, member?.last_name].filter(Boolean).join(' ').trim();
+			const name = liveFetched ? liveName : (liveName || memberName || savedProfile.name || '');
+			const username = (liveFetched
+				? String(profile.username || '')
+				: String(profile.username || member?.username || savedProfile.username || '')).replace(/^@+/, '');
+			const bio = liveFetched ? String(profile.bio || '') : String(profile.bio || savedProfile.bio || '');
+			const usedSaved = !liveFetched && Boolean(name || username || bio);
 			data.profile = {
-				name: [profile.firstName, profile.lastName].filter(Boolean).join(' '),
-				firstName: String(profile.firstName || ''),
-				lastName: String(profile.lastName || ''),
-				username: String(profile.username || ''),
-				bio: String(profile.bio || ''),
-				bioFetched: profile.bioFetched === true
+				name,
+				firstName: String(profile.firstName || member?.first_name || ''),
+				lastName: String(profile.lastName || member?.last_name || ''),
+				username,
+				bio,
+				bioFetched: profile.bioFetched === true,
+				savedFallback: usedSaved
 			};
 		} catch (error) {
 			errors.profile = '读取失败';
@@ -3093,7 +3109,7 @@ async function miniAppUserQuery(env, payload) {
 		// 缓存有保留期会被裁剪，所以这个数是「缓存内的条数」，不是终身发言数。
 		try {
 			const [member, row] = await Promise.all([
-				readAdGroupMember(env, userId),
+				memberPromise,
 				env.DB.prepare('SELECT COUNT(*) AS c FROM moderation_messages WHERE from_id = ?').bind(userId).first()
 			]);
 			data.speech.first = Number(member?.first_seen) || 0;
@@ -25916,6 +25932,7 @@ async function buildProfileBlock(env, groupId, tgid, isGroupChat = false, option
 
 	// 资料、时间线、名册、群内身份互不依赖，并发读取以减少等待。
 	const profilePromise = fetchAdUserProfile(tgid, {});
+	const savedProfilePromise = readSavedAdProfileSnapshot(env, tgid);
 	const eventsPromise = readEvents(isGroupChat ? groupId : undefined);
 	const memberPromise = readAdGroupMember(env, tgid);
 	const identityPromise = (async () => {
@@ -25930,14 +25947,23 @@ async function buildProfileBlock(env, groupId, tgid, isGroupChat = false, option
 			return { error: 'API 未返回状态' };
 		}
 	})();
-	const [profile, evts, m, identity] = await Promise.all([profilePromise, eventsPromise, memberPromise, identityPromise]);
+	const [profile, savedProfile, evts, m, identity] = await Promise.all([profilePromise, savedProfilePromise, eventsPromise, memberPromise, identityPromise]);
 
-	// ── 基本资料（fetchAdUserProfile 自带 5 分钟缓存，不额外烧请求）──
-	const nick = [profile.firstName, profile.lastName].filter(Boolean).join(' ');
+	// ── 基本资料（优先实时；Telegram getChat 取不到时回退到名册/最近保存快照）──
+	const liveFetched = profile.bioFetched === true;
+	const liveName = [profile.firstName, profile.lastName].filter(Boolean).join(' ').trim();
+	const memberName = [m?.first_name, m?.last_name].filter(Boolean).join(' ').trim();
+	const nick = liveFetched ? liveName : (liveName || memberName || savedProfile.name || '');
+	const username = (liveFetched
+		? String(profile.username || '')
+		: String(profile.username || m?.username || savedProfile.username || '')).replace(/^@+/, '');
+	const bio = liveFetched ? String(profile.bio || '') : String(profile.bio || savedProfile.bio || '');
+	const usedSaved = !liveFetched && Boolean(nick || username || bio);
 	lines.push('<b>━━ 基本资料 ━━</b>');
 	lines.push('昵称　　' + escapeHtml(nick || '未获取'));
-	lines.push('用户名　' + (profile.username ? '@' + escapeHtml(profile.username) : '未获取'));
-	lines.push('简介　　' + escapeHtml(profile.bio || (profile.bioFetched ? '（空）' : '未获取')));
+	lines.push('用户名　' + (username ? '@' + escapeHtml(username) : '未获取'));
+	lines.push('简介　　' + escapeHtml(bio || (profile.bioFetched ? '（空）' : '未获取')));
+	if (usedSaved) lines.push('<i>（Telegram 实时资料暂不可取，以上为最近保存的资料）</i>');
 
 	// ── 群内身份 ──
 	// 只在【群内发命令】时显示：私聊没有群上下文，取 GROUP_IDS[0] 去查是拿一个
@@ -36618,6 +36644,37 @@ async function readAdGroupMember(env, userId) {
 		console.error('[广告检测] 读取发言者名册失败: ' + formatD1SchemaError(error));
 		return null;
 	}
+}
+
+// 资料卡/用户查询的回退来源：Telegram getChat 对未与 bot 私聊过的用户常返回
+// chat not found（或被 10 分钟负缓存挡住），但判定现场快照里已经保存过昵称、用户名、简介。
+// 只读最后一条保存快照，不初始化新表；表不存在直接返回空。
+async function readSavedAdProfileSnapshot(env, userId) {
+	const uid = String(userId || '');
+	const out = { name: '', username: '', bio: '' };
+	if (!env?.DB || !uid) return out;
+	const readOne = async (sql) => {
+		try { return await env.DB.prepare(sql).bind(uid).first(); }
+		catch (_) { return null; }
+	};
+	const applyRow = (row) => {
+		if (!row?.snapshot) return;
+		let snap = null;
+		try { snap = JSON.parse(String(row.snapshot)); } catch (_) { snap = null; }
+		if (!snap || typeof snap !== 'object') return;
+		if (!out.name) {
+			const full = [snap.first_name, snap.last_name].filter(Boolean).join(' ').trim();
+			out.name = String(snap.name || full || snap.display_name || '').trim();
+		}
+		if (!out.username && snap.username) out.username = String(snap.username).replace(/^@+/, '').trim();
+		if (!out.bio && snap.bio) out.bio = String(snap.bio);
+	};
+	// 正式处罚快照有 user_id 索引，优先读；已经拿全就免去演练流水扫描。
+	applyRow(await readOne('SELECT snapshot FROM ad_pending_snapshots WHERE user_id = ? ORDER BY created_at DESC, seq DESC LIMIT 1'));
+	if (!out.name || !out.username || !out.bio) {
+		applyRow(await readOne('SELECT snapshot FROM ad_dryrun_log WHERE user_id = ? ORDER BY id DESC LIMIT 1'));
+	}
+	return out;
 }
 
 // 标记「刚查过 bio」。轨一与轨二都调用它，共用同一个冷却计时器 ——
