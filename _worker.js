@@ -17145,18 +17145,38 @@ async function renderAdReviewPage(actorId,callbackMessage,text,keyboard,blocks=n
 	// Telegram 不允许 editMessageText 把媒体消息改回文字；从「查看原素材」返回时，
 	// 先发送文字页再删掉当前媒体消息，避免停留在媒体上无法继续判定。
 	const mediaMessage=Boolean(callbackMessage&&(callbackMessage.photo||callbackMessage.video||callbackMessage.document||callbackMessage.animation||callbackMessage.audio||callbackMessage.sticker||callbackMessage.voice||callbackMessage.video_note));
-	const payload={chat_id:String(callbackMessage?.chat?.id||actorId),reply_markup:{inline_keyboard:keyboard}};
-	if(messageId&&!mediaMessage)payload.message_id=messageId;
-	if(blocks)payload.rich_message={blocks:[{type:'paragraph',text},...blocks],skip_entity_detection:true};
-	else {payload.text=text;payload.link_preview_options={is_disabled:true};}
-	let body,headers;
-	if(files.length){
-		body=new FormData();for(const [key,value]of Object.entries(payload))body.append(key,typeof value==='object'?JSON.stringify(value):String(value));
-		for(const file of files)body.append(file.key,new Blob([file.bytes],{type:file.mime}),file.name);
-	}else{body=JSON.stringify(payload);headers={'Content-Type':'application/json'};}
 	const method=messageId&&!mediaMessage?'editMessageText':(blocks?'sendRichMessage':'sendMessage');
-	const response=await fetch('https://api.telegram.org/bot'+runtime().BOT_TOKEN+'/'+method,{method:'POST',headers,body});
-	const result=await response.json();
+	const buildRequest=(kb)=>{
+		const payload={chat_id:String(callbackMessage?.chat?.id||actorId),reply_markup:{inline_keyboard:kb}};
+		if(messageId&&!mediaMessage)payload.message_id=messageId;
+		if(blocks)payload.rich_message={blocks:[{type:'paragraph',text},...blocks],skip_entity_detection:true};
+		else {payload.text=text;payload.link_preview_options={is_disabled:true};}
+		let body,headers;
+		if(files.length){
+			body=new FormData();for(const [key,value]of Object.entries(payload))body.append(key,typeof value==='object'?JSON.stringify(value):String(value));
+			for(const file of files)body.append(file.key,new Blob([file.bytes],{type:file.mime}),file.name);
+		}else{body=JSON.stringify(payload);headers={'Content-Type':'application/json'};}
+		return {payload,body,headers};
+	};
+	let req=buildRequest(keyboard);
+	const send=async()=>{
+		const response=await fetch('https://api.telegram.org/bot'+runtime().BOT_TOKEN+'/'+method,{method:'POST',headers:req.headers,body:req.body});
+		return {response,result:await response.json()};
+	};
+	let {response,result}=await send();
+	// 无用户名用户不允许 tg://user?id= 作为 URL 按钮时，Telegram 会拒绝整条消息
+	// （BUTTON_USER_PRIVACY_RESTRICTED）。保留 URL 按钮给允许的用户；受限时自动降级为
+	// 回调按钮，绝不让演练通知/现场刷新失败。
+	if((!response.ok||!result.ok)&&/BUTTON_USER_PRIVACY_RESTRICTED/i.test(String(result.description||''))){
+		let changed=false;
+		const sanitized=keyboard.map(row=>row.map(btn=>{
+			const m=btn&&typeof btn.url==='string'?btn.url.match(/^tg:\/\/user\?id=(\d+)$/):null;
+			if(!m)return btn;
+			changed=true;
+			return {text:btn.text,callback_data:'dry:url:0:'+m[1]};
+		}));
+		if(changed){req=buildRequest(sanitized);({response,result}=await send());}
+	}
 	if(!response.ok||!result.ok){
 		if(messageId&&!mediaMessage&&/message is not modified/i.test(result.description||''))return result;
 		const raw=String(result.description||('HTTP '+response.status));
@@ -17165,7 +17185,7 @@ async function renderAdReviewPage(actorId,callbackMessage,text,keyboard,blocks=n
 		error.telegramDescription=raw;throw error;
 	}
 	if(mediaMessage&&messageId){
-		try{await deleteMessage(String(payload.chat_id),messageId);}catch(_){}
+		try{await deleteMessage(String(req.payload.chat_id),messageId);}catch(_){}
 	}
 	return result;
 }
@@ -47238,14 +47258,10 @@ async function renderAdDryRunCase(env,row,callbackMessage=null,page=1,knownSessi
 		if(line.length)keyboard.push(line);
 	}
 	const profileUrl=adDryRunProfileUrl(row);
-	// 无用户名时不能把 tg://user?id= 放进 URL 按钮：Telegram 会按用户隐私设置
-	// 拒绝整条消息（BUTTON_USER_PRIVACY_RESTRICTED）。改走回调，由 answerCallbackQuery
-	// 的 url 参数尝试打开；失败再提示，不再让演练通知发送失败。
-	const profileButton=/^https?:\/\//.test(profileUrl)
+	keyboard.push([profileUrl
 		?{text:'🔗 打开 Telegram 资料卡',url:profileUrl}
-		:profileUrl?{text:'🔗 打开 Telegram 资料卡',callback_data:'dry:url:'+row.id+':'+String(row.user_id)}
-		:{text:'👤 查看资料卡',callback_data:'dry:profile:'+row.id};
-	keyboard.push([profileButton,{text:'📋 复制 TGID',copy_text:{text:String(row.user_id)}}]);
+		:{text:'👤 查看资料卡',callback_data:'dry:profile:'+row.id},
+		{text:'📋 复制 TGID',copy_text:{text:String(row.user_id)}}]);
 	if(writable)keyboard.push([{text:'✅ 确认所选位置是广告',callback_data:'dry:ok:'+row.id},
 		{text:'❌ 确认正常 / 误判',callback_data:'dry:no:'+row.id}]);
 	if(writable)keyboard.push([{text:'❓ 未知 / 无法判定（后续检测广告）',callback_data:'dry:unknown:'+row.id}]);
@@ -47266,9 +47282,7 @@ async function renderAdDryRunProfile(env,row,callbackMessage=null,page=1) {
 	page=Math.max(1,Math.min(Number(page)||1,pages.length));
 	const keyboard=[];
 	const profileUrl=adDryRunProfileUrl(row);
-	if(profileUrl)keyboard.push([/^https?:\/\//.test(profileUrl)
-		?{text:'🔗 打开 Telegram 资料卡',url:profileUrl}
-		:{text:'🔗 打开 Telegram 资料卡',callback_data:'dry:url:'+row.id+':'+String(row.user_id)}]);
+	if(profileUrl)keyboard.push([{text:'🔗 打开 Telegram 资料卡',url:profileUrl}]);
 	for(const source of adDryRunSources(row).filter((item)=>['avatar','badge'].includes(item.key))){
 		keyboard.push([{text:adDryRunAssetLabel(source),callback_data:'dry:asset:'+row.id+':'+source.key}]);
 	}
