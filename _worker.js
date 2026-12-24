@@ -16180,7 +16180,7 @@ async function startAdDryRunSession(env, at, legacy = false, requestUrl = '', kn
 	const origin = adDryRunOrigin(env, requestUrl);
 	await env.DB.prepare("INSERT INTO ad_dryrun_sessions(start_row_id,opened_at,owner_id,boundary_note,auto_close_at,web_origin) SELECT ?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM ad_dryrun_sessions WHERE status IN ('open','closing','processing'))")
 		.bind(Number(first.id), String(at), String(runtime().OWNER_IDS[0] || ''),boundaryNote,Math.floor(Date.parse(at)/1000)+AD_DRYRUN_MAX_OPEN_SECONDS,origin).run();
-	try { await backfillAdDryRunDecidedUsers(env); } catch (error) { console.warn('[演练决策池] 回填失败:', error?.message || error); }
+	try { await backfillAdDryRunDecidedUsers(env); } catch (error) { console.error('[演练决策池] 回填失败:', error?.message || error); }
 	return await readAdDryRunSession(env,true);
 }
 
@@ -39452,12 +39452,12 @@ async function backfillAdDryRunDecidedUsers(env) {
 			).bind(uid, profileKey, identityKey, Number(row.session_id) || 0, Number(row.id) || 0, String(row.decision_by || owner),
 				decidedAt, 0, String(snapshot.name || ''), String(snapshot.username || ''), String(row.decision)));
 			added += 1;
-		} catch (error) { console.warn('[演练决策池] 回填单条失败:', error?.message || error); }
+		} catch (error) { console.error('[演练决策池] 回填单条失败:', error?.message || error); }
 	}
 	// 合并成 50 条一批写入，避免打开演练时串行 200 次 D1 写拖慢响应。
 	for (let i = 0; i < statements.length; i += 50) {
 		try { await env.DB.batch(statements.slice(i, i + 50)); }
-		catch (error) { console.warn('[演练决策池] 回填批量写入失败:', error?.message || error); }
+		catch (error) { console.error('[演练决策池] 回填批量写入失败:', error?.message || error); }
 	}
 	return added;
 }
@@ -47303,7 +47303,7 @@ async function renderAdDryRunList(env, ownerId, filter = 'unjudged', page = 1, c
 		return renderAdReviewPage(owner, callbackMessage, '🧪 演练筛选列表\n\n当前没有演练记录。', [[{ text: '重试', callback_data: 'dry:list:1:unjudged' }]]);
 	}
 	// 同一用户已在本轮有结论时，归并其余未判定流水，避免重复名字反复出现在未判定列表。
-	try { await reconcileAdDryRunDuplicateDecisions(env, session); } catch (error) { console.warn('[演练重复判定] 列表归并失败: '+String(error?.message||error)); }
+	try { await reconcileAdDryRunDuplicateDecisions(env, session); } catch (error) { console.error('[演练重复判定] 列表归并失败: '+String(error?.message||error)); }
 	session = await readAdDryRunSession(env, true) || session;
 	const counts = await env.DB.prepare(
 		"SELECT COUNT(*) AS total,COALESCE(SUM(CASE WHEN COALESCE(decision,'')='' AND COALESCE(fp,0)=0 AND COALESCE(done,0)=0 THEN 1 ELSE 0 END),0) AS unjudged,"
@@ -47982,7 +47982,7 @@ async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
 			}else{
 				await recordAdDryRunNormalUser(env,evaluation,{...row,decision_by:actor},'ad');
 			}
-			try{await resolveAdDryRunDuplicateRows(env,session,row,decision,actor,evaluation);}catch(error){console.warn('[演练重复判定] 归并失败 #'+rowId+': '+String(error?.message||error));}
+			try{await resolveAdDryRunDuplicateRows(env,session,row,decision,actor,evaluation);}catch(error){console.error('[演练重复判定] 归并失败 #'+rowId+': '+String(error?.message||error));}
 			// 先把判定结果立即刷新到当前消息；后续学习完成由 processAdDryRunDecision 自动再刷新一次。
 			await renderAdDryRunCase(env,updatedRow,callbackQuery.message,1,session);
 			if(decision==='unknown'){
@@ -48070,7 +48070,7 @@ async function reconcileAdDryRunDuplicateDecisions(env, session) {
 			const count=await resolveAdDryRunDuplicateRows(env,session,parent,parent.decision,parent.decision_by,adDryRunEvaluation(parent));
 			resolved+=count;
 			if(count>0&&parent.decision==='ad')reopen=true;
-		}catch(error){console.warn('[演练重复判定] 归并失败 user='+String(parent.user_id||'')+': '+String(error?.message||error));}
+		}catch(error){console.error('[演练重复判定] 归并失败 user='+String(parent.user_id||'')+': '+String(error?.message||error));}
 	}
 	if(reopen){
 		await env.DB.prepare("UPDATE ad_dryrun_sessions SET status='processing',next_at=0,report_ready=0,report_final=0,report_sent=0,report_refresh=1 WHERE id=? AND status IN ('closed','partial','processing','closing')").bind(sid).run();
