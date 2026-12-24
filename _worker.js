@@ -39323,7 +39323,7 @@ async function backfillAdDryRunNormalUsers(env) {
 	if (!env?.DB || !owner) return 0;
 	const rows = (await env.DB.prepare(
 		"SELECT l.id,l.user_id,l.session_id,l.decision_by,l.evaluation FROM ad_dryrun_log l "
-		+ "WHERE l.decision='normal' AND l.decision_by=? AND l.id=(SELECT MAX(x.id) FROM ad_dryrun_log x WHERE x.user_id=l.user_id AND x.decision IN ('ad','normal')) "
+		+ "WHERE l.decision='normal' AND l.decision_by=? AND l.id=(SELECT MAX(x.id) FROM ad_dryrun_log x WHERE x.user_id=l.user_id AND x.decision IN ('ad','normal','unknown')) "
 		+ 'ORDER BY l.id DESC LIMIT 100'
 	).bind(owner).all()).results || [];
 	let added = 0;
@@ -39349,6 +39349,28 @@ async function backfillAdDryRunNormalUsers(env) {
 		} catch (error) { console.error('[演练反例池] 回填单条失败:', error?.message || error); }
 	}
 	return added;
+}
+
+// 「无法判定」不是正常反例：不写任何正常反馈，清掉旧正常池，并把名册的复查时间归零，
+// 让关闭演练后的 cron 资料复查与普通消息检测都能继续盯住这个用户。
+async function watchAdDryRunUnknownUser(env, row, evaluation) {
+	const uid = String(row?.user_id || '');
+	if (!env?.DB || !/^\d+$/.test(uid)) return false;
+	const snapshot = evaluation?.snapshot || {};
+	const from = snapshot.sourceMessage?.from || {
+		first_name: snapshot.originalProfile?.firstName || snapshot.name || '',
+		last_name: snapshot.originalProfile?.lastName || '',
+		username: snapshot.username || snapshot.originalProfile?.username || ''
+	};
+	try {
+		await deleteAdDryRunNormalUser(env, uid);
+		await upsertAdGroupMember(env, uid, row.chat_id, from, Math.floor(Date.now() / 1000), { countMessage: false });
+		await env.DB.prepare("UPDATE ad_group_members SET bio_checked_at=0,profile_hash='',last_verdict='' WHERE user_id=?").bind(uid).run();
+		return true;
+	} catch (error) {
+		console.error('[演练未知判定] 写入后续复查失败:', error?.message || error);
+		return false;
+	}
 }
 
 async function deleteAdDryRunNormalUser(env, userId) {
@@ -39426,13 +39448,8 @@ async function shouldSuppressAdDryRunCapture(env, message) {
 async function recordAdDryRunNormalFeedback(env, evaluation, row = null) {
 	const payload = { ...(evaluation?.snapshot || {}), ...(evaluation?.payload || {}) };
 	const tally = { text:0,context:0,materials:0 };
-	const profile = { bio: String(payload.bio || '') }, text = String(payload.text || '');
-	const value = adFalsePositiveText({ profile, text }, AD_FALSE_POSITIVE_CLIP);
-	if (value.length >= 4) {
-		if (!(await addAdFalsePositive(env, text, profile))) return {ok:false,tally};
-		if (!(await matchAdFalsePositive(env, { profile, text }))) return {ok:false,tally};
-		tally.text = 1;
-	}
+	// 演练正常判定只写完整现场摘要，不写「简介+正文」的全局子串反例：
+	// 后者会让同一用户后来换了广告资料卡、发含旧片段的广告时仍被反例拦下。
 	const key = String(evaluation?.snapshot?.groupAdContextKey || '');
 	if (/^[a-f0-9]{64}$/.test(key)) {
 		if (!(await recordAdNormalContextFeedback(env,key))) return {ok:false,tally};
@@ -39509,23 +39526,23 @@ async function closeGlobalDryRun(env,message,state,session,requestUrl='') {
 		if(!state.on)return {ok:true,on:false,complete:true};
 		session=await startAdDryRunSession(env,state.at,true,requestUrl);
 	}
+	let unjudged=0;
 	if(session.status==='open'){
-		// 手动关闭不接受「未判定自动跳过」：先把当前轮次里仍可治理的未判定现场数出来，
-		// 要求第一主人逐条判完；独立群/已退出范围的现场本来就不参与收尾，不阻塞关闭。
+		// 未判定现场不阻塞关闭，也不自动处罚/不写入任何反例或白名单：
+		// 只归档保留在报告里；关闭后这些用户的新发言继续走正常自动检测。
 		const pendingRows=(await env.DB.prepare("SELECT chat_id FROM ad_dryrun_log WHERE id>=? AND COALESCE(decision,'')='' AND COALESCE(fp,0)=0 AND COALESCE(done,0)=0").bind(Number(session.start_row_id)||0).all()).results||[];
-		const unjudged=pendingRows.filter(row=>isGlobalDryRunScopeGroup(row.chat_id)&&!isIndependentGroup(row.chat_id)).length;
-		if(unjudged>0)return {ok:false,error:'仍有 '+unjudged+' 条未判定，未关闭演练。请发送 /dryrun list 未判定 逐条判定后再关闭。'};
+		unjudged=pendingRows.filter(row=>isGlobalDryRunScopeGroup(row.chat_id)&&!isIndependentGroup(row.chat_id)).length;
 		session=await freezeAdDryRunSession(env,session,'第一主人关闭',requestUrl);
 	}
 	if(session.status==='closed'){
 		const reportSent=Number(session.report_sent)===1&&Number(session.report_final)===1;
 		if(!reportSent)await sendAdDryRunCloseReport(env,session.id);
-		return {ok:true,on:false,complete:true,reportSent,sessionId:session.id};
+		return {ok:true,on:false,complete:true,reportSent,sessionId:session.id,unjudged};
 	}
 	if(session.status==='partial')await env.DB.prepare('UPDATE ad_dryrun_sessions SET next_at=0 WHERE id=?').bind(session.id).run();
 	const queued=await queueAdDryRunClose(env,session.id);
-	if(queued)return {ok:true,on:false,complete:false,queued:true,sessionId:session.id};
-	return {ok:true,on:false,sessionId:session.id,...await runAdDryRunCloseJob(env,session.id)};
+	if(queued)return {ok:true,on:false,complete:false,queued:true,sessionId:session.id,unjudged};
+	return {ok:true,on:false,sessionId:session.id,unjudged,...await runAdDryRunCloseJob(env,session.id)};
 }
 
 async function retryAdDryRunCloseSession(env,sessionId,message) {
@@ -39586,11 +39603,12 @@ async function initializeAdDryRunCloseTargets(env,sessionId) {
 	for(const row of rows){
 		const scope=scopes[row.chat_id]||{targets:[],policy:'excluded_independent'};
 		const approved=['ad','normal'].includes(row.decision)&&isPrimaryOwner(row.decision_by);
+		const isUnknown=row.decision==='unknown'&&isPrimaryOwner(row.decision_by);
 		const legacyNormal=!row.decision&&Number(row.fp)===1&&isPrimaryOwner(session.owner_id);
 		const excluded=scope.policy==='excluded_independent'||!scope.targets.length;
 		if(legacyNormal)statements.push(env.DB.prepare("UPDATE ad_dryrun_log SET decision='normal',decision_by=?,session_id=? WHERE id=? AND decision=''").bind(session.owner_id,session.id,row.id));
-		const status=excluded||row.done||!approved&&!legacyNormal?'skipped':'pending';
-		const reason=excluded?'独立群或已退出全局范围，不参与演练治理':row.done?'历史已完成记录，不重复处罚':!approved&&!legacyNormal?'第一主人未判定，只归档，不学习、不处罚':'';
+		const status=excluded||row.done||isUnknown||!approved&&!legacyNormal?'skipped':'pending';
+		const reason=excluded?'独立群或已退出全局范围，不参与演练治理':row.done?'历史已完成记录，不重复处罚':isUnknown?'第一主人判定未知，仅归档；后续资料变化或发言走正常自动检测':!approved&&!legacyNormal?'第一主人未判定，只归档，不学习、不处罚；后续发言继续正常自动检测':'';
 		statements.push(env.DB.prepare('INSERT OR IGNORE INTO ad_dryrun_close_cases(session_id,row_id,status,target_group_ids,ban_policy,error,delete_done,delete_state) VALUES(?,?,?,?,?,?,?,?)')
 			.bind(Number(sessionId),row.id,status,JSON.stringify(scope.targets),scope.policy,reason,status==='skipped'?1:0,status==='skipped'?'skipped':''));
 	}
@@ -47076,7 +47094,8 @@ function adDryRunCaseText(row) {
 		'• 来源群：'+title+'（'+row.chat_id+'）',
 		'• 原消息：'+(s.dryRunMessageId || '入群/资料事件'),
 		'• 模型参考：'+(model[e.modelVerdict] || '未核实'),
-		'• 第一主人判定：'+({ad:'广告',normal:'正常'}[row.decision] || '未判定'),
+		'• 第一主人判定：'+({ad:'广告',normal:'正常',unknown:'未知（后续继续检测）'}[row.decision] || '未判定'),
+		...(row.decision==='unknown'?['• 后续处理：关闭演练后继续按正常自动检测，修改广告资料或发送广告内容会处罚']:[]),
 		'',
 		'📌 处置说明',
 		'• 演练期间不封禁、不拒绝申请、不删消息；已判定后学习，关闭后统一处置。',
@@ -47118,19 +47137,22 @@ async function renderAdDryRunList(env, ownerId, filter = 'unjudged', page = 1, c
 	const counts = await env.DB.prepare(
 		"SELECT COUNT(*) AS total,COALESCE(SUM(CASE WHEN COALESCE(decision,'')='' AND COALESCE(fp,0)=0 AND COALESCE(done,0)=0 THEN 1 ELSE 0 END),0) AS unjudged,"
 		+ "COALESCE(SUM(CASE WHEN decision='ad' THEN 1 ELSE 0 END),0) AS ad,"
-		+ "COALESCE(SUM(CASE WHEN decision='normal' OR (COALESCE(decision,'')='' AND COALESCE(fp,0)=1) THEN 1 ELSE 0 END),0) AS normal "
+		+ "COALESCE(SUM(CASE WHEN decision='normal' OR (COALESCE(decision,'')='' AND COALESCE(fp,0)=1) THEN 1 ELSE 0 END),0) AS normal,"
+		+ "COALESCE(SUM(CASE WHEN decision='unknown' THEN 1 ELSE 0 END),0) AS unknown "
 		+ 'FROM ad_dryrun_log WHERE session_id=?'
 	).bind(Number(session.id)).first() || {};
 	const filters = [
 		['unjudged', '未判定', Number(counts.unjudged) || 0],
 		['ad', '广告', Number(counts.ad) || 0],
 		['normal', '正常', Number(counts.normal) || 0],
+		['unknown', '未知', Number(counts.unknown) || 0],
 		['all', '全部', Number(counts.total) || 0]
 	];
 	if (!filters.some((item) => item[0] === filter)) filter = 'unjudged';
 	const where = filter === 'unjudged' ? "COALESCE(decision,'')='' AND COALESCE(fp,0)=0 AND COALESCE(done,0)=0"
 		: filter === 'ad' ? "decision='ad'"
-		: filter === 'normal' ? "(decision='normal' OR (COALESCE(decision,'')='' AND COALESCE(fp,0)=1))" : '1=1';
+		: filter === 'normal' ? "(decision='normal' OR (COALESCE(decision,'')='' AND COALESCE(fp,0)=1))"
+		: filter === 'unknown' ? "decision='unknown'" : '1=1';
 	const order = filter === 'unjudged' ? 'id ASC' : 'id DESC';
 	const total = Number(counts[filter === 'all' ? 'total' : filter] || 0);
 	const perPage = 8;
@@ -47147,7 +47169,7 @@ async function renderAdDryRunList(env, ownerId, filter = 'unjudged', page = 1, c
 		const name = String(snap.name || '').trim() || [snap.originalProfile?.firstName, snap.originalProfile?.lastName].filter(Boolean).join(' ').trim()
 			|| [from.first_name, from.last_name].filter(Boolean).join(' ').trim() || '（无昵称）';
 		const username = String(snap.username || snap.originalProfile?.username || from.username || '').trim();
-		const state = row.decision === 'ad' ? '广告' : (row.decision === 'normal' || Number(row.fp) === 1) ? '正常' : '未判定';
+		const state = row.decision === 'ad' ? '广告' : row.decision === 'unknown' ? '未知' : (row.decision === 'normal' || Number(row.fp) === 1) ? '正常' : '未判定';
 		const shortName = name.length > 18 ? name.slice(0, 17) + '…' : name;
 		return '#' + row.id + ' · ' + state + ' · ' + shortName + (username ? ' @' + username : '');
 	};
@@ -47157,7 +47179,7 @@ async function renderAdDryRunList(env, ownerId, filter = 'unjudged', page = 1, c
 		text: (filter === key ? '· ' : '') + label + ' ' + count,
 		callback_data: 'dry:list:1:' + key
 	}));
-	keyboard.push(filterButtons.slice(0, 2), filterButtons.slice(2));
+	keyboard.push(filterButtons.slice(0, 3), filterButtons.slice(3));
 	const nav = [];
 	if (page > 1) nav.push({ text: '上一页', callback_data: 'dry:list:' + (page - 1) + ':' + filter });
 	if (page < totalPages) nav.push({ text: '下一页', callback_data: 'dry:list:' + (page + 1) + ':' + filter });
@@ -47171,10 +47193,10 @@ async function renderAdDryRunList(env, ownerId, filter = 'unjudged', page = 1, c
 		'🧪 全局演练 #' + session.id + ' · 筛选列表',
 		'',
 		'未判定 ' + (Number(counts.unjudged) || 0) + ' · 广告 ' + (Number(counts.ad) || 0)
-			+ ' · 正常 ' + (Number(counts.normal) || 0) + ' · 全部 ' + (Number(counts.total) || 0),
+			+ ' · 正常 ' + (Number(counts.normal) || 0) + ' · 未知 ' + (Number(counts.unknown) || 0) + ' · 全部 ' + (Number(counts.total) || 0),
 		'当前筛选：' + currentLabel + ' · 第 ' + page + '/' + totalPages + ' 页 · 共 ' + total + ' 条',
 		'',
-		...(rows.length ? ['点下方条目打开现场逐条判定；未判定现场必须判完才能关闭演练。'] : ['当前筛选下没有现场。'])
+		...(rows.length ? ['点下方条目打开现场逐条判定；关闭时未判定现场只归档，不处罚，后续发言继续走正常自动检测。'] : ['当前筛选下没有现场。'])
 	];
 	return renderAdReviewPage(owner, callbackMessage, lines.join('\n'), keyboard);
 }
@@ -47204,6 +47226,7 @@ async function renderAdDryRunCase(env,row,callbackMessage=null,page=1,knownSessi
 		{text:'📋 复制 TGID',copy_text:{text:String(row.user_id)}}]);
 	if(writable)keyboard.push([{text:'✅ 确认所选位置是广告',callback_data:'dry:ok:'+row.id},
 		{text:'❌ 确认正常 / 误判',callback_data:'dry:no:'+row.id}]);
+	if(writable)keyboard.push([{text:'❓ 未知 / 无法判定（后续检测广告）',callback_data:'dry:unknown:'+row.id}]);
 	const navigation=[];
 	if(page>1)navigation.push({text:'上一页',callback_data:'dry:page:'+row.id+':'+(page-1)});
 	if(page<pages.length)navigation.push({text:'下一页',callback_data:'dry:page:'+row.id+':'+(page+1)});
@@ -47553,8 +47576,20 @@ function prepareAdDryRunDecision(row, decision, selected) {
 	return evaluation;
 }
 
+// 第三结论「未知」：不判广告也不判正常；不学习、不处罚、不写正常反例，
+// 只保留现场并交给关闭后的正常自动检测/cron 资料复查继续跟踪。
+function prepareAdDryRunUnknownDecision(row) {
+	const evaluation=adDryRunEvaluation(row),snapshot=evaluation.snapshot||{};
+	evaluation.verdict='unknown';
+	evaluation.snapshot={...snapshot,humanReviewed:true};
+	evaluation.drillDecision={verdict:'unknown',by:String(runtime().OWNER_IDS[0]||''),positions:[],at:Date.now()};
+	evaluation.featureLearning={steps:{}};
+	evaluation.drillLearning={steps:{},complete:true};
+	return evaluation;
+}
+
 async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
-	const match=String(callbackQuery?.data||'').match(/^dry:(ok|no|pick|open|page|asset|profile|list):(\+?\d+)(?::([a-z0-9]+))?$/);
+	const match=String(callbackQuery?.data||'').match(/^dry:(ok|no|unknown|pick|open|page|asset|profile|list):(\+?\d+)(?::([a-z0-9]+))?$/);
 	if(!match){await answerAdVoteCallback(callbackQuery?.id);return;}
 	const [,action,id,key]=match,rowId=Number(id),actor=String(callbackQuery?.from?.id||'');
 	if(!isPrimaryOwner(actor)||!isTelegramOwnerPrivateInvocation({from:callbackQuery.from,chat:callbackQuery.message?.chat,
@@ -47572,7 +47607,7 @@ async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
 	try {
 		// 所有导航/筛选/勾选先回执，避免昵称等按钮等 D1 读取和重渲染时一直转圈。
 		if(action==='list'){
-			const filter=['unjudged','ad','normal','all'].includes(String(key||''))?String(key):'unjudged';
+			const filter=['unjudged','ad','normal','unknown','all'].includes(String(key||''))?String(key):'unjudged';
 			await answerAdVoteCallback(callbackQuery.id);
 			await schedule(async()=>{
 				try{await renderAdDryRunList(env,actor,filter,Math.max(1,rowId||1),callbackQuery.message);}
@@ -47639,17 +47674,21 @@ async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
 		}
 		if(row.decision||row.done||row.fp){await answerAdVoteCallback(callbackQuery.id,'本条判定已保存，后台会自动续接；不会重复学习或处罚',true);return;}
 		const sources=adDryRunSources(row),selected=JSON.parse(row.review_sources||'[]');
-		if(action==='ok'&&!selected.length)throw new Error('请先勾选实际广告位置，避免把普通头像、图片或贴纸一起学黑');
-		if(selected.some(value=>!sources.some(source=>source.key===value)))throw new Error('所选位置已变化，请重新核对');
-		const decision=action==='ok'?'ad':'normal',evaluation=prepareAdDryRunDecision(row,decision,selected);
+		const decision=action==='ok'?'ad':action==='no'?'normal':'unknown';
+		if(decision==='ok'&&!selected.length)throw new Error('请先勾选实际广告位置，避免把普通头像、图片或贴纸一起学黑');
+		if(decision!=='unknown'&&selected.some(value=>!sources.some(source=>source.key===value)))throw new Error('所选位置已变化，请重新核对');
+		const evaluation=decision==='unknown'?prepareAdDryRunUnknownDecision(row):prepareAdDryRunDecision(row,decision,selected);
 		const evaluationJson=serializeAdDryRunEvaluation(evaluation);
-		const saved=await env.DB.prepare("UPDATE ad_dryrun_log SET decision=?,decision_by=?,decision_at=?,verdict=?,fp=?,evaluation=?,capture_status='decided',learning_next=0 WHERE id=? AND decision='' AND done=0 AND review_sources=? AND EXISTS(SELECT 1 FROM ad_dryrun_sessions s WHERE s.id=ad_dryrun_log.session_id AND s.status='open')")
+		const saved=await env.DB.prepare("UPDATE ad_dryrun_log SET decision=?,decision_by=?,decision_at=?,verdict=?,fp=?,evaluation=?,capture_status='decided',learning_done=?,learning_next=0 WHERE id=? AND decision='' AND done=0 AND review_sources=? AND EXISTS(SELECT 1 FROM ad_dryrun_sessions s WHERE s.id=ad_dryrun_log.session_id AND s.status='open')")
 			.bind(decision,actor,evaluation.drillDecision.at,evaluation.verdict,decision==='normal'?1:0,
-				evaluationJson,rowId,row.review_sources||'').run();
+				evaluationJson,decision==='unknown'?1:0,rowId,row.review_sources||'').run();
 		if(Number(saved?.meta?.changes)!==1)throw new Error('标注未接受：本轮已关闭或另一条操作已先完成');
-		await answerAdVoteCallback(callbackQuery.id,decision==='ad'?'广告判定已保存并开始学习；关闭演练后处罚':'正常判定已保存，开始纠错并写入反例池');
+		const answerText=decision==='ad'?'广告判定已保存并开始学习；关闭演练后处罚'
+			:decision==='normal'?'正常判定已保存，开始纠错并写入反例池'
+			:'未知判定已保存；不写正常反例，后续修改广告资料或发送广告内容将按正常检测处罚';
+		await answerAdVoteCallback(callbackQuery.id,answerText);
 		const updatedRow={...row,decision,decision_by:actor,decision_at:evaluation.drillDecision.at,verdict:evaluation.verdict,
-			fp:decision==='normal'?1:0,evaluation:evaluationJson};
+			fp:decision==='normal'?1:0,learning_done:decision==='unknown'?1:row.learning_done,evaluation:evaluationJson};
 		await schedule(async()=>{
 			if(decision==='normal'&&evaluation.snapshot.groupAdContextKey){
 				await recordAdNormalContextFeedback(env,evaluation.snapshot.groupAdContextKey);
@@ -47659,7 +47698,9 @@ async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
 			}else{
 				await deleteAdDryRunNormalUser(env,row.user_id);
 			}
-			if(!(await queueAdDryRunTask(env,'drill_learn',rowId)))await processAdDryRunDecision(env,rowId);
+			if(decision==='unknown'){
+				await watchAdDryRunUnknownUser(env,{...row,decision_by:actor},evaluation);
+			}else if(!(await queueAdDryRunTask(env,'drill_learn',rowId)))await processAdDryRunDecision(env,rowId);
 			await renderAdDryRunCase(env,updatedRow,callbackQuery.message,1,session);
 		});
 	} catch(error) { await answerAdVoteCallback(callbackQuery.id,String(error?.message||error).slice(0,180),true); }
@@ -55407,10 +55448,11 @@ async function handleDryRunCommand(message, env, ctx = null, requestUrl = '') {
 		}
 		return true;
 	}
-	const listArg = arg.match(/^list(?:\s+(unjudged|未判定|ad|广告|normal|正常|all|全部))?(?:\s+(\d+))?$/i);
+	const listArg = arg.match(/^list(?:\s+(unjudged|未判定|ad|广告|normal|正常|unknown|未知|all|全部))?(?:\s+(\d+))?$/i);
 	if (listArg) {
 		const raw = String(listArg[1] || 'unjudged').toLowerCase();
-		const filter = ['ad', '广告'].includes(raw) ? 'ad' : ['normal', '正常'].includes(raw) ? 'normal' : ['all', '全部'].includes(raw) ? 'all' : 'unjudged';
+		const filter = ['ad', '广告'].includes(raw) ? 'ad' : ['normal', '正常'].includes(raw) ? 'normal'
+			: ['unknown', '未知'].includes(raw) ? 'unknown' : ['all', '全部'].includes(raw) ? 'all' : 'unjudged';
 		await renderAdDryRunList(env, chatId, filter, Number(listArg[2]) || 1);
 		return true;
 	}
@@ -55432,13 +55474,14 @@ async function handleDryRunCommand(message, env, ctx = null, requestUrl = '') {
 			'• <code>/dryrun on</code> — 开启全局演练：采集所有用户现场，只有你能在私聊判定；期间不处罚',
 			'• <code>/dryrun off</code> — 关闭本轮：冻结判定，后台批量删除已确认广告并处罚/学习；完成后发汇总和浏览器报告按钮',
 			'• <code>/dryrun status</code> — 查看当前状态、轮次进度和收尾结果',
-			'• <code>/dryrun list [未判定|广告|正常|全部] [页码]</code> — 筛选并打开现场逐条判定',
+			'• <code>/dryrun list [未判定|广告|正常|未知|全部] [页码]</code> — 筛选并打开现场逐条判定',
 			'• <code>/dryrun report 轮次ID</code> — 重新生成指定轮次的汇总和浏览器查看入口，不会重新处罚',
 			'• <code>/dryrun retry 轮次ID</code> — 重试指定轮次中未完成的收尾任务，不会重复已成功步骤',
 			'',
 			'<b>🎯 判定方式</b>',
 			'• 收到演练通知后，勾选实际广告位置，再点「确认所选位置是广告」',
-			'• 正常则点「确认正常 / 误判」'
+			'• 正常则点「确认正常 / 误判」',
+			'• 无法判断点「❓ 未知」：不写正常反例，后续修改资料或发送广告继续走正常自动检测并处罚'
 		];
 		await sendTelegramMessage(chatId, lines.join('\n'));
 		if (session && session.status !== 'open') await sendAdDryRunCloseProgress(env, session.id);
@@ -55455,13 +55498,17 @@ async function handleDryRunCommand(message, env, ctx = null, requestUrl = '') {
 		return true;
 	}
 	if (!on) {
+		const unjudgedNote = Number(saved.unjudged) > 0
+			? '未判定 <b>' + Number(saved.unjudged) + '</b> 条只归档，不学习、不处罚；这些用户未加入任何白名单，后续发言继续走正常自动检测（第一/第二道防线、正文 AI）。'
+			: '';
 		const result = saved.complete
 			? saved.sessionId
-				? '✅ <b>本轮已关闭，已判定记录处理完成</b>' + (saved.reportSent ? '\n最终结果已私聊发送。' : '\n完整结果正在生成。')
+				? '✅ <b>本轮已关闭，已判定记录处理完成</b>' + (saved.reportSent ? '\n最终结果已私聊发送。' : '\n完整结果正在生成。') + (unjudgedNote ? '\n' + unjudgedNote : '')
 				: '✅ 当前没有开启的演练。'
 			: [
 				'⏳ <b>演练已关闭</b>',
 				'本轮边界及人工判定已冻结，本轮已判定记录开始收尾。',
+				...(unjudgedNote ? [unjudgedNote] : []),
 				'',
 				'<b>后台处理</b>',
 				'• 优先按群批量删除已确认广告',
@@ -55485,7 +55532,7 @@ async function handleDryRunCommand(message, env, ctx = null, requestUrl = '') {
 		'• 所有收到的用户现场进入演练',
 		'• 仅第一主人本人在 Telegram 私聊查看、勾选证据并判定',
 		'• 广告只学习选中的位置；正常现场进入反例池（同用户普通发言不重复提醒，明确广告或资料变化除外）',
-		'• 手动关闭前须判完未判定现场，可用 /dryrun list 筛选',
+		'• 可用 /dryrun list 筛选未判定；关闭时未判定只归档，不处罚，后续继续正常自动检测',
 		'• 单独勾选的正常素材才标为素材反例',
 		'',
 		'<b>🛡 期间不处罚</b>',
