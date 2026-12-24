@@ -47882,6 +47882,14 @@ async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
 					await renderAdDryRunCase(env,{...row,review_sources:JSON.stringify(next)},callbackQuery.message,Math.floor(sources.findIndex(source=>source.key===key)/6)+1,session);
 				}catch(error){
 					const msg=String(error?.message||error);
+					if(/本轮已冻结或选择刚刚变化/.test(msg)){
+						console.warn('[演练按钮] pick 状态已变化，自动刷新当前现场: '+msg);
+						try{
+							const fresh=await readAdDryRunRow(env,rowId),sess=await readAdDryRunSession(env,true);
+							if(fresh)await renderAdDryRunCase(env,fresh,callbackQuery.message,1,sess);
+						}catch(_){}
+						return;
+					}
 					if(/本条判定已保存|未接受新标注/.test(msg)){console.warn('[演练按钮] pick 忽略过期点击: '+msg);return;}
 					console.error('[演练按钮后台] pick '+formatD1SchemaError(error));
 					await sendTelegramMessage(actor,'❌ 选择未保存：'+msg.slice(0,160));
