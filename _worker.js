@@ -16104,6 +16104,13 @@ async function ensureAdDryRunCloseTables(env) {
 	await env.DB.prepare("CREATE TABLE IF NOT EXISTS ad_dryrun_report_parts (session_id INTEGER NOT NULL,part INTEGER NOT NULL,first_row_id INTEGER NOT NULL,last_row_id INTEGER NOT NULL,records INTEGER NOT NULL,content TEXT NOT NULL,sent INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(session_id,part))").run();
 	await env.DB.prepare('CREATE TABLE IF NOT EXISTS ad_dryrun_learning_receipts(event_key TEXT PRIMARY KEY,result TEXT NOT NULL)').run();
 	await env.DB.prepare("CREATE TABLE IF NOT EXISTS ad_dryrun_material_labels(kind TEXT NOT NULL,material_id TEXT NOT NULL,verdict TEXT NOT NULL,row_id INTEGER NOT NULL,decided_by TEXT NOT NULL,decided_at INTEGER NOT NULL,PRIMARY KEY(kind,material_id))").run();
+	// 第一主人确认正常的用户级反例池：后续普通发言不再逐条进演练采集；
+	// 明确广告内容或资料卡变化会绕过该池并重新采集，避免把整人永久放行。
+	await env.DB.prepare("CREATE TABLE IF NOT EXISTS ad_dryrun_normal_users(user_id TEXT PRIMARY KEY,profile_key TEXT NOT NULL DEFAULT '',identity_key TEXT NOT NULL DEFAULT '',session_id INTEGER NOT NULL DEFAULT 0,row_id INTEGER NOT NULL DEFAULT 0,decided_by TEXT NOT NULL DEFAULT '',decided_at INTEGER NOT NULL DEFAULT 0,checked_at INTEGER NOT NULL DEFAULT 0,name TEXT NOT NULL DEFAULT '',username TEXT NOT NULL DEFAULT '')").run();
+	try {
+		const existing = await env.DB.prepare('SELECT COUNT(*) AS c FROM ad_dryrun_normal_users').first();
+		if (!Number(existing?.c)) await backfillAdDryRunNormalUsers(env);
+	} catch (error) { console.error('[演练反例池] 回填失败:', error?.message || error); }
 	await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_dryrun_cases_work ON ad_dryrun_close_cases(session_id,status,next_at,row_id)').run();
 	await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_dryrun_bans_source ON ad_dryrun_close_bans(session_id,source_row_id)').run();
 	return true;
@@ -17130,8 +17137,11 @@ function adReviewSources(row) {
 
 async function renderAdReviewPage(actorId,callbackMessage,text,keyboard,blocks=null,files=[]) {
 	const messageId=Number(callbackMessage?.message_id)||0;
+	// Telegram 不允许 editMessageText 把媒体消息改回文字；从「查看原素材」返回时，
+	// 先发送文字页再删掉当前媒体消息，避免停留在媒体上无法继续判定。
+	const mediaMessage=Boolean(callbackMessage&&(callbackMessage.photo||callbackMessage.video||callbackMessage.document||callbackMessage.animation||callbackMessage.audio||callbackMessage.sticker||callbackMessage.voice||callbackMessage.video_note));
 	const payload={chat_id:String(callbackMessage?.chat?.id||actorId),reply_markup:{inline_keyboard:keyboard}};
-	if(messageId)payload.message_id=messageId;
+	if(messageId&&!mediaMessage)payload.message_id=messageId;
 	if(blocks)payload.rich_message={blocks:[{type:'paragraph',text},...blocks],skip_entity_detection:true};
 	else {payload.text=text;payload.link_preview_options={is_disabled:true};}
 	let body,headers;
@@ -17139,14 +17149,18 @@ async function renderAdReviewPage(actorId,callbackMessage,text,keyboard,blocks=n
 		body=new FormData();for(const [key,value]of Object.entries(payload))body.append(key,typeof value==='object'?JSON.stringify(value):String(value));
 		for(const file of files)body.append(file.key,new Blob([file.bytes],{type:file.mime}),file.name);
 	}else{body=JSON.stringify(payload);headers={'Content-Type':'application/json'};}
-	const response=await fetch('https://api.telegram.org/bot'+runtime().BOT_TOKEN+'/'+(messageId?'editMessageText':blocks?'sendRichMessage':'sendMessage'),{method:'POST',headers,body});
+	const method=messageId&&!mediaMessage?'editMessageText':(blocks?'sendRichMessage':'sendMessage');
+	const response=await fetch('https://api.telegram.org/bot'+runtime().BOT_TOKEN+'/'+method,{method:'POST',headers,body});
 	const result=await response.json();
 	if(!response.ok||!result.ok){
-		if(messageId&&/message is not modified/i.test(result.description||''))return result;
+		if(messageId&&!mediaMessage&&/message is not modified/i.test(result.description||''))return result;
 		const raw=String(result.description||('HTTP '+response.status));
 		console.error('[内容复核页面] '+raw);
 		const error=new Error('页面更新失败：'+toChineseErrorText(raw));
 		error.telegramDescription=raw;throw error;
+	}
+	if(mediaMessage&&messageId){
+		try{await deleteMessage(String(payload.chat_id),messageId);}catch(_){}
 	}
 	return result;
 }
@@ -18538,6 +18552,14 @@ async function handleGlobalDryRunMessage(message, env, options = {}) {
 	// 演练只为普通用户画像，管理者身份本身就是安全信号，采样了他们只会污染特征分布。
 	// 用零成本判断（内存 + D1 缓存表），不在热路径发 Telegram API 请求。
 	if (isAdDetectionExemptUser(message.from.id) || await isConfiguredGroupAdmin(env, message.from.id)) return true;
+	// 第一主人判定正常的用户进入反例池：后续普通发言不重复建流水/通知；
+	// 明确广告、媒体/名片，或资料卡/昵称变化会绕过并重新采集。
+	try {
+		if (await shouldSuppressAdDryRunCapture(env, message)) {
+			if (!options.profileOnly) await tryRecordSpeechStat(message, env, chatId, { waitUntil() {} });
+			return true;
+		}
+	} catch (error) { console.error('[演练反例池] 查重失败，照常采集:', error?.message || error); }
 	// 演练只挡处置，不挡留痕：命中消息照常进缓存（is_ad=1，连带反查与 /search 排除都靠它），
 	// 但绝不写同款直封名单 —— 演练群后续同款仍走既有通道判定，避免演练反噬真处置。
 	try { await cacheModerationMessage(env, message, { isAd: true }); } catch (error) { console.error('[演练] 写入消息缓存失败:', error); }
@@ -39217,7 +39239,191 @@ async function hasAdNormalTextFeedback(env, bio, text) {
 	} catch (_) { return false; }
 }
 
-async function recordAdDryRunNormalFeedback(env, evaluation) {
+function adDryRunIdentityParts(source = {}) {
+	const firstName = String(source.firstName ?? source.first_name ?? '').trim();
+	const lastName = String(source.lastName ?? source.last_name ?? '').trim();
+	return { name: [firstName, lastName].filter(Boolean).join(' ').trim(), username: String(source.username || '').replace(/^@+/, '').trim().toLowerCase() };
+}
+
+async function adDryRunIdentityKey(source = {}) {
+	const p = adDryRunIdentityParts(source);
+	return exportSha256Hex(JSON.stringify([p.name, p.username]));
+}
+
+function adDryRunProfileKeyParts(input = {}) {
+	const profile = input.originalProfile || {};
+	const name = [profile.firstName, profile.lastName].filter(Boolean).join(' ').trim()
+		|| String(input.name || '').trim();
+	const username = String(input.username || profile.username || '').replace(/^@+/, '').trim().toLowerCase();
+	const personal = profile.personalChat || input.personalChat || null;
+	return {
+		name,
+		username,
+		bio: String(input.bio ?? profile.bio ?? '').trim(),
+		avatarId: String(profile.avatarId || input.avatarId || '').trim(),
+		badgeId: String(profile.badgeId || input.badgeId || '').trim(),
+		personal: personal ? { id: String(personal.id || ''), username: String(personal.username || '').toLowerCase(), title: String(personal.title || '') } : null
+	};
+}
+
+async function adDryRunProfileKeyFromSnapshot(snapshot = {}) {
+	return exportSha256Hex(JSON.stringify(adDryRunProfileKeyParts(snapshot)));
+}
+
+async function adDryRunProfileKeyFromProfile(profile = {}) {
+	return exportSha256Hex(JSON.stringify(adDryRunProfileKeyParts({
+		originalProfile: profile,
+		name: [profile.firstName, profile.lastName].filter(Boolean).join(' ').trim(),
+		username: profile.username || '',
+		bio: profile.bio || '',
+		avatarId: profile.avatarId || '',
+		badgeId: profile.badgeId || '',
+		personalChat: profile.personalChat || null
+	})));
+}
+
+async function readAdDryRunNormalUser(env, userId) {
+	const uid = String(userId || '');
+	if (!env?.DB || !/^\d+$/.test(uid)) return null;
+	if (!(await ensureAdDryRunCloseTables(env))) return null;
+	try { return await env.DB.prepare('SELECT * FROM ad_dryrun_normal_users WHERE user_id=?').bind(uid).first(); }
+	catch (_) { return null; }
+}
+
+async function recordAdDryRunNormalUser(env, evaluation, row = null) {
+	const snapshot = evaluation?.snapshot || {};
+	const uid = String(row?.user_id || snapshot.sourceMessage?.from?.id || snapshot.userId || '');
+	if (!env?.DB || !/^\d+$/.test(uid) || !(await ensureAdDryRunCloseTables(env))) return false;
+	const profileKey = await adDryRunProfileKeyFromSnapshot(snapshot);
+	const source = snapshot.sourceMessage?.from || {
+		firstName: snapshot.originalProfile?.firstName || snapshot.name || '',
+		lastName: snapshot.originalProfile?.lastName || '',
+		username: snapshot.username || snapshot.originalProfile?.username || ''
+	};
+	const identityKey = await adDryRunIdentityKey(source);
+	const now = Math.floor(Date.now() / 1000);
+	try {
+		await env.DB.prepare(
+			'INSERT INTO ad_dryrun_normal_users(user_id,profile_key,identity_key,session_id,row_id,decided_by,decided_at,checked_at,name,username) VALUES(?,?,?,?,?,?,?,?,?,?) '
+			+ 'ON CONFLICT(user_id) DO UPDATE SET profile_key=excluded.profile_key,identity_key=excluded.identity_key,session_id=excluded.session_id,row_id=excluded.row_id,decided_by=excluded.decided_by,decided_at=excluded.decided_at,checked_at=0,name=excluded.name,username=excluded.username'
+		).bind(uid, profileKey, identityKey, Number(row?.session_id) || Number(snapshot.dryRunSessionId) || 0,
+			Number(row?.id) || 0, String(row?.decision_by || runtime().OWNER_IDS[0] || ''), now, 0,
+			String(snapshot.name || ''), String(snapshot.username || '')).run();
+		return true;
+	} catch (error) {
+		console.error('[演练反例池] 写入失败:', error?.message || error);
+		return false;
+	}
+}
+
+// 首次建池时把历史上最后一次判定为正常的用户补进来；只补「最新一次人工判定仍是正常」的号，
+// 之后已经判过广告的不补。只执行一次（表非空即跳过），避免每轮重复扫描。
+async function backfillAdDryRunNormalUsers(env) {
+	const owner = String(runtime().OWNER_IDS[0] || '');
+	if (!env?.DB || !owner) return 0;
+	const rows = (await env.DB.prepare(
+		"SELECT l.id,l.user_id,l.session_id,l.decision_by,l.evaluation FROM ad_dryrun_log l "
+		+ "WHERE l.decision='normal' AND l.decision_by=? AND l.id=(SELECT MAX(x.id) FROM ad_dryrun_log x WHERE x.user_id=l.user_id AND x.decision IN ('ad','normal')) "
+		+ 'ORDER BY l.id DESC LIMIT 100'
+	).bind(owner).all()).results || [];
+	let added = 0;
+	for (const row of rows) {
+		try {
+			const evaluation = adDryRunEvaluation(row), snapshot = evaluation.snapshot || {};
+			const uid = String(row.user_id || snapshot.sourceMessage?.from?.id || '');
+			if (!/^\d+$/.test(uid)) continue;
+			const profileKey = await adDryRunProfileKeyFromSnapshot(snapshot);
+			const source = snapshot.sourceMessage?.from || {
+				firstName: snapshot.originalProfile?.firstName || snapshot.name || '',
+				lastName: snapshot.originalProfile?.lastName || '',
+				username: snapshot.username || snapshot.originalProfile?.username || ''
+			};
+			const identityKey = await adDryRunIdentityKey(source);
+			let decidedAt = Number(evaluation.drillDecision?.at || snapshot.decidedAt || 0) || Math.floor(Date.now() / 1000);
+			if (decidedAt > 1e12) decidedAt = Math.floor(decidedAt / 1000);
+			const result = await env.DB.prepare(
+				'INSERT OR IGNORE INTO ad_dryrun_normal_users(user_id,profile_key,identity_key,session_id,row_id,decided_by,decided_at,checked_at,name,username) VALUES(?,?,?,?,?,?,?,?,?,?)'
+			).bind(uid, profileKey, identityKey, Number(row.session_id) || 0, Number(row.id) || 0, String(row.decision_by || owner),
+				decidedAt, 0, String(snapshot.name || ''), String(snapshot.username || '')).run();
+			if (Number(result?.meta?.changes) === 1) added += 1;
+		} catch (error) { console.error('[演练反例池] 回填单条失败:', error?.message || error); }
+	}
+	return added;
+}
+
+async function deleteAdDryRunNormalUser(env, userId) {
+	const uid = String(userId || '');
+	if (!env?.DB || !/^\d+$/.test(uid)) return false;
+	try {
+		await env.DB.prepare('DELETE FROM ad_dryrun_normal_users WHERE user_id=?').bind(uid).run();
+		return true;
+	} catch (_) { return false; }
+}
+
+// 反例池只压普通重复发言：明确广告内容、媒体/名片等新素材始终进入采集；
+// 资料卡或昵称/用户名变化也会使旧反例失效，避免「先正常、后改名发广告」被放过。
+function isAdDryRunExplicitContent(message) {
+	const text = [getAdDetectionBodyText(message), getAdQuotedText(message)].filter(Boolean).join('\n').trim();
+	if (text) {
+		const checks = [
+			() => detectStrongAdRule(text).hit,
+			() => hasAdExplicitPromotion(text),
+			() => detectGrayIndustryAd(text).hit,
+			() => hasAdIndependentHarmfulContent(text),
+			() => Boolean(adLearningBodySignal({}, text))
+		];
+		for (const check of checks) {
+			try { if (check()) return true; } catch (_) { /* 单层异常不压采集，继续其余判据 */ }
+		}
+	}
+	if (extractAdMedia(message)) return true;
+	return Boolean(message?.contact || message?.poll || message?.location || message?.venue || message?.live_photo);
+}
+
+async function shouldSuppressAdDryRunCapture(env, message) {
+	const uid = String(message?.from?.id || '');
+	if (!/^\d+$/.test(uid)) return false;
+	const pool = await readAdDryRunNormalUser(env, uid);
+	if (!pool) return false;
+	const identityKey = await adDryRunIdentityKey(message.from || {});
+	if (pool.identity_key && identityKey !== pool.identity_key) {
+		await deleteAdDryRunNormalUser(env, uid);
+		return false;
+	}
+	const now = Math.floor(Date.now() / 1000);
+	const explicit = isAdDryRunExplicitContent(message);
+	if (explicit) {
+		// 明确广告仍要重新采集；顺手在资料检查到期时刷新一次，保证新流水的资料卡不是旧缓存。
+		if (now - Number(pool.checked_at || 0) >= 300) {
+			try {
+				await fetchAdUserProfile(uid, message.from || {}, { forceRefresh: true, deferRetry: true, timeoutMs: 8000 });
+				await env.DB.prepare('UPDATE ad_dryrun_normal_users SET checked_at=? WHERE user_id=?').bind(now, uid).run();
+			} catch (_) {}
+		}
+		return false;
+	}
+	if (now - Number(pool.checked_at || 0) < 300) return true;
+	try {
+		// 定期复核资料卡；只在池内用户上触发，且 5 分钟最多一次，避免频繁调用 Telegram。
+		const profile = await fetchAdUserProfile(uid, message.from || {}, { forceRefresh: true, deferRetry: true, timeoutMs: 8000 });
+		if (profile?.bioFetched !== true) {
+			await deleteAdDryRunNormalUser(env, uid);
+			return false;
+		}
+		const profileKey = await adDryRunProfileKeyFromProfile(profile);
+		if (profileKey !== pool.profile_key) {
+			await deleteAdDryRunNormalUser(env, uid);
+			return false;
+		}
+		await env.DB.prepare('UPDATE ad_dryrun_normal_users SET checked_at=? WHERE user_id=?').bind(now, uid).run();
+		return true;
+	} catch (_) {
+		await deleteAdDryRunNormalUser(env, uid);
+		return false;
+	}
+}
+
+async function recordAdDryRunNormalFeedback(env, evaluation, row = null) {
 	const payload = { ...(evaluation?.snapshot || {}), ...(evaluation?.payload || {}) };
 	const tally = { text:0,context:0,materials:0 };
 	const profile = { bio: String(payload.bio || '') }, text = String(payload.text || '');
@@ -39248,6 +39454,7 @@ async function recordAdDryRunNormalFeedback(env, evaluation) {
 		const row=await readAdBadge(env,badgeId); if(row?.verdict==='clean'&&['manual','owner'].includes(row.source))assets.set('badge:'+badgeId,1);
 	}
 	tally.materials = assets.size;
+	tally.user = await recordAdDryRunNormalUser(env,evaluation,row) ? 1 : 0;
 	return {ok:true,tally};
 }
 
@@ -39302,7 +39509,14 @@ async function closeGlobalDryRun(env,message,state,session,requestUrl='') {
 		if(!state.on)return {ok:true,on:false,complete:true};
 		session=await startAdDryRunSession(env,state.at,true,requestUrl);
 	}
-	if(session.status==='open')session=await freezeAdDryRunSession(env,session,'第一主人关闭',requestUrl);
+	if(session.status==='open'){
+		// 手动关闭不接受「未判定自动跳过」：先把当前轮次里仍可治理的未判定现场数出来，
+		// 要求第一主人逐条判完；独立群/已退出范围的现场本来就不参与收尾，不阻塞关闭。
+		const pendingRows=(await env.DB.prepare("SELECT chat_id FROM ad_dryrun_log WHERE id>=? AND COALESCE(decision,'')='' AND COALESCE(fp,0)=0 AND COALESCE(done,0)=0").bind(Number(session.start_row_id)||0).all()).results||[];
+		const unjudged=pendingRows.filter(row=>isGlobalDryRunScopeGroup(row.chat_id)&&!isIndependentGroup(row.chat_id)).length;
+		if(unjudged>0)return {ok:false,error:'仍有 '+unjudged+' 条未判定，未关闭演练。请发送 /dryrun list 未判定 逐条判定后再关闭。'};
+		session=await freezeAdDryRunSession(env,session,'第一主人关闭',requestUrl);
+	}
 	if(session.status==='closed'){
 		const reportSent=Number(session.report_sent)===1&&Number(session.report_final)===1;
 		if(!reportSent)await sendAdDryRunCloseReport(env,session.id);
@@ -46891,6 +47105,80 @@ function adDryRunCaseText(row) {
 	return lines.join('\n');
 }
 
+async function renderAdDryRunList(env, ownerId, filter = 'unjudged', page = 1, callbackMessage = null) {
+	const owner = String(ownerId || runtime().OWNER_IDS[0] || '');
+	if (!owner) return { ok: false };
+	if (!(await ensureAdDryRunCloseTables(env))) {
+		return renderAdReviewPage(owner, callbackMessage, '❌ 演练存储未就绪，暂时无法筛选现场。', [[{ text: '重试', callback_data: 'dry:list:1:unjudged' }]]);
+	}
+	const session = await readAdDryRunSession(env, true);
+	if (!session || session.status !== 'open') {
+		return renderAdReviewPage(owner, callbackMessage, '🧪 演练筛选列表\n\n当前没有进行中的演练。', [[{ text: '重试', callback_data: 'dry:list:1:unjudged' }]]);
+	}
+	const counts = await env.DB.prepare(
+		"SELECT COUNT(*) AS total,COALESCE(SUM(CASE WHEN COALESCE(decision,'')='' AND COALESCE(fp,0)=0 AND COALESCE(done,0)=0 THEN 1 ELSE 0 END),0) AS unjudged,"
+		+ "COALESCE(SUM(CASE WHEN decision='ad' THEN 1 ELSE 0 END),0) AS ad,"
+		+ "COALESCE(SUM(CASE WHEN decision='normal' OR (COALESCE(decision,'')='' AND COALESCE(fp,0)=1) THEN 1 ELSE 0 END),0) AS normal "
+		+ 'FROM ad_dryrun_log WHERE session_id=?'
+	).bind(Number(session.id)).first() || {};
+	const filters = [
+		['unjudged', '未判定', Number(counts.unjudged) || 0],
+		['ad', '广告', Number(counts.ad) || 0],
+		['normal', '正常', Number(counts.normal) || 0],
+		['all', '全部', Number(counts.total) || 0]
+	];
+	if (!filters.some((item) => item[0] === filter)) filter = 'unjudged';
+	const where = filter === 'unjudged' ? "COALESCE(decision,'')='' AND COALESCE(fp,0)=0 AND COALESCE(done,0)=0"
+		: filter === 'ad' ? "decision='ad'"
+		: filter === 'normal' ? "(decision='normal' OR (COALESCE(decision,'')='' AND COALESCE(fp,0)=1))" : '1=1';
+	const order = filter === 'unjudged' ? 'id ASC' : 'id DESC';
+	const total = Number(counts[filter === 'all' ? 'total' : filter] || 0);
+	const perPage = 8;
+	const totalPages = Math.max(1, Math.ceil(total / perPage));
+	page = Math.max(1, Math.min(Number(page) || 1, totalPages));
+	const rows = (await env.DB.prepare(
+		'SELECT id,user_id,chat_id,decision,score,layer,reasons,snapshot,created_at FROM ad_dryrun_log WHERE session_id=? AND ' + where
+		+ ' ORDER BY ' + order + ' LIMIT ? OFFSET ?'
+	).bind(Number(session.id), perPage, (page - 1) * perPage).all()).results || [];
+	const rowLabel = (row) => {
+		let snap = {};
+		try { snap = JSON.parse(row.snapshot || '{}'); } catch (_) {}
+		const from = snap.sourceMessage?.from || {};
+		const name = String(snap.name || '').trim() || [snap.originalProfile?.firstName, snap.originalProfile?.lastName].filter(Boolean).join(' ').trim()
+			|| [from.first_name, from.last_name].filter(Boolean).join(' ').trim() || '（无昵称）';
+		const username = String(snap.username || snap.originalProfile?.username || from.username || '').trim();
+		const state = row.decision === 'ad' ? '广告' : (row.decision === 'normal' || Number(row.fp) === 1) ? '正常' : '未判定';
+		const shortName = name.length > 18 ? name.slice(0, 17) + '…' : name;
+		return '#' + row.id + ' · ' + state + ' · ' + shortName + (username ? ' @' + username : '');
+	};
+	const keyboard = [];
+	for (const row of rows) keyboard.push([{ text: rowLabel(row), callback_data: 'dry:open:' + row.id }]);
+	const filterButtons = filters.map(([key, label, count]) => ({
+		text: (filter === key ? '· ' : '') + label + ' ' + count,
+		callback_data: 'dry:list:1:' + key
+	}));
+	keyboard.push(filterButtons.slice(0, 2), filterButtons.slice(2));
+	const nav = [];
+	if (page > 1) nav.push({ text: '上一页', callback_data: 'dry:list:' + (page - 1) + ':' + filter });
+	if (page < totalPages) nav.push({ text: '下一页', callback_data: 'dry:list:' + (page + 1) + ':' + filter });
+	if (nav.length) keyboard.push(nav);
+	keyboard.push([
+		{ text: '📋 未判定列表', callback_data: 'dry:list:1:unjudged' },
+		{ text: '🔄 刷新', callback_data: 'dry:list:' + page + ':' + filter }
+	]);
+	const currentLabel = (filters.find((item) => item[0] === filter) || ['', '未判定'])[1];
+	const lines = [
+		'🧪 全局演练 #' + session.id + ' · 筛选列表',
+		'',
+		'未判定 ' + (Number(counts.unjudged) || 0) + ' · 广告 ' + (Number(counts.ad) || 0)
+			+ ' · 正常 ' + (Number(counts.normal) || 0) + ' · 全部 ' + (Number(counts.total) || 0),
+		'当前筛选：' + currentLabel + ' · 第 ' + page + '/' + totalPages + ' 页 · 共 ' + total + ' 条',
+		'',
+		...(rows.length ? ['点下方条目打开现场逐条判定；未判定现场必须判完才能关闭演练。'] : ['当前筛选下没有现场。'])
+	];
+	return renderAdReviewPage(owner, callbackMessage, lines.join('\n'), keyboard);
+}
+
 async function renderAdDryRunCase(env,row,callbackMessage=null,page=1,knownSession=null) {
 	const owner=String(runtime().OWNER_IDS[0] || '');
 	if (!owner) return {ok:false};
@@ -46922,6 +47210,7 @@ async function renderAdDryRunCase(env,row,callbackMessage=null,page=1,knownSessi
 	if(navigation.length)keyboard.push(navigation);
 	keyboard.push([{text:'🪪 资料卡快照',callback_data:'dry:profile:'+row.id},
 		{text:'刷新学习状态',callback_data:'dry:open:'+row.id}]);
+	keyboard.push([{text:'📋 筛选列表',callback_data:'dry:list:1:unjudged'}]);
 	const text='第 '+page+'/'+pages.length+' 页 · 已选 '+selected.length+' 个位置\n\n'+pages[page-1];
 	return renderAdReviewPage(owner,callbackMessage,text,keyboard);
 }
@@ -46947,32 +47236,65 @@ async function renderAdDryRunProfile(env,row,callbackMessage=null,page=1) {
 	return renderAdReviewPage(owner,callbackMessage,head+pages[page-1],keyboard);
 }
 
-async function sendAdDryRunMaterial(env,row,key) {
+async function downloadAdDryRunTelegramFile(token, fileId) {
+	const fileRes=await fetch(`https://api.telegram.org/bot${token}/getFile`,{
+		method:'POST',headers:{'Content-Type':'application/json'},
+		body:JSON.stringify({file_id:fileId}),signal:AbortSignal.timeout(15000)
+	});
+	const fileData=await fileRes.json();
+	const path=fileData?.result?.file_path;
+	if(!fileRes.ok||fileData?.ok!==true||!path)throw new Error(fileData?.description||'getFile 失败');
+	const bin=await fetch(`https://api.telegram.org/file/bot${token}/${path}`,{signal:AbortSignal.timeout(15000)});
+	if(!bin.ok)throw new Error('原文件下载失败');
+	return {blob:await bin.blob(),path};
+}
+
+async function editAdDryRunMediaByFileId(chatId,messageId,type,fileId,caption,replyMarkup) {
+	const media={type,media:String(fileId)};
+	if(caption)media.caption=caption;
+	const response=await fetch('https://api.telegram.org/bot'+runtime().BOT_TOKEN+'/editMessageMedia',{
+		method:'POST',headers:{'Content-Type':'application/json'},
+		body:JSON.stringify({chat_id:String(chatId),message_id:Number(messageId),media:JSON.stringify(media),reply_markup:replyMarkup}),
+		signal:AbortSignal.timeout(20000)
+	});
+	const result=await response.json();
+	if(!response.ok||!result.ok)return {ok:false,error:String(result?.description||('HTTP '+response.status))};
+	return {ok:true,result};
+}
+
+async function editAdDryRunMediaByUpload(chatId,messageId,type,blob,filename,caption,replyMarkup,field='asset') {
+	const media={type,media:'attach://'+field};
+	if(caption)media.caption=caption;
+	const form=new FormData();
+	form.append('chat_id',String(chatId));
+	form.append('message_id',String(Number(messageId)));
+	form.append('media',JSON.stringify(media));
+	form.append('reply_markup',JSON.stringify(replyMarkup));
+	form.append(field,blob,filename);
+	const response=await fetch('https://api.telegram.org/bot'+runtime().BOT_TOKEN+'/editMessageMedia',
+		{method:'POST',body:form,signal:AbortSignal.timeout(25000)});
+	const result=await response.json();
+	if(!response.ok||!result.ok)return {ok:false,error:String(result?.description||('HTTP '+response.status))};
+	return {ok:true,result};
+}
+
+async function sendAdDryRunMaterial(env,row,key,callbackMessage=null) {
 	const e=adDryRunEvaluation(row),s=e.snapshot;
 	const source=adDryRunSources(row).find(item=>item.key===key);
 	if (!source) throw new Error('未保存这个位置');
 	const assetLabel=key==='avatar'?'头像原图':key==='badge'?'会员标原素材':key==='image'?'图片原图':key==='sticker'?'贴纸原图':key.startsWith('emoji')?'正文表情原素材':String(source.label||key);
+	const caption='演练原素材 · 流水 #'+row.id+' · '+assetLabel;
 	const replyMarkup={inline_keyboard:[[{text:'返回演练流水 #'+row.id,callback_data:'dry:open:'+row.id}]]};
+	const token=runtime().BOT_TOKEN;
+	const chatId=String(callbackMessage?.chat?.id||runtime().OWNER_IDS[0]);
+	const messageId=Number(callbackMessage?.message_id)||0;
 	if (key === 'avatar') {
 		// ChatPhoto 的 file_id 不能直接传给 sendPhoto（Telegram 会报 can't use file of type ChatPhoto as Photo）。
 		// 用 getFile 取原文件路径 → 下载字节 → 以 multipart 重新上传，才能查看检测时保存的头像原图。
-		const token=runtime().BOT_TOKEN;
-		const download = async (fileId) => {
-			const fileRes=await fetch(`https://api.telegram.org/bot${token}/getFile`,{
-				method:'POST',headers:{'Content-Type':'application/json'},
-				body:JSON.stringify({file_id:fileId}),signal:AbortSignal.timeout(15000)
-			});
-			const fileData=await fileRes.json();
-			const path=fileData?.result?.file_path;
-			if(!fileRes.ok||fileData?.ok!==true||!path)throw new Error(fileData?.description||'getFile 失败');
-			const bin=await fetch(`https://api.telegram.org/file/bot${token}/${path}`,{signal:AbortSignal.timeout(15000)});
-			if(!bin.ok)throw new Error('头像原图下载失败');
-			return {blob:await bin.blob(),path};
-		};
 		let downloaded=null;
 		const storedId=String(s.originalProfile?.avatarFileId||s.avatarFileId||'').trim();
 		if(storedId){
-			try{downloaded=await download(storedId);}catch(error){console.warn('[演练原素材] 检测时头像文件下载失败，尝试当前头像:',error?.message||error);}
+			try{downloaded=await downloadAdDryRunTelegramFile(token,storedId);}catch(error){console.warn('[演练原素材] 检测时头像文件下载失败，尝试当前头像:',error?.message||error);}
 		}
 		if(!downloaded&&/^\d+$/.test(String(row.user_id||''))){
 			try{
@@ -46983,15 +47305,20 @@ async function sendAdDryRunMaterial(env,row,key) {
 				const photos=await photosRes.json();
 				const sizes=photos?.result?.photos?.[0]||[];
 				const currentId=sizes.length?sizes[sizes.length-1]?.file_id:'';
-				if(currentId)downloaded=await download(currentId);
+				if(currentId)downloaded=await downloadAdDryRunTelegramFile(token,currentId);
 			}catch(error){console.warn('[演练原素材] 当前头像读取失败:',error?.message||error);}
 		}
 		if(!downloaded)throw new Error('头像原图未取得；未用用户当前的新素材替换原现场');
 		const ext=(String(downloaded.path).match(/\.[A-Za-z0-9]+$/)||['.jpg'])[0];
+		if(messageId){
+			const edited=await editAdDryRunMediaByUpload(chatId,messageId,'photo',downloaded.blob,'avatar'+ext,caption,replyMarkup,'avatar');
+			if(edited.ok)return;
+			console.warn('[演练原素材] 当前消息换头像失败，改为发送新消息:',edited.error);
+		}
 		const form=new FormData();
 		form.append('chat_id',String(runtime().OWNER_IDS[0]));
 		form.append('photo',downloaded.blob,'avatar'+ext);
-		form.append('caption','演练原素材 · 流水 #'+row.id+' · '+assetLabel);
+		form.append('caption',caption);
 		form.append('reply_markup',JSON.stringify(replyMarkup));
 		const response=await fetch('https://api.telegram.org/bot'+token+'/sendPhoto',
 			{method:'POST',body:form,signal:AbortSignal.timeout(20000)});
@@ -47006,10 +47333,26 @@ async function sendAdDryRunMaterial(env,row,key) {
 	}
 	const fileId=media?.fileId || media?.visionFileId;
 	if(!fileId)throw new Error('原文件未取得；未用用户当前的新素材替换原现场');
-	const method=media.kind==='sticker'?'sendSticker':media.kind==='photo'?'sendPhoto':'sendDocument';
+	const kind=String(media.kind||'document');
+	const editType={photo:'photo',video:'video',animation:'animation',audio:'audio',document:'document'}[kind]||'document';
+	if(messageId){
+		const edited=await editAdDryRunMediaByFileId(chatId,messageId,editType,fileId,caption,replyMarkup);
+		if(edited.ok)return;
+		// 贴纸/语音/视频消息不支持 editMessageMedia 原类型：下载后按文件重传，仍留在当前消息。
+		if(['sticker','voice','video_note','custom_emoji'].includes(kind)){
+			try{
+				const downloaded=await downloadAdDryRunTelegramFile(token,fileId);
+				const ext=(String(downloaded.path).match(/\.[A-Za-z0-9]+$/)||['.bin'])[0];
+				const uploaded=await editAdDryRunMediaByUpload(chatId,messageId,'document',downloaded.blob,'asset'+ext,caption,replyMarkup,'asset');
+				if(uploaded.ok)return;
+			}catch(error){console.warn('[演练原素材] 当前消息替换素材失败:',error?.message||error);}
+		}
+		console.warn('[演练原素材] 当前消息替换失败，改为发送新消息:',edited.error);
+	}
+	const method=kind==='sticker'?'sendSticker':kind==='photo'?'sendPhoto':'sendDocument';
 	const field=method==='sendSticker'?'sticker':method==='photo'?'photo':'document';
 	const body={chat_id:String(runtime().OWNER_IDS[0]),[field]:fileId,reply_markup:replyMarkup};
-	if(method!=='sendSticker')body.caption='演练原素材 · 流水 #'+row.id+' · '+assetLabel;
+	if(method!=='sendSticker')body.caption=caption;
 	const response=await fetch('https://api.telegram.org/bot'+runtime().BOT_TOKEN+'/'+method,
 		{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(15000)});
 	const result=await response.json();
@@ -47212,16 +47555,13 @@ function prepareAdDryRunDecision(row, decision, selected) {
 }
 
 async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
-	const match=String(callbackQuery?.data||'').match(/^dry:(ok|no|pick|open|page|asset|profile):(\+?\d+)(?::([a-z0-9]+))?$/);
+	const match=String(callbackQuery?.data||'').match(/^dry:(ok|no|pick|open|page|asset|profile|list):(\+?\d+)(?::([a-z0-9]+))?$/);
 	if(!match){await answerAdVoteCallback(callbackQuery?.id);return;}
 	const [,action,id,key]=match,rowId=Number(id),actor=String(callbackQuery?.from?.id||'');
 	if(!isPrimaryOwner(actor)||!isTelegramOwnerPrivateInvocation({from:callbackQuery.from,chat:callbackQuery.message?.chat,
 		message_id:callbackQuery.message?.message_id,__webAdmin:callbackQuery.__webAdmin||callbackQuery.message?.__webAdmin})){
 		await answerAdVoteCallback(callbackQuery.id,'全局演练仅限第一主人本人在 Telegram 私聊中查看和判断',true);return;
 	}
-	if(!Number.isSafeInteger(rowId)||!(await ensureAdDryRunCloseTables(env)))return;
-	let row=await readAdDryRunRow(env,rowId);
-	if(!row){await answerAdVoteCallback(callbackQuery.id,'演练流水不存在',true);return;}
 	const schedule = (work) => {
 		const task = Promise.resolve().then(work);
 		if (ctx && typeof ctx.waitUntil === 'function') {
@@ -47231,35 +47571,75 @@ async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
 		return task;
 	};
 	try {
-		if(['open','page','asset','profile'].includes(action)){
+		// 所有导航/筛选/勾选先回执，避免昵称等按钮等 D1 读取和重渲染时一直转圈。
+		if(action==='list'){
+			const filter=['unjudged','ad','normal','all'].includes(String(key||''))?String(key):'unjudged';
 			await answerAdVoteCallback(callbackQuery.id);
 			await schedule(async()=>{
-				if(action==='asset')await sendAdDryRunMaterial(env,row,key);
-				else if(action==='profile')await renderAdDryRunProfile(env,row,callbackQuery.message,Number(key)||1);
-				else await renderAdDryRunCase(env,row,callbackQuery.message,action==='page'?Number(key):1);
+				try{await renderAdDryRunList(env,actor,filter,Math.max(1,rowId||1),callbackQuery.message);}
+				catch(error){console.error('[演练按钮后台] list '+formatD1SchemaError(error));}
 			});
 			return;
 		}
-		const session=await readAdDryRunSession(env,true);
+		if(!Number.isSafeInteger(rowId)||rowId<=0){await answerAdVoteCallback(callbackQuery.id);return;}
+		if(['open','page','asset','profile'].includes(action)){
+			await answerAdVoteCallback(callbackQuery.id);
+			await schedule(async()=>{
+				try{
+					if(!(await ensureAdDryRunCloseTables(env)))throw new Error('演练存储未就绪');
+					const row=await readAdDryRunRow(env,rowId);
+					if(!row){await sendTelegramMessage(actor,'❌ 演练流水 #'+rowId+' 不存在');return;}
+					if(action==='asset')await sendAdDryRunMaterial(env,row,key,callbackQuery.message);
+					else if(action==='profile')await renderAdDryRunProfile(env,row,callbackQuery.message,Number(key)||1);
+					else await renderAdDryRunCase(env,row,callbackQuery.message,action==='page'?Number(key):1);
+				}catch(error){
+					console.error('[演练按钮后台] '+action+' '+formatD1SchemaError(error));
+					await sendTelegramMessage(actor,'❌ 操作未完成：'+String(error?.message||error).slice(0,180));
+				}
+			});
+			return;
+		}
+		if(action==='pick'){
+			await answerAdVoteCallback(callbackQuery.id,'选择已保存');
+			await schedule(async()=>{
+				try{
+					if(!(await ensureAdDryRunCloseTables(env)))throw new Error('演练存储未就绪');
+					const [initialRow,session]=await Promise.all([readAdDryRunRow(env,rowId),readAdDryRunSession(env,true)]);
+					let row=initialRow;
+					if(!row)throw new Error('演练流水不存在');
+					if(!row.session_id&&session?.status==='open'&&rowId>=Number(session.start_row_id)){
+						await env.DB.prepare('UPDATE ad_dryrun_log SET session_id=? WHERE id=? AND session_id=0').bind(session.id,rowId).run();
+						row={...row,session_id:session.id};
+					}
+					if(session?.status!=='open'||Number(row.session_id)!==Number(session.id)||isIndependentGroup(row.chat_id))throw new Error('本轮已结束或来源已退出全局演练，未接受新标注');
+					if(row.decision||row.done||row.fp)throw new Error('本条判定已保存，后台会自动续接；不会重复学习或处罚');
+					const sources=adDryRunSources(row),selected=JSON.parse(row.review_sources||'[]');
+					if(!sources.some(source=>source.key===key))throw new Error('该位置没有原始现场');
+					const next=selected.includes(key)?selected.filter(value=>value!==key):selected.concat(key);
+					const changed=await env.DB.prepare("UPDATE ad_dryrun_log SET review_sources=? WHERE id=? AND decision='' AND review_sources=? AND EXISTS(SELECT 1 FROM ad_dryrun_sessions s WHERE s.id=ad_dryrun_log.session_id AND s.status='open')")
+						.bind(JSON.stringify(next),rowId,row.review_sources||'').run();
+					if(Number(changed?.meta?.changes)!==1)throw new Error('本轮已冻结或选择刚刚变化，请刷新');
+					await renderAdDryRunCase(env,{...row,review_sources:JSON.stringify(next)},callbackQuery.message,Math.floor(sources.findIndex(source=>source.key===key)/6)+1,session);
+				}catch(error){
+					console.error('[演练按钮后台] pick '+formatD1SchemaError(error));
+					await sendTelegramMessage(actor,'❌ 选择未保存：'+String(error?.message||error).slice(0,160));
+				}
+			});
+			return;
+		}
+		if(!(await ensureAdDryRunCloseTables(env)))return;
+		const [initialRow,session]=await Promise.all([readAdDryRunRow(env,rowId),readAdDryRunSession(env,true)]);
+		let row=initialRow;
+		if(!row){await answerAdVoteCallback(callbackQuery.id,'演练流水不存在',true);return;}
 		if(!row.session_id&&session?.status==='open'&&rowId>=Number(session.start_row_id)){
 			await env.DB.prepare('UPDATE ad_dryrun_log SET session_id=? WHERE id=? AND session_id=0').bind(session.id,rowId).run();
 			row={...row,session_id:session.id};
 		}
-		if(session?.status!=='open'||Number(row.session_id)!==Number(session.id)||!(await isDryRunGroup(env,row.chat_id))){
+		if(session?.status!=='open'||Number(row.session_id)!==Number(session.id)||isIndependentGroup(row.chat_id)){
 			await answerAdVoteCallback(callbackQuery.id,'本轮已结束或来源已退出全局演练，未接受新标注',true);return;
 		}
 		if(row.decision||row.done||row.fp){await answerAdVoteCallback(callbackQuery.id,'本条判定已保存，后台会自动续接；不会重复学习或处罚',true);return;}
 		const sources=adDryRunSources(row),selected=JSON.parse(row.review_sources||'[]');
-		if(action==='pick'){
-			if(!sources.some(source=>source.key===key))throw new Error('该位置没有原始现场');
-			const next=selected.includes(key)?selected.filter(value=>value!==key):selected.concat(key);
-			const changed=await env.DB.prepare("UPDATE ad_dryrun_log SET review_sources=? WHERE id=? AND decision='' AND review_sources=? AND EXISTS(SELECT 1 FROM ad_dryrun_sessions s WHERE s.id=ad_dryrun_log.session_id AND s.status='open')")
-				.bind(JSON.stringify(next),rowId,row.review_sources||'').run();
-			if(Number(changed?.meta?.changes)!==1)throw new Error('本轮已冻结或选择刚刚变化，请刷新');
-			await answerAdVoteCallback(callbackQuery.id,'选择已保存');
-			await schedule(()=>renderAdDryRunCase(env,{...row,review_sources:JSON.stringify(next)},callbackQuery.message,Math.floor(sources.findIndex(source=>source.key===key)/6)+1,session));
-			return;
-		}
 		if(action==='ok'&&!selected.length)throw new Error('请先勾选实际广告位置，避免把普通头像、图片或贴纸一起学黑');
 		if(selected.some(value=>!sources.some(source=>source.key===value)))throw new Error('所选位置已变化，请重新核对');
 		const decision=action==='ok'?'ad':'normal',evaluation=prepareAdDryRunDecision(row,decision,selected);
@@ -47274,6 +47654,11 @@ async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
 		await schedule(async()=>{
 			if(decision==='normal'&&evaluation.snapshot.groupAdContextKey){
 				await recordAdNormalContextFeedback(env,evaluation.snapshot.groupAdContextKey);
+			}
+			if(decision==='normal'){
+				await recordAdDryRunNormalUser(env,evaluation,{...row,decision_by:actor});
+			}else{
+				await deleteAdDryRunNormalUser(env,row.user_id);
 			}
 			if(!(await queueAdDryRunTask(env,'drill_learn',rowId)))await processAdDryRunDecision(env,rowId);
 			await renderAdDryRunCase(env,updatedRow,callbackQuery.message,1,session);
@@ -47306,6 +47691,7 @@ async function processAdDryRunDecision(env,rowId,options={}) {
 	try {
 		if(!isPrimaryOwner(row.decision_by)||await isIndependentGroupCurrent(env,row.chat_id))throw new Error('原判断人或来源群已不属于全局演练范围');
 		const payload=evaluation.learningPayload||{},snapshot=evaluation.snapshot;
+		if(row.decision==='ad')await deleteAdDryRunNormalUser(env,row.user_id);
 		const materialJobs=[];
 		if(payload.avatarId)materialJobs.push(['avatar',payload.avatarId,{fileId:snapshot.originalProfile?.avatarFileId}]);
 		if(payload.badgeId)materialJobs.push(['badge',payload.badgeId,snapshot.badgeMedia||{}]);
@@ -47344,7 +47730,7 @@ async function processAdDryRunDecision(env,rowId,options={}) {
 				const reverted=await revertDryRunLearning(env,{...evaluation,learningPayload:textOnly},{userId:row.user_id,eventKey:'dryrun:'+row.id});
 				return {ok:!reverted.errors?.length,reason:(reverted.errors||[]).join('；')};
 			});
-			if(steps.normal_revert)await step('normal_feedback',()=>recordAdDryRunNormalFeedback(env,evaluation));
+			if(steps.normal_revert)await step('normal_feedback',()=>recordAdDryRunNormalFeedback(env,evaluation,row));
 			progress.complete=Boolean(steps.normal_revert&&steps.normal_feedback);
 		}else if(materialsDone&&row.decision==='ad'&&operations<4&&Date.now()<deadline){
 			const tally=await learnAdFeaturesOnVerdict(env,evaluation,{userId:row.user_id,ownerConfirmed:true,globalDryRunCollect:true,
@@ -55022,6 +55408,13 @@ async function handleDryRunCommand(message, env, ctx = null, requestUrl = '') {
 		}
 		return true;
 	}
+	const listArg = arg.match(/^list(?:\s+(unjudged|未判定|ad|广告|normal|正常|all|全部))?(?:\s+(\d+))?$/i);
+	if (listArg) {
+		const raw = String(listArg[1] || 'unjudged').toLowerCase();
+		const filter = ['ad', '广告'].includes(raw) ? 'ad' : ['normal', '正常'].includes(raw) ? 'normal' : ['all', '全部'].includes(raw) ? 'all' : 'unjudged';
+		await renderAdDryRunList(env, chatId, filter, Number(listArg[2]) || 1);
+		return true;
+	}
 	const sessionPromise = readAdDryRunSession(env).catch(() => null);
 	let state;
 	try { state = await readGlobalDryRunState(env,{strict:true}); }
@@ -55040,6 +55433,7 @@ async function handleDryRunCommand(message, env, ctx = null, requestUrl = '') {
 			'• <code>/dryrun on</code> — 开启全局演练：采集所有用户现场，只有你能在私聊判定；期间不处罚',
 			'• <code>/dryrun off</code> — 关闭本轮：冻结判定，后台批量删除已确认广告并处罚/学习；完成后发汇总和浏览器报告按钮',
 			'• <code>/dryrun status</code> — 查看当前状态、轮次进度和收尾结果',
+			'• <code>/dryrun list [未判定|广告|正常|全部] [页码]</code> — 筛选并打开现场逐条判定',
 			'• <code>/dryrun report 轮次ID</code> — 重新生成指定轮次的汇总和浏览器查看入口，不会重新处罚',
 			'• <code>/dryrun retry 轮次ID</code> — 重试指定轮次中未完成的收尾任务，不会重复已成功步骤',
 			'',
@@ -55056,7 +55450,11 @@ async function handleDryRunCommand(message, env, ctx = null, requestUrl = '') {
 	else if (/^(off|关|关闭|all off)$/.test(arg)) on = false;
 	else { await sendTelegramMessage(chatId, ['用法：','• <code>/dryrun on</code>　开启全局演练','• <code>/dryrun off</code>　关闭本轮','• <code>/dryrun status</code>　查看状态','• <code>/dryrun report 轮次ID</code>　查看完整结果','• <code>/dryrun retry 轮次ID</code>　补跑未完成收尾'].join('\n')); return true; }
 	const saved = await setGlobalDryRun(env, on, message, requestUrl);
-	if (!saved.ok) { await sendTelegramMessage(chatId, '❌ <b>演练切换失败</b>\n' + escapeHtml(saved.error || '未知错误')); return true; }
+	if (!saved.ok) {
+		const markup=/未判定/.test(String(saved.error||''))?{inline_keyboard:[[{text:'📋 打开未判定列表',callback_data:'dry:list:1:unjudged'}]]}:null;
+		await sendTelegramMessage(chatId, '❌ <b>演练切换失败</b>\n' + escapeHtml(saved.error || '未知错误'), markup);
+		return true;
+	}
 	if (!on) {
 		const result = saved.complete
 			? saved.sessionId
@@ -55064,7 +55462,7 @@ async function handleDryRunCommand(message, env, ctx = null, requestUrl = '') {
 				: '✅ 当前没有开启的演练。'
 			: [
 				'⏳ <b>演练已关闭</b>',
-				'本轮边界及人工判定已冻结，未判定只归档。',
+				'本轮边界及人工判定已冻结，本轮已判定记录开始收尾。',
 				'',
 				'<b>后台处理</b>',
 				'• 优先按群批量删除已确认广告',
@@ -55087,7 +55485,8 @@ async function handleDryRunCommand(message, env, ctx = null, requestUrl = '') {
 		'<b>🎯 判定方式</b>',
 		'• 所有收到的用户现场进入演练',
 		'• 仅第一主人本人在 Telegram 私聊查看、勾选证据并判定',
-		'• 广告只学习选中的位置；正常现场进入反例池',
+		'• 广告只学习选中的位置；正常现场进入反例池（同用户普通发言不重复提醒，明确广告或资料变化除外）',
+		'• 手动关闭前须判完未判定现场，可用 /dryrun list 筛选',
 		'• 单独勾选的正常素材才标为素材反例',
 		'',
 		'<b>🛡 期间不处罚</b>',
