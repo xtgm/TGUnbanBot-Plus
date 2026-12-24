@@ -16110,7 +16110,8 @@ async function ensureAdDryRunCloseTables(env) {
 			init_cursor:'INTEGER NOT NULL DEFAULT 0',next_at:'INTEGER NOT NULL DEFAULT 0',retry_round:'INTEGER NOT NULL DEFAULT 0',report_cursor:'INTEGER NOT NULL DEFAULT 0',
 			report_part:'INTEGER NOT NULL DEFAULT 0',report_complete:'INTEGER NOT NULL DEFAULT 0',summary_sent:'INTEGER NOT NULL DEFAULT 0',auto_close_at:'INTEGER NOT NULL DEFAULT 0',
 			auto_close_notice_sent:'INTEGER NOT NULL DEFAULT 0',report_ready:'INTEGER NOT NULL DEFAULT 0',report_final:'INTEGER NOT NULL DEFAULT 0',report_version:'INTEGER NOT NULL DEFAULT 0',
-			report_refresh:'INTEGER NOT NULL DEFAULT 0',report_lease_until:'INTEGER NOT NULL DEFAULT 0',report_lease_token:"TEXT NOT NULL DEFAULT ''"
+			report_refresh:'INTEGER NOT NULL DEFAULT 0',report_lease_until:'INTEGER NOT NULL DEFAULT 0',report_lease_token:"TEXT NOT NULL DEFAULT ''",
+			report_message_id:'INTEGER NOT NULL DEFAULT 0',report_chat_id:"TEXT NOT NULL DEFAULT ''"
 		});
 		addColumns('ad_dryrun_close_cases',caseCols,{
 			normal_tally:"TEXT NOT NULL DEFAULT ''",normal_anchor:'INTEGER NOT NULL DEFAULT 0',revert_done:'INTEGER NOT NULL DEFAULT 0',
@@ -40091,8 +40092,27 @@ async function runAdDryRunReportJob(env,sessionId) {
 				+'\n重新生成入口：<code>/dryrun report '+id+'</code>';
 			await env.DB.prepare('UPDATE ad_dryrun_sessions SET report=? WHERE id=?').bind(text,id).run();
 			const replyMarkup=reportUrl?{inline_keyboard:[[{text:'🌐 在浏览器查看全部结果',url:reportUrl}]]}:null;
-			const sent=await sendTelegramMessageChunks(owner,text,replyMarkup,null,{timeoutMs:12000});
-			if(sent?.ok){await env.DB.prepare('UPDATE ad_dryrun_sessions SET report_sent=1,summary_sent=1 WHERE id=? AND report_lease_token=?').bind(id,token).run();complete=true;}
+			const chunks=splitTelegramHtmlBlocks(text);
+			const reportChatId=String(session.report_chat_id||owner);
+			let sent=null,firstMessageId=0;
+			// 同一轮报告后续版本原地编辑旧报告消息，避免每补判/重试一次就多一条“分段”报告。
+			if(chunks.length===1&&Number(session.report_message_id)>0){
+				const edited=await editTelegramMessage(reportChatId,Number(session.report_message_id),chunks[0],replyMarkup);
+				if(edited?.ok){sent={ok:true,result:{message_id:Number(session.report_message_id)}};firstMessageId=Number(session.report_message_id);}
+			}
+			if(!sent){
+				for(let i=0;i<chunks.length;i++){
+					const result=await sendTelegramMessage(owner,chunks[i],i===chunks.length-1?replyMarkup:null,null,{timeoutMs:12000});
+					if(!result?.ok){sent=result;break;}
+					if(i===0)firstMessageId=Number(result.result?.message_id)||0;
+					sent=result;
+				}
+			}
+			if(sent?.ok){
+				await env.DB.prepare("UPDATE ad_dryrun_sessions SET report_sent=1,summary_sent=1,report_message_id=CASE WHEN ? > 0 THEN ? ELSE report_message_id END,report_chat_id=CASE WHEN ? <> '' THEN ? ELSE report_chat_id END WHERE id=? AND report_lease_token=?")
+					.bind(firstMessageId,firstMessageId,owner,owner,id,token).run();
+				complete=true;
+			}
 		}
 	}catch(error){console.error('[演练完整报告] '+formatD1SchemaError(error));}
 	finally{await env.DB.prepare("UPDATE ad_dryrun_sessions SET report_lease_until=0,report_lease_token='' WHERE id=? AND report_lease_token=?").bind(id,token).run();}
@@ -47382,8 +47402,13 @@ async function refreshAdDryRunOwnerMessage(env,rowId) {
 		return true;
 	}catch(error){
 		const msg=String(error?.telegramDescription||error?.message||error);
-		// 消息被删除/过期/正在看其他页面时编辑失败不算系统错误，避免刷 error。
-		console.warn('[演练自动刷新] #'+Number(rowId)+' 未更新：'+msg.slice(0,200));
+		// 只有消息被删除/过期/正在看其他页面这类预期状态降为 warn；
+		// 其它真实 Telegram/网络错误必须保持 error，不能靠 warn 掩盖故障。
+		if(/message to edit not found|message can't be edited|there is no text in the message to edit|message_id_invalid|chat not found|message is not modified/i.test(msg)){
+			console.warn('[演练自动刷新] #'+Number(rowId)+' 消息状态已变化：'+msg.slice(0,200));
+		}else{
+			console.error('[演练自动刷新] #'+Number(rowId)+' 更新失败：'+msg.slice(0,400));
+		}
 		return false;
 	}
 }
@@ -47966,9 +47991,13 @@ async function handleDryRunButtonCallback(callbackQuery, env, ctx = null) {
 					const forwarded=await forwardAdDryRunOriginalToMainGroup(env,row);
 					if(!forwarded.ok&&!/没有原消息|未配置/.test(String(forwarded.error||''))){
 						if(/message to forward not found|message not found|message_id_invalid/i.test(String(forwarded.error||'')))console.warn('[演练未知备份] 原消息已不存在 #'+rowId+'：'+forwarded.error);
-						else console.warn('[演练未知备份] #'+rowId+' 未保存：'+forwarded.error);
+						else console.error('[演练未知备份] #'+rowId+' 未保存：'+forwarded.error);
 					}
-				}catch(error){console.warn('[演练未知备份] #'+rowId+' '+String(error?.message||error));}
+				}catch(error){
+					const msg=String(error?.message||error);
+					if(/message to forward not found|message not found|message_id_invalid/i.test(msg))console.warn('[演练未知备份] 原消息已不存在 #'+rowId+'：'+msg);
+					else console.error('[演练未知备份] #'+rowId+' 转发失败：'+msg);
+				}
 			}
 			if(postClose){
 				await applyPostCloseAdDryRunDecision(env,session,{...row,decision_by:actor},decision);
