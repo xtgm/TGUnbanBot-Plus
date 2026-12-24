@@ -48693,8 +48693,8 @@ async function enforceAdDetection(env, input, evaluation, options = {}) {
 	// 仅在这种「禁言接口已成功、核验尚未看到」的情况下短暂重试，不额外增加常规请求。
 	if(joinGuard&&joinVerification&&!joinVerification.muted&&!joinVerification.notInGroup
 		&&banResults.some(row=>String(row?.groupId)===String(chatId)&&row?.ok===true&&row?.muted===true&&!row?.skipped)){
-		for(let attempt=0;attempt<2;attempt++){
-			await new Promise(resolve=>setTimeout(resolve,1200));
+		for(let attempt=0;attempt<3;attempt++){
+			await new Promise(resolve=>setTimeout(resolve,1500));
 			joinVerification=await verifyAdJoinProtection(userId,chatId);
 			if(joinVerification.muted||joinVerification.notInGroup)break;
 		}
