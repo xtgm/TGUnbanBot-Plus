@@ -50631,9 +50631,8 @@ async function detectAdOnJoin(message, env, ctx) {
 		ctx
 	})));
 
-	// 纯 D1 没有 TTL，过期剪枝只能搭车执行；进群事件频率低，放这里代价最小。
-	if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(pruneAdDetectionData(env));
-	else await pruneAdDetectionData(env);
+	// 过期剪枝已挂到每日 cron（runAdBioRescan 入口），这里不再挂 waitUntil，
+	// 避免进群请求被剪枝拖入 30 秒 waitUntil 窗口导致头像/资料卡检测被取消。
 	return false;
 }
 
