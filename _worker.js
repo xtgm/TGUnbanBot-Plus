@@ -713,6 +713,7 @@ export default {
 			if(body.type==='drill_capture'){await runAdDryRunCapture(env,Number(body.rowId));continue;}
 			if(body.type==='drill_learn'){await processAdDryRunDecision(env,Number(body.rowId));continue;}
 			if(body.type==='drill_report'){await runAdDryRunReportJob(env,Number(body.rowId));continue;}
+			if(body.type==='ad_body_judge'){await judgeAdBodyAsync(env,String(body.bodyText||''),body.input||{});continue;}
 			if (body.type === 'drill_close') {
 				try {
 					// 【2026-11-25 终态收口】不重投；未收完的会话由 cron 扫 ad_dryrun_sessions.next_at 续跑。
@@ -5411,15 +5412,16 @@ const FED_SYNC_CRON = '*/10 * * * *';
 // 这条 cron 只做两件确定的事：把超时现场重判一次、把已判未封的账本推进一次。
 // 主人口径：可以慢，但不能漏；秒级做不到就一分钟内补上。
 const AD_RESUME_CRON = '* * * * *';
-// 超时现场重判的预算。与同步链一致 24 秒（留 6 秒给处置/收尾），避免慢头像/资料卡
-// 检测在 20 秒被误杀后反复入队、重复调模型或漏掉结果。
-const AD_RESUME_DETECT_BUDGET_MS = 24000;
+// 超时现场补判在 Cron 里运行，Cron Trigger 有 15 分钟 wall-time，不再受 webhook
+// waitUntil 的 30 秒限制。单条给 120 秒，确保慢头像 OCR、资料卡链接解析和模型调用
+// 能在一次补判内完整跑完；不会因为 20~24 秒预算反复超时、最终 dropped 漏广告。
+const AD_RESUME_DETECT_BUDGET_MS = 120000;
 // 入群链单独预算：webhook 的 60 秒是共享的，图片/头像/模型全串进去会拖死整个群。
 const AD_JOIN_DETECT_BUDGET_MS = 15000;
 // 同一条现场最多重判几次；账本目标最多补试几次。超过即收口，避免无限重试。
-// 2026-12-20：3 → 5。旧重放把 clean / 正常也当失败重试再 dropped，3 次窗口只剩 ~90 秒；
-// 模型侧连续超时/坏 JSON 或重放遇到瞬时 D1 抖动时，5 次（约 3 分钟）才够撑到上游恢复。
-const AD_RESUME_DETECT_MAX_ATTEMPTS = 5;
+// 2026-12-25：5 → 10。补判单条预算已提到 120 秒，10 次上限用于兜住极端网络/模型故障，
+// 不再让慢头像/资料卡检测在 5 次超时后被 dropped 静默漏掉。
+const AD_RESUME_DETECT_MAX_ATTEMPTS = 10;
 const AD_RESUME_CASE_MAX_ATTEMPTS = 3;
 const FED_PAGE_LIMIT = 500;
 const FED_SYNC_MAX_PAGES = 20;          // 一次 cron 最多拉 1 万条，剩下的下一轮接着拉
@@ -13926,12 +13928,14 @@ async function adPendingMessageAlreadyHandled(env, payload) {
 async function resumeAdPendingDetections(env, ctx = null) {
 	if (!env?.DB || !await ensureAdPendingDetectionTable(env)) return { checked: 0, resolved: 0 };
 	const now = Math.floor(Date.now() / 1000);
-	// 单轮 5 条并发：每条最慢 24 秒，并发后整轮仍能在一分钟内收口，账本补杀也排得上。
+	// 单轮 5 条并发：每条最长 120 秒；Cron Trigger 有 15 分钟 wall-time，5 并发可在预算内收口。
+	// 用 next_at 做 180 秒租约，防止上一轮还没跑完时下一分钟 cron 又抢到同一条重复执行。
 	const rows = (await retryD1Read(() => env.DB.prepare("SELECT id,kind,payload_json,attempts FROM ad_pending_detections WHERE state='pending' AND next_at<=? ORDER BY next_at LIMIT 5").bind(now).all()))?.results || [];
 	if (!rows.length) return { checked: 0, resolved: 0 };
 	// 消息/入群重放依赖广告检测表就绪；就绪检查只做一次。未就绪时只顺延不扣次数，
 	// 避免 D1 短暂抖动把待判现场直接烧成 dropped。
 	const ready = await adDetectionReady(env).catch(() => false);
+	const leaseUntil = now + Math.ceil(AD_RESUME_DETECT_BUDGET_MS / 1000) + 60;
 	const outcomes = await Promise.all(rows.map(async (row) => {
 		let payload = null;
 		try { payload = JSON.parse(row.payload_json || 'null'); } catch (_) { payload = null; }
@@ -13944,6 +13948,9 @@ async function resumeAdPendingDetections(env, ctx = null) {
 			await retryD1Write(() => env.DB.prepare("UPDATE ad_pending_detections SET next_at=? WHERE id=?").bind(now + 45, row.id).run(), { idempotent: true });
 			return false;
 		}
+		// 原子抢租约：另一个并发 cron 已抢到同一条时直接放弃，避免重复跑头像/资料卡检测。
+		const claimed = await retryD1Write(() => env.DB.prepare("UPDATE ad_pending_detections SET next_at=? WHERE id=? AND state='pending' AND next_at<=?").bind(leaseUntil, row.id, now).run(), { idempotent: true });
+		if (!Number(claimed?.meta?.changes || 0)) return false;
 		let handled = false;
 		try {
 			if (row.kind === 'join') {
@@ -23012,10 +23019,12 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 	// 只做「拉资料 → 评分 → 封禁或写观察窗口」，绝不短路既有的 bot 静音与进群消息清理逻辑。
 	// 【2026-11-15 稳定性】入群筛查最多等 25 秒：单个新成员的资料卡 + AI + 全群处置
 	// 线上实测可能超过 Telegram 的 60 秒 webhook 超时，导致同群后续消息积压。
-	// 【2026-11-25 防卡死】超时不再等于放行：现场入队，由每分钟 cron 重判，
-	// 底层 Promise 挂 waitUntil 继续跑 —— 多数情况它自己会封完，跑不完的交给 cron。
+	// 【2026-11-25 防卡死】超时不再等于放行：现场入队，由每分钟 cron 重判。
+	// 【2026-12-25 waitUntil 30 秒取消修复】不再把检测 Promise 挂到 waitUntil 继续跑：
+	// 超过 25 秒直接交给 Cron（15 分钟 wall-time，单条 120 秒预算）完整重判，
+	// 避免 Cloudflare 取消后台任务时打断头像/资料卡检测或留下未完成状态。
 	const joinDetection = detectAdOnJoin(message, env, ctx);
-	if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(Promise.resolve(joinDetection).catch(() => {}));
+	Promise.resolve(joinDetection).catch(() => {});
 	if (await raceWithTimeout(joinDetection, 25000, 'deferred') === 'deferred') {
 		const members = Array.isArray(message.new_chat_members) ? message.new_chat_members : [];
 		for (const member of members) {
@@ -23245,12 +23254,13 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 	// 线上实测一条 4272 字节长消息的处理超过 Telegram 的 60 秒 webhook 超时，worker 被取消、
 	// Telegram 持续重试，同一聊天的后续 update 按序阻塞，积压到 180 条、整个群断流。
 	// 超时按「放行」处理 —— 漏判一条广告远好过整个群十分钟收不到任何消息。
-	// 【2026-11-25 防卡死】超时不再等于放行：
-	//   · 底层 Promise 挂到 waitUntil，让它继续跑 —— 资料链接与视觉已并行，24 秒足够大多数慢检测完成；
-	//   · 现场同时入队，每分钟 cron 重判一次，5 次仍无线索才收口；已处置的消息补判会直接收口。
+	// 【2026-11-25 防卡死】超时不再等于放行：现场入队，由每分钟 cron 重判。
+	// 【2026-12-25 waitUntil 30 秒取消修复】不再把检测 Promise 挂到 waitUntil 继续跑：
+	// 24 秒内完成就正常收口；超过 24 秒由 Cron 以 120 秒预算完整重判（头像/资料卡/链接/模型），
+	// 不会被 waitUntil 30 秒取消截断，也不会因为补判预算过短被 dropped 漏广告。
 	// 超时期间不写消息缓存：宁可这条不进 /search，也不能把可能的广告标成正常。
 	const adDetection = detectAdOnMessage(message, env, ctx);
-	if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(Promise.resolve(adDetection).catch(() => {}));
+	Promise.resolve(adDetection).catch(() => {});
 	const adVerdict = await raceWithTimeout(adDetection, 24000, 'deferred');
 	// 【灰产地带专线】旧广告链路放行/观察/超时后，再走正文行为级灰产检测；
 	// 命中只在本群删帖+封禁+写本群黑名单，不跨群联动。旧链路已定罪的仍由旧链路收口。
@@ -49535,11 +49545,11 @@ async function screenAdJoinMember(env, member, options = {}) {
       console.log('[入群筛查] 资料零 AI 定罪，直接处置 user='+userId+' chat='+chatId+' layer='+evaluation.layer+' score='+evaluation.score);
     }else{
       // 【2026-11-25 防卡死】入群链单独预算：资料 + 头像 + 图片 + 模型串起来经常 15 秒以上，
-      // 吃满 25 秒总闸就会把整个 webhook 拖住。超时后底层继续跑（挂 waitUntil），
-      // 现场入队交给每分钟 cron 重判 —— 入群路径的「不卡死」和「不漏」同时保证。
+      // 吃满 25 秒总闸就会把整个 webhook 拖住。超时后现场入队交给每分钟 cron 重判；
+      // 不再把 joinCollect 挂 waitUntil，避免 30 秒取消截断头像/资料卡检测。
       const joinCollect=collectGlobalDryRunEvaluation(env,inspection,null,{source:options.source||'join',normalDetection:!drill,scopeChatId:chatId,
         refreshProfile:true,config:options.config,whitelist:options.whitelist,reviewPool:'join',profile:profile||undefined});
-      if(options.ctx&&typeof options.ctx.waitUntil==='function')options.ctx.waitUntil(Promise.resolve(joinCollect).catch(()=>{}));
+      Promise.resolve(joinCollect).catch(()=>{});
       result=await raceWithTimeout(joinCollect,AD_JOIN_DETECT_BUDGET_MS,null);
       if(!result){
         await enqueueAdPendingDetection(env,'join',{chatId:String(chatId||''),chatTitle:options.chatTitle||'',
@@ -50747,10 +50757,22 @@ async function detectAdOnMessage(message, env, ctx) {
 				quotedOnly, quotedFromOther, quotedContentForJudge, forwardedFromOther,
 				message, evaluation: { ...evaluation, reasons: Array.isArray(evaluation.reasons) ? evaluation.reasons.slice() : [] }
 			};
-			// 有 ctx 走 waitUntil，不占 webhook 预算（单条 60 秒硬超时 → 全群积压）；
-			// 后台重试、cron 这类没有 ctx 的调用点同步兜底（它们不受 webhook 时限约束）。
-			if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(judgeAdBodyAsync(env, bodyTextForJudge, judgeInput));
-			else await applyAdBodyJudge(env, bodyTextForJudge, judgeInput);
+			// 优先走 Queue（消费者 15 分钟 wall-time，不受 waitUntil 30 秒取消影响）；
+			// 队列不可用/消息过大时再回落原有 waitUntil/同步路径。
+			let bodyQueued = false;
+			if (env?.BULK_QUEUE && typeof env.BULK_QUEUE.send === 'function') {
+				try {
+					const bodyJob = { type: 'ad_body_judge', bodyText: bodyTextForJudge, input: judgeInput };
+					if (JSON.stringify(bodyJob).length <= 100000) {
+						await env.BULK_QUEUE.send(bodyJob);
+						bodyQueued = true;
+					}
+				} catch (_) { bodyQueued = false; }
+			}
+			if (!bodyQueued) {
+				if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(judgeAdBodyAsync(env, bodyTextForJudge, judgeInput));
+				else await applyAdBodyJudge(env, bodyTextForJudge, judgeInput);
+			}
 		}
 	}
 	if (evaluation.bioChecked === true || evaluation.globalDrill?.completeness?.bio?.complete === true) {
