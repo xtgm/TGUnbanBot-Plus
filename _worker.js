@@ -620,6 +620,13 @@ export default {
 					// 超时（raceWithTimeout 返回 fallback）不撤销：已按 200 放行，剩余工作仍在
 					// waitUntil 上跑，撤销会让 Telegram 重复执行同一条 update。
 					await releaseUpdateId(env, updateId);
+					// 带 expectedRetry 的是明确标记的并发/限速预期状态：只记 warn 并返回 500
+					// 让 Telegram 重投，不制造未捕获异常 error 日志；真实异常继续 throw 保持 error。
+					if (error?.expectedRetry === true) {
+						const retryAfter = Math.max(1, Number(error.retryAfter) || 2);
+						console.warn('[Webhook] 预期重试：' + String(error.message || '状态处理中'));
+						return new Response('Retry', { status: 500, headers: { 'Retry-After': String(retryAfter) } });
+					}
 					throw error;
 				}
 
@@ -13733,7 +13740,14 @@ async function reassertAdJoinMute(env, member) {
 	const now = Math.floor(Date.now()/1000), key = 'join_mute_restore:'+chatId+':'+userId, token = crypto.randomUUID();
 	const claimed = await env.DB.prepare('INSERT INTO ad_scan_state(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at WHERE ad_scan_state.updated_at<=? RETURNING key')
 		.bind(key, token, now, now-15).first();
-	if (!claimed) throw new Error('禁言保护正在处理或限速中，等待重投');
+	if (!claimed) {
+		// 并发/限速冲突是预期状态：标成 expectedRetry 让 Webhook 入口记 warn 并返回 500，
+		// 由 Telegram 重投；不能再抛成未捕获异常，否则线上错误日志会把预期重试记成 error。
+		const busy = new Error('禁言保护正在处理或限速中，等待重投');
+		busy.expectedRetry = true;
+		busy.retryAfter = 2;
+		throw busy;
+	}
 	let complete = false;
 	try {
 		// 事件可能迟到；执行前再次探测，不能把已退群或被其它机器人封禁的人拉回群。
@@ -35420,6 +35434,49 @@ async function adBodyHardMarker(env, text, evaluation) {
 	return { ok: false, reason: 'no_hard_marker' };
 }
 
+// 【2026-12-25 引用体 AI 误封修复】引用体 AI 判定同样需要一条代码能独立复核的
+// 第二证据，不能模型说「含推广链接」就直接把引用者封掉。线上 2026-12-25 实测：
+// 引用 GitHub 项目链接（github.com 已在域名白名单）被模型判成「引流推广 0.9」，
+// 另一组引用纯 IP:端口 节点列表被模型判成「买卖交易 0.95」，三条都是误封。
+// 这里按引用内容本身取硬信号：确定性引用查杀 / 强规则 / 分类硬词 / 明确推广 /
+// 显性色情赌博词 / 推广话术与联系方式同现 / 多域名或带推广文案的非白名单域名。
+// 纯白名单项目链接、纯节点 IP 列表没有这些信号，AI 单独判广告不再定罪。
+async function adQuotedAiSecondEvidence(env, quotedText) {
+	const quoted = String(quotedText || '').trim();
+	if (!quoted) return { ok: false, reason: 'empty_quote' };
+	const deterministic = detectAdQuotedContent(quoted, '');
+	if (deterministic?.guilty) return { ok: true, reason: 'quoted_rule:' + (deterministic.form || 'ad') };
+	const gray = detectGrayIndustryAd(quoted);
+	if (gray?.hit) return { ok: true, reason: 'gray' };
+	const strong = detectStrongAdRule(quoted);
+	if (strong?.hit) return { ok: true, reason: 'strong_rule' };
+	const tx = classifyAdTaxonomy(quoted);
+	if (tx?.hard && (Number(tx.severity) >= AD_TAXONOMY_HARD_SEVERITY || Number(tx.hardCount) >= 2)) {
+		return { ok: true, reason: 'taxonomy_hard' };
+	}
+	if (hasAdExplicitPromotion(quoted) || hasAdIndependentHarmfulContent(quoted)) {
+		return { ok: true, reason: 'promotion' };
+	}
+	// 显性色情/招嫖词：即使确定性规则没凑齐组合，也足以独立复核模型的色情判定。
+	if (/操逼|鸡巴|骚逼|屄|小穴|射精|做爱|性爱|裸聊|约炮|嫖娼|成人视频|色情直播|包夜|招嫖|探花|楼凤|外围女|少妇.{0,12}(?:观看|视频|资源|直播)|完整.{0,12}(?:观看|视频)/i.test(quoted)) {
+		return { ok: true, reason: 'explicit_harmful' };
+	}
+	// 交易/收益/推广话术与联系方式/CTA 同现；纯 GitHub 链接、纯 IP 列表两条都不成立。
+	const promo = /返利|返水|秒反|充值|提现|注册|开户|免费领取|领取|福利|优惠|折扣|稳赚|日入|日赚|月入|收益|利润|包赢|带单|跟单|投资|理财|开业|招募|招代理|兼职|返佣|佣金|推广|引流/i.test(quoted);
+	const cta = /@[A-Za-z0-9_]{4,}|https?:\/\/|t\.me\/|私聊|私信|联系|加我|加微|加v|进群|入群|点击|查看|下方|扫码|下载|搜索/i.test(quoted);
+	if (promo && cta) return { ok: true, reason: 'promo_cta' };
+	let domains = [];
+	try {
+		const whitelist = await loadAdDomainWhitelist(env);
+		domains = extractAdDomains(quoted).filter((domain) => !isAdPlatformDomain(domain) && !isAdDomainWhitelisted(domain, whitelist));
+	} catch (_) { domains = []; }
+	if (domains.length >= 2) return { ok: true, reason: 'multi_domains' };
+	if (domains.length >= 1 && /免费|下载|观看|搜索|游戏|影视|资源|福利|领取|优惠|注册/i.test(quoted)) {
+		return { ok: true, reason: 'domain_promo' };
+	}
+	return { ok: false, reason: 'no_quote_hard_signal' };
+}
+
 // 正文判定的上下文：只放客观事实，不放任何「像不像广告」的结论。
 // 模型的盲区不是理解力，是它看不到「谁在说、在什么场合说」——
 // 同一句「邀请码 4QXX70」，老成员回答别人提问和新号首条群发，性质完全不同。
@@ -35428,7 +35485,7 @@ async function buildAdBodyJudgeContext(env, input) {
 	const message = input?.message || {};
 	if (message.reply_to_message || message.external_reply || message.quote) {
 		if (input?.quotedContentForJudge === true || input?.quotedOnly === true) {
-			lines.push('本条引用了别人的消息；引用内容也是判定对象（按群规引用广告即封发出本条引用消息的人，不封被引用的原作者）');
+			lines.push('本条引用了别人的消息；引用内容也是判定对象（按群规引用广告即封发出本条引用消息的人，不封被引用的原作者）。只有引用内容本身构成广告才判广告；GitHub/GitLab 等项目链接、开源技术分享、纯 IP:端口 节点列表不是广告。');
 		} else {
 			lines.push('本条是回复/引用别人的消息；只判发送者自己写的正文，不判引用内容');
 		}
@@ -35488,6 +35545,7 @@ async function judgeAdWithLLM(env, text, context = '') {
 				+ '这些都套不上时，自己写一个准确的中文类别名（2到8个字）；不要因为找不到现成类别就判成正常。同一种广告始终用同一个类别名。'
 				+ '判为广告的情形包括但不限于：招揽收款/跑分/洗钱/代收/洗资；博彩下注、带单；色情交易、裸聊、约炮；买卖账号、数据、粉丝、流量、虚拟币、违禁品；拉人进频道或私聊引流；承诺收益（一天几千、一小时几百）；发布联系方式招揽交易；荐股、炒币、外汇、贷款、套现；售卖成人用品、壮阳药、迷药、违禁药品；解封账号、代实名、查档开盒、黑客服务。'
 				+ '正常聊天、问候、技术讨论、签到、单纯吐槽、求资源但没招揽交易，都不算广告。'
+				+ 'GitHub / GitLab / Gitee 等代码托管平台的项目链接、开源项目分享、纯 IP:端口 节点列表（没有交易、招募、联系方式或收益承诺）属于正常技术内容，不要仅因出现链接或 IP 就判为广告。'
 				+ '提到邀请码、注册码、兑换码本身不是广告：正常分享域名商、AI 服务的邀请码是常见行为。'
 				+ '只有围绕邀请码催促抢注、承诺收益、引导私聊或进群时，才按广告处理。'
 				+ '判为正常（is_ad=false）时 type 固定写「正常」，不要写「正常聊天」「技术讨论」这类具体话题。' },
@@ -35687,10 +35745,22 @@ async function applyAdBodyJudge(env, bodyText, input, judged, out) {
 			record.secondEvidence = marker.reason;
 			if (!marker.ok) {
 				// 【2026-12-22 第一主人引用体口径】引用内容被送进 AI 判定且模型明确判为广告时，
-				// 引用体本身就是处置对象：按「引用广告即封发出引用消息的人」直接采信，
-				// 不再要求额外的代码硬标记；被引用原作者永不被封（处置目标仍是 input.userId）。
+				// 引用体本身就是处置对象：按「引用广告即封发出引用消息的人」采信，
+				// 被引用原作者永不被封（处置目标仍是 input.userId）。
+				// 【2026-12-25 误封修复】AI 单独判广告不再直接定罪：必须再有一条针对引用内容
+				// 的硬信号（确定性引用查杀 / 显性色情赌博词 / 推广+联系方式 / 多域名等）。
+				// 纯 GitHub 项目链接、纯 IP:端口 节点列表没有硬信号，模型误判会被扣留。
 				if (input?.quotedContentForJudge === true) {
-					record.secondEvidence = 'quoted_content_ai';
+					const quotedForSupport = String(input?.quotedText || input?.evaluation?.payload?.quoted || '').trim()
+						|| String(bodyText || '');
+					const quoteSupport = await adQuotedAiSecondEvidence(env, quotedForSupport);
+					record.quotedSupport = quoteSupport.reason || '';
+					if (quoteSupport.ok) {
+						record.secondEvidence = 'quoted_content_ai';
+					} else {
+						convicted = false;
+						record.withheld = '引用体 AI 缺第二证据（' + quoteSupport.reason + '）';
+					}
 				} else {
 					// 【2026-12-19 行为画像 ① 异步分支】资料卡在 30 天内改过 + 资料卡侧已明确确认广告
 					// + 正文 AI 给出了具体广告类型（非「正常」）→ 两侧都确认，按行为画像层硬封。
@@ -50628,6 +50698,8 @@ async function detectAdOnMessage(message, env, ctx) {
 			const judgeInput = {
 				userId, chatId: chat.id, chatTitle: chat.title || '',
 				originalBodyText: ownBodyForJudge || quoteInfo.text,
+				ownBodyText: ownBodyForJudge,
+				quotedText: quoteInfo.text,
 				quotedOnly, quotedFromOther, quotedContentForJudge, forwardedFromOther,
 				message, evaluation: { ...evaluation, reasons: Array.isArray(evaluation.reasons) ? evaluation.reasons.slice() : [] }
 			};
