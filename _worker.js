@@ -714,6 +714,7 @@ export default {
 			if(body.type==='drill_learn'){await processAdDryRunDecision(env,Number(body.rowId));continue;}
 			if(body.type==='drill_report'){await runAdDryRunReportJob(env,Number(body.rowId));continue;}
 			if(body.type==='ad_body_judge'){await judgeAdBodyAsync(env,String(body.bodyText||''),body.input||{});continue;}
+			if(body.type==='ad_pending_wake'){await processAdPendingDetectionById(env,ctx,String(body.id||''));continue;}
 			if (body.type === 'drill_close') {
 				try {
 					// 【2026-11-25 终态收口】不重投；未收完的会话由 cron 扫 ad_dryrun_sessions.next_at 续跑。
@@ -13892,6 +13893,11 @@ async function enqueueAdPendingDetection(env, kind, payload, reason = 'timeout')
 		const now = Math.floor(Date.now() / 1000);
 		await env.DB.prepare("INSERT INTO ad_pending_detections(id,kind,chat_id,user_id,payload_json,created_at,next_at,attempts,state) VALUES(?,?,?,?,?,?,?,0,'pending') ON CONFLICT(id) DO UPDATE SET next_at=excluded.next_at,state='pending',payload_json=excluded.payload_json,attempts=CASE WHEN ad_pending_detections.state IN ('done','dropped') THEN 0 ELSE ad_pending_detections.attempts END")
 			.bind(id, kind, chatId, userId, json, now, now).run();
+		// 超时后立即唤醒 Queue 消费者重判，不再等下一分钟 Cron；Cron 仍作为兜底。
+		// 只对 message/join 唤醒，避免 body 判定失败时形成入队→立即重跑的紧循环。
+		if ((kind === 'message' || kind === 'join') && env?.BULK_QUEUE && typeof env.BULK_QUEUE.send === 'function') {
+			try { await env.BULK_QUEUE.send({ type: 'ad_pending_wake', id }); } catch (_) { /* 队列不可用时交给每分钟 cron */ }
+		}
 		console.log('[补判] 超时现场已入队 ' + id + '（' + reason + '）');
 		return true;
 	} catch (error) { console.error('[补判] 入队失败: ' + formatD1SchemaError(error)); return false; }
@@ -13925,6 +13931,104 @@ async function adPendingMessageAlreadyHandled(env, payload) {
 	return false;
 }
 
+async function processAdPendingDetectionRow(env, ctx, row, ready = null) {
+	const now = Math.floor(Date.now() / 1000);
+	let payload = null;
+	try { payload = JSON.parse(row.payload_json || 'null'); } catch (_) { payload = null; }
+	if (!payload) {
+		await retryD1Write(() => env.DB.prepare("UPDATE ad_pending_detections SET state='dropped' WHERE id=?").bind(row.id).run(), { idempotent: true });
+		return false;
+	}
+	const attempts = Number(row.attempts) || 0;
+	const readyOk = ready === null ? await adDetectionReady(env).catch(() => false) : ready;
+	if ((row.kind === 'join' || row.kind === 'message') && !readyOk) {
+		await retryD1Write(() => env.DB.prepare("UPDATE ad_pending_detections SET next_at=? WHERE id=?").bind(now + 45, row.id).run(), { idempotent: true });
+		return false;
+	}
+	// 原子抢租约：另一个并发 cron/Queue 已抢到同一条时直接放弃，避免重复跑头像/资料卡检测。
+	const leaseUntil = now + Math.ceil(AD_RESUME_DETECT_BUDGET_MS / 1000) + 60;
+	const claimed = await retryD1Write(() => env.DB.prepare("UPDATE ad_pending_detections SET next_at=? WHERE id=? AND state='pending' AND next_at<=?").bind(leaseUntil, row.id, now).run(), { idempotent: true });
+	if (!Number(claimed?.meta?.changes || 0)) return false;
+	let handled = false;
+	try {
+		if (row.kind === 'join') {
+			// screenAdJoinMember 只有 pending / timeout / error 需要重判；clean / cooled /
+			// skipped / whitelisted / dryrun / partial 都是终态。旧实现只认 'banned'，
+			// 把 clean 也重试到上限再 dropped，白烧 3 轮检测和 AI 额度。
+			// 原始后台检测可能已在超时后完成入群拦截并写入黑名单：此时直接收口，
+			// 不再重复跑头像/资料卡检测和重复禁言/通知。
+			let joinAlreadyHandled = false;
+			const joinChatId = String(payload?.chatId || '');
+			const joinUserId = String(payload?.member?.id || '');
+			if (joinChatId && joinUserId) {
+				try {
+					const rowBlack = await env.DB.prepare('SELECT 1 AS ok FROM group_blacklist WHERE chat_id=? AND user_id=? LIMIT 1')
+						.bind(joinChatId, joinUserId).first();
+					if (rowBlack) joinAlreadyHandled = true;
+				} catch (_) { /* 黑名单不可读时继续重判 */ }
+			}
+			if (joinAlreadyHandled) {
+				handled = true;
+			} else {
+				const verdict = await raceWithTimeout(screenAdJoinMember(env, payload.member || {}, {
+					chatId: joinChatId, chatTitle: payload.chatTitle || '',
+					messageId: payload.messageId || null, source: payload.source || 'chat_member',
+					joinDate: payload.joinDate || 0, joinApprover: payload.joinApprover || null,
+					joinRequest: payload.joinRequest || undefined
+				}), AD_RESUME_DETECT_BUDGET_MS, 'timeout');
+				handled = verdict !== 'pending' && verdict !== 'timeout' && verdict !== 'error';
+			}
+		} else if (row.kind === 'body') {
+			// 正文 AI 重判：整段现场都在 payload 里，直接重跑同一入口。
+			// 确定性规则命中时直接作为第二证据送入（不再空耗模型额度）；否则重调模型。
+			// 模型仍失败时 applyAdBodyJudge 会自己把现场重新入队并置 out.requeued，
+			// 这里必须按「待重试」记账，不能把重新入队的 pending 误标成 done。
+			const bodyText = String(payload.bodyText || '');
+			const rule = detectStrongAdRule(bodyText);
+			const judged = rule.hit ? {
+				ok: true, isAd: true, type: rule.type, why: '确定性规则命中：' + rule.reason,
+				confidence: 0.95, ms: 0
+			} : undefined;
+			const out = {};
+			const verdict = await raceWithTimeout((async () => {
+				await applyAdBodyJudge(env, bodyText, payload.input || {}, judged, out);
+				return out.requeued === true ? 'retry' : 'done';
+			})(), AD_RESUME_DETECT_BUDGET_MS, 'timeout');
+			handled = verdict === 'done';
+		} else {
+			// detectAdOnMessage 返回 false 只代表「这次没定罪」，不是失败；
+			// 旧实现只认 true 为完成，把干净的现场也重试到上限再 dropped。
+			if (await adPendingMessageAlreadyHandled(env, payload)) {
+				handled = true;
+			} else {
+				const verdict = await raceWithTimeout(detectAdOnMessage(payload, env, ctx), AD_RESUME_DETECT_BUDGET_MS, 'timeout');
+				handled = verdict !== 'timeout';
+			}
+		}
+	} catch (error) {
+		console.error('[补判] 重放失败 ' + row.id + ': ' + formatD1SchemaError(error));
+	}
+	if (handled) {
+		await retryD1Write(() => env.DB.prepare("UPDATE ad_pending_detections SET state='done' WHERE id=?").bind(row.id).run(), { idempotent: true });
+		return true;
+	}
+	if (attempts + 1 >= AD_RESUME_DETECT_MAX_ATTEMPTS) {
+		await retryD1Write(() => env.DB.prepare("UPDATE ad_pending_detections SET state='dropped',attempts=? WHERE id=?").bind(attempts + 1, row.id).run(), { idempotent: true });
+		return false;
+	}
+	await retryD1Write(() => env.DB.prepare("UPDATE ad_pending_detections SET attempts=?,next_at=? WHERE id=?").bind(attempts + 1, now + 45, row.id).run(), { idempotent: true });
+	return false;
+}
+
+async function processAdPendingDetectionById(env, ctx, id) {
+	if (!env?.DB || !id || !await ensureAdPendingDetectionTable(env)) return false;
+	const now = Math.floor(Date.now() / 1000);
+	const row = await retryD1Read(() => env.DB.prepare("SELECT id,kind,payload_json,attempts FROM ad_pending_detections WHERE id=? AND state='pending' AND next_at<=?").bind(id, now).first());
+	if (!row) return false;
+	const ready = await adDetectionReady(env).catch(() => false);
+	return processAdPendingDetectionRow(env, ctx, row, ready);
+}
+
 async function resumeAdPendingDetections(env, ctx = null) {
 	if (!env?.DB || !await ensureAdPendingDetectionTable(env)) return { checked: 0, resolved: 0 };
 	const now = Math.floor(Date.now() / 1000);
@@ -13935,92 +14039,7 @@ async function resumeAdPendingDetections(env, ctx = null) {
 	// 消息/入群重放依赖广告检测表就绪；就绪检查只做一次。未就绪时只顺延不扣次数，
 	// 避免 D1 短暂抖动把待判现场直接烧成 dropped。
 	const ready = await adDetectionReady(env).catch(() => false);
-	const leaseUntil = now + Math.ceil(AD_RESUME_DETECT_BUDGET_MS / 1000) + 60;
-	const outcomes = await Promise.all(rows.map(async (row) => {
-		let payload = null;
-		try { payload = JSON.parse(row.payload_json || 'null'); } catch (_) { payload = null; }
-		if (!payload) {
-			await retryD1Write(() => env.DB.prepare("UPDATE ad_pending_detections SET state='dropped' WHERE id=?").bind(row.id).run(), { idempotent: true });
-			return false;
-		}
-		const attempts = Number(row.attempts) || 0;
-		if ((row.kind === 'join' || row.kind === 'message') && !ready) {
-			await retryD1Write(() => env.DB.prepare("UPDATE ad_pending_detections SET next_at=? WHERE id=?").bind(now + 45, row.id).run(), { idempotent: true });
-			return false;
-		}
-		// 原子抢租约：另一个并发 cron 已抢到同一条时直接放弃，避免重复跑头像/资料卡检测。
-		const claimed = await retryD1Write(() => env.DB.prepare("UPDATE ad_pending_detections SET next_at=? WHERE id=? AND state='pending' AND next_at<=?").bind(leaseUntil, row.id, now).run(), { idempotent: true });
-		if (!Number(claimed?.meta?.changes || 0)) return false;
-		let handled = false;
-		try {
-			if (row.kind === 'join') {
-				// screenAdJoinMember 只有 pending / timeout / error 需要重判；clean / cooled /
-				// skipped / whitelisted / dryrun / partial 都是终态。旧实现只认 'banned'，
-				// 把 clean 也重试到上限再 dropped，白烧 3 轮检测和 AI 额度。
-				// 原始后台检测可能已在超时后完成入群拦截并写入黑名单：此时直接收口，
-				// 不再重复跑头像/资料卡检测和重复禁言/通知。
-				let joinAlreadyHandled = false;
-				const joinChatId = String(payload?.chatId || '');
-				const joinUserId = String(payload?.member?.id || '');
-				if (joinChatId && joinUserId) {
-					try {
-						const rowBlack = await env.DB.prepare('SELECT 1 AS ok FROM group_blacklist WHERE chat_id=? AND user_id=? LIMIT 1')
-							.bind(joinChatId, joinUserId).first();
-						if (rowBlack) joinAlreadyHandled = true;
-					} catch (_) { /* 黑名单不可读时继续重判 */ }
-				}
-				if (joinAlreadyHandled) {
-					handled = true;
-				} else {
-					const verdict = await raceWithTimeout(screenAdJoinMember(env, payload.member || {}, {
-						chatId: joinChatId, chatTitle: payload.chatTitle || '',
-						messageId: payload.messageId || null, source: payload.source || 'chat_member',
-						joinDate: payload.joinDate || 0, joinApprover: payload.joinApprover || null,
-						joinRequest: payload.joinRequest || undefined
-					}), AD_RESUME_DETECT_BUDGET_MS, 'timeout');
-					handled = verdict !== 'pending' && verdict !== 'timeout' && verdict !== 'error';
-				}
-			} else if (row.kind === 'body') {
-				// 正文 AI 重判：整段现场都在 payload 里，直接重跑同一入口。
-				// 确定性规则命中时直接作为第二证据送入（不再空耗模型额度）；否则重调模型。
-				// 模型仍失败时 applyAdBodyJudge 会自己把现场重新入队并置 out.requeued，
-				// 这里必须按「待重试」记账，不能把重新入队的 pending 误标成 done。
-				const bodyText = String(payload.bodyText || '');
-				const rule = detectStrongAdRule(bodyText);
-				const judged = rule.hit ? {
-					ok: true, isAd: true, type: rule.type, why: '确定性规则命中：' + rule.reason,
-					confidence: 0.95, ms: 0
-				} : undefined;
-				const out = {};
-				const verdict = await raceWithTimeout((async () => {
-					await applyAdBodyJudge(env, bodyText, payload.input || {}, judged, out);
-					return out.requeued === true ? 'retry' : 'done';
-				})(), AD_RESUME_DETECT_BUDGET_MS, 'timeout');
-				handled = verdict === 'done';
-			} else {
-				// detectAdOnMessage 返回 false 只代表「这次没定罪」，不是失败；
-				// 旧实现只认 true 为完成，把干净的现场也重试到上限再 dropped。
-				if (await adPendingMessageAlreadyHandled(env, payload)) {
-					handled = true;
-				} else {
-					const verdict = await raceWithTimeout(detectAdOnMessage(payload, env, ctx), AD_RESUME_DETECT_BUDGET_MS, 'timeout');
-					handled = verdict !== 'timeout';
-				}
-			}
-		} catch (error) {
-			console.error('[补判] 重放失败 ' + row.id + ': ' + formatD1SchemaError(error));
-		}
-		if (handled) {
-			await retryD1Write(() => env.DB.prepare("UPDATE ad_pending_detections SET state='done' WHERE id=?").bind(row.id).run(), { idempotent: true });
-			return true;
-		}
-		if (attempts + 1 >= AD_RESUME_DETECT_MAX_ATTEMPTS) {
-			await retryD1Write(() => env.DB.prepare("UPDATE ad_pending_detections SET state='dropped',attempts=? WHERE id=?").bind(attempts + 1, row.id).run(), { idempotent: true });
-			return false;
-		}
-		await retryD1Write(() => env.DB.prepare("UPDATE ad_pending_detections SET attempts=?,next_at=? WHERE id=?").bind(attempts + 1, now + 45, row.id).run(), { idempotent: true });
-		return false;
-	}));
+	const outcomes = await Promise.all(rows.map((row) => processAdPendingDetectionRow(env, ctx, row, ready)));
 	return { checked: rows.length, resolved: outcomes.filter(Boolean).length };
 }
 
