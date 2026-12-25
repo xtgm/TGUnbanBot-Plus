@@ -1630,7 +1630,7 @@ function renderMiniAppHtml() {
     function element(tag, className, content) { var el = document.createElement(tag); if (className) el.className = className; if (content !== undefined && content !== null) el.textContent = String(content); return el; }
     function text(value, fallback) { return value === undefined || value === null || value === '' ? (fallback || '—') : String(value); }
     function count(value) { var n = Number(value); return Number.isFinite(n) && n >= 0 ? n.toLocaleString('zh-CN') : '—'; }
-    function date(value, short) { if (value === undefined || value === null || value === '') return '—'; var raw = Number(value); var d = new Date(Number.isFinite(raw) && raw > 0 ? (raw < 1e12 ? raw * 1000 : raw) : value); if (Number.isNaN(d.getTime())) return String(value); return d.toLocaleString('zh-CN', short ? { year: 'numeric', month: '2-digit', day: '2-digit' } : { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }); }
+    function date(value, short) { if (value === undefined || value === null || value === '') return '—'; var raw = Number(value); var d = new Date(Number.isFinite(raw) && raw > 0 ? (raw < 1e12 ? raw * 1000 : raw) : value); if (Number.isNaN(d.getTime())) return String(value); return d.toLocaleString('zh-CN', short ? { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' } : { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }); }
     function valueFrom(row, keys) { for (var i = 0; row && i < keys.length; i++) if (row[keys[i]] !== undefined && row[keys[i]] !== null && row[keys[i]] !== '') return row[keys[i]]; return null; }
     function displayValue(value) { if (value === null || value === undefined || value === '') return '—'; if (Array.isArray(value)) return value.map(displayValue).join('、'); if (typeof value === 'object') return Object.keys(value).map(function (key) { return key + '：' + displayValue(value[key]); }).join('\n'); return String(value); }
     function toast(message, kind) { clearTimeout(state.toastTimer); $('toast').textContent = String(message); $('toast').dataset.kind = kind || 'success'; $('toast').hidden = false; state.toastTimer = setTimeout(function () { $('toast').hidden = true; }, kind === 'error' ? 6500 : 4000); }
@@ -2167,7 +2167,7 @@ const KILLER_MINI_APP_HTML_SCRIPT = String.raw`  <script>
     function element(tag, className, content) { var el = document.createElement(tag); if (className) el.className = className; if (content !== undefined && content !== null) el.textContent = String(content); return el; }
     function text(value, fallback) { return value === undefined || value === null || value === '' ? (fallback || '—') : String(value); }
     function count(value) { var n = Number(value); return Number.isFinite(n) && n >= 0 ? n.toLocaleString('zh-CN') : '—'; }
-    function date(value) { if (value === undefined || value === null || value === '') return '—'; var raw = Number(value); var d = new Date(Number.isFinite(raw) && raw > 0 ? (raw < 1e12 ? raw * 1000 : raw) : value); if (Number.isNaN(d.getTime())) return String(value); return d.toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }); }
+    function date(value) { if (value === undefined || value === null || value === '') return '—'; var raw = Number(value); var d = new Date(Number.isFinite(raw) && raw > 0 ? (raw < 1e12 ? raw * 1000 : raw) : value); if (Number.isNaN(d.getTime())) return String(value); return d.toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }); }
     function toast(message, kind) { clearTimeout(state.toastTimer); $('toast').textContent = String(message); $('toast').dataset.kind = kind || 'success'; $('toast').hidden = false; state.toastTimer = setTimeout(function () { $('toast').hidden = true; }, kind === 'error' ? 6500 : 4000); }
     function makeButton(label, className, action) { var b = element('button', 'button ' + (className || ''), label); b.type = 'button'; if (action) b.addEventListener('click', function () { Promise.resolve(action(b)).catch(function (err) { toast(err.message || '操作失败，请稍后重试。', 'error'); }); }); return b; }
     function empty(container, title, detail, retry) { container.replaceChildren(); var box = element('div', 'empty'); box.append(element('div', 'empty-symbol', retry ? '!' : '·'), element('h3', '', title), element('p', '', detail)); if (retry) box.append(makeButton('重试', 'small', retry)); container.append(box); }
@@ -9457,8 +9457,8 @@ async function buildWebAdminDryRunExportRecords(env, sessionId, payload) {
 				reportVersion: Number(session.report_version) || 1, finalReport: Boolean(Number(session.report_final)),
 				learningDone: Boolean(Number(row.learning_done)), learningError: row.learning_error,
 				learned: Object.fromEntries(['learned', 'sample', 'avatars', 'images', 'badges', 'shapes', 'links', 'packs', 'skeletons'].map((key) => [key, Number(row[key]) || 0])),
-				round: { openedAt: session.opened_at, closedAt: session.closed_at, startRowId: session.start_row_id, cutoffRowId: session.cutoff_row_id },
-				reportedAt: new Date().toISOString(),
+				round: { openedAt: formatBeijingDateTime(session.opened_at), closedAt: formatBeijingDateTime(session.closed_at), startRowId: session.start_row_id, cutoffRowId: session.cutoff_row_id },
+				reportedAt: formatBeijingDateTime(Date.now()),
 				result: { status: row.status, delete_state: row.delete_state, delete_done: row.delete_done, ban_done: row.ban_done, request_done: row.request_done,
 					normal_done: row.normal_done, normal_tally: row.normal_tally, error: row.error, attempts: row.attempts, next_at: row.next_at, policy: row.ban_policy },
 				frozenTargets: targetIds, targets, evaluation
@@ -9536,7 +9536,7 @@ var SID = ${sid};
 var state = { page: 1, pageSize: 25, totalPages: 1, query: '', decision: '', status: '', chatId: '' };
 function $(id){ return document.getElementById(id); }
 function el(tag, cls, text){ var node=document.createElement(tag); if(cls) node.className=cls; if(text!==undefined&&text!==null) node.textContent=String(text); return node; }
-function fmtTime(sec){ var n=Number(sec)||0; if(!n) return '—'; if(n>1e12) n=Math.floor(n/1000); var d=new Date(n*1000); function p(x){return (x<10?'0':'')+x;} return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes()); }
+function fmtTime(sec){ var n=Number(sec)||0; if(!n) return '—'; if(n>1e12) n=Math.floor(n/1000); var d=new Date(n*1000+8*3600000); function p(x){return (x<10?'0':'')+x;} return d.getUTCFullYear()+'-'+p(d.getUTCMonth()+1)+'-'+p(d.getUTCDate())+' '+p(d.getUTCHours())+':'+p(d.getUTCMinutes())+':'+p(d.getUTCSeconds()); }
 function api(action, body){
   return fetch('/admin/api/'+action,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})}).then(function(res){
     return res.text().then(function(txt){
@@ -10264,9 +10264,9 @@ function toast(text, isErr) {
 function fmtTime(sec) {
 	var n = Number(sec) || 0; if (!n) return '';
 	if (n > 1e12) n = Math.floor(n / 1000);
-	var d = new Date(n * 1000);
+	var d = new Date(n * 1000 + 8 * 3600000);
 	function p(x) { return (x < 10 ? '0' : '') + x; }
-	return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+	return d.getUTCFullYear() + '-' + p(d.getUTCMonth() + 1) + '-' + p(d.getUTCDate()) + ' ' + p(d.getUTCHours()) + ':' + p(d.getUTCMinutes()) + ':' + p(d.getUTCSeconds());
 }
 function str(v) {
 	if (v == null) return '';
@@ -10802,7 +10802,8 @@ async function handleExport(env, url) {
 	const ts = new Date().toISOString().replace(/[:.]/g, '-');
 
 	if (format === 'json') {
-		return new Response(JSON.stringify(sorted, null, 2), {
+		const exportRows = sorted.map((e) => ({ ...e, at: e.at ? formatBeijingPreciseTime(e.at) : e.at }));
+		return new Response(JSON.stringify(exportRows, null, 2), {
 			headers: {
 				'Content-Type': 'application/json; charset=UTF-8',
 				'Content-Disposition': `attachment; filename="blacklist-${ts}.json"`,
@@ -10816,9 +10817,10 @@ async function handleExport(env, url) {
 			const s = v === null || v === undefined ? '' : String(v);
 			return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 		};
-		const lines = ['id,reason,by,at'];
+		const lines = ['id,reason,by,at（北京时间）'];
 		for (const e of sorted) {
-			lines.push([csvEscape(e.id), csvEscape(e.reason), csvEscape(e.by), csvEscape(e.at)].join(','));
+			const atBeijing = e.at ? formatBeijingPreciseTime(e.at) : '';
+			lines.push([csvEscape(e.id), csvEscape(e.reason), csvEscape(e.by), csvEscape(atBeijing)].join(','));
 		}
 		// UTF-8 BOM 让 Excel 自动识别中文不乱码
 		const body = '\uFEFF' + lines.join('\r\n');
@@ -10841,7 +10843,7 @@ async function handleExport(env, url) {
 			<td class="id"><code>${escapeHtml(e.id)}</code></td>
 			<td>${escapeHtml(reasonText)}</td>
 			<td>${e.by ? `<code>${escapeHtml(e.by)}</code>` : '—'}</td>
-			<td class="at">${escapeHtml(e.at || '—')}</td>
+			<td class="at">${e.at ? escapeHtml(formatBeijingPreciseTime(e.at)) : '—'}</td>
 		</tr>`;
 	}).join('');
 
@@ -10879,7 +10881,7 @@ async function handleExport(env, url) {
 <body>
 <div class="wrap">
 	<h1>🚫 黑名单导出</h1>
-	<div class="meta">数据源：${dataSource} ｜ 总计：<b>${sorted.length}</b> 条 ｜ 生成时间：${escapeHtml(new Date().toISOString())}</div>
+	<div class="meta">数据源：${dataSource} ｜ 总计：<b>${sorted.length}</b> 条 ｜ 生成时间：${escapeHtml(formatBeijingDateTime(Date.now()))}</div>
 	<div class="bar">
 		<a class="btn primary" href="${downloadBase}">📋 网页查看</a>
 		<a class="btn" href="${downloadBase}?format=json">⬇️ 下载 JSON</a>
@@ -10889,7 +10891,7 @@ async function handleExport(env, url) {
 		${sorted.length === 0 ? '<div class="empty">黑名单为空</div>' : `
 		<div class="search"><input id="q" type="text" placeholder="🔍 输入 TGID / 原因 / 操作人 过滤..." autocomplete="off"></div>
 		<table>
-			<thead><tr><th>#</th><th>TGID</th><th>原因</th><th>操作人</th><th>时间</th></tr></thead>
+			<thead><tr><th>#</th><th>TGID</th><th>原因</th><th>操作人</th><th>时间（北京时间）</th></tr></thead>
 			<tbody id="tb">${rows}</tbody>
 		</table>`}
 	</div>
@@ -11259,12 +11261,19 @@ function handlePurgeRunner(url) {
 		}
 		return rows.map((row) => row.map(csvCell).join(',')).join('\\n') + '\\n';
 	}
+	function fmtBeijing(d) {
+		var t = (d instanceof Date ? d.getTime() : Number(d)) + 8 * 3600 * 1000;
+		var x = new Date(t);
+		function p(n) { return (n < 10 ? '0' : '') + n; }
+		return x.getUTCFullYear() + '-' + p(x.getUTCMonth() + 1) + '-' + p(x.getUTCDate())
+			+ ' ' + p(x.getUTCHours()) + ':' + p(x.getUTCMinutes()) + ':' + p(x.getUTCSeconds()) + '（北京时间）';
+	}
 	function makeTxt(finishedAt) {
 		const last = batches[batches.length - 1] || {};
 		const lines = [
 			'黑名单清扫报告',
-			'开始时间: ' + startedAt.toISOString(),
-			'结束时间: ' + finishedAt.toISOString(),
+			'开始时间: ' + fmtBeijing(startedAt),
+			'结束时间: ' + fmtBeijing(finishedAt),
 			'清扫范围: ' + purgeScope,
 			'黑名单总数: ' + (last['黑名单总数'] ?? 0),
 			'配置群组数: ' + (last['配置群组数'] ?? 0),
@@ -11530,12 +11539,12 @@ async function handlePurge(env, url) {
 
 // 把 ISO 时间戳压成 "2026-09-02 23:40:47"（去掉 T、毫秒与结尾 Z）。
 // 保留到秒：同一分钟内批量加黑的多条记录靠秒数才能分出先后顺序。
-// 时区仍是 UTC（写入用的是 new Date().toISOString()），由渲染函数在末尾统一标注一次。
+// 存储仍是 UTC ISO；展示统一换算为北京时间。
 function formatBlacklistTime(at) {
 	const raw = String(at || '').trim();
 	if (!raw) return '';
-	const m = raw.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})/);
-	return m ? `${m[1]} ${m[2]}` : raw;
+	const out = formatBeijingPreciseTime(raw);
+	return out === '未记录' ? raw : out;
 }
 
 // ===== /blacklist 操作人用户名解析 =====
@@ -11693,7 +11702,7 @@ function renderBlacklist(blacklist, options = {}) {
 		lines.push(block.join('\n'), '');
 	});
 
-	lines.push('ℹ️ 时间为 UTC · 点 TGID 或操作人可打开该用户；操作人显示为灰色数字说明对方隐私设置不允许跳转，可复制 TGID 用 /check 查');
+	lines.push('ℹ️ 时间为北京时间 · 点 TGID 或操作人可打开该用户；操作人显示为灰色数字说明对方隐私设置不允许跳转，可复制 TGID 用 /check 查');
 	return lines.join('\n');
 }
 
@@ -12233,8 +12242,8 @@ async function buildBanlistCheckResponse(tgidToCheck, options = {}) {
 			const entry = localCheck.entry;
 			const reason = translateBlacklistReason(entry?.reason);
 			const operator = await translateBlacklistOperator(entry?.by);
-			// 主人要看北京时间，不再让 AI 换算：ISO / 秒 / 毫秒一律过 formatBeijingTime。
-			const addedAt = formatBeijingTime(entry?.at);
+			// 主人要看北京时间，不再让 AI 换算：ISO / 秒 / 毫秒一律过 formatBeijingDateTime。
+			const addedAt = formatBeijingDateTime(entry?.at);
 			const noteText = String(entry?.note || '').trim();
 			localLines.push('状态　　' + (isGlobalSbanEntry(entry)
 				? '🚫 第一主人 /sban 全群封禁（全群生效）'
@@ -12264,7 +12273,7 @@ async function buildBanlistCheckResponse(tgidToCheck, options = {}) {
 				const title = String(ban.chatTitle || '').trim();
 				const groupLabel = (title ? '<b>' + escapeHtml(title) + '</b> ' : '') + '<code>' + escapeHtml(ban.chatId) + '</code>';
 				groupBanLines.push('封禁群　' + groupLabel + '（' + (ban.independent ? '独立群' : '全局群') + '）');
-				groupBanLines.push('封禁时间　' + escapeHtml(formatBeijingTime(ban.at) || '未知'));
+				groupBanLines.push('封禁时间　' + escapeHtml(formatBeijingDateTime(ban.at) || '未知'));
 				groupBanLines.push('封禁时长　永久（未设置到期时间）');
 				groupBanLines.push('封禁方式　' + escapeHtml(formatGroupBanReason(ban.reason)));
 				if (ban.note) groupBanLines.push('执行原因　' + escapeHtml(String(ban.note)));
@@ -12403,14 +12412,18 @@ async function buildBanlistCheckResponse(tgidToCheck, options = {}) {
 	};
 }
 
-// GKY 返回的时间形如「2026-07-27T08:23:43 [UTC+08:00]」，整理成「2026-07-27 08:23:43（UTC+8）」。
+// GKY 返回的时间形如「2026-07-27T08:23:43 [UTC+08:00]」，统一换算成北京时间精准显示。
 // 认不出的格式原样返回 —— GKY 是第三方站点，格式变了宁可显示原样也不能显示错。
 function formatGkyRecordedDate(raw) {
 	const s = String(raw || '').trim();
 	const m = s.match(/^(\d{4}-\d{2}-\d{2})[T\s](\d{2}:\d{2}(?::\d{2})?)\s*\[?UTC\s*([+-])(\d{1,2})(?::?(\d{2}))?\]?$/i);
 	if (!m) return s;
-	const minutes = m[5] && m[5] !== '00' ? ':' + m[5] : '';
-	return m[1] + ' ' + m[2] + '（UTC' + m[3] + Number(m[4]) + minutes + '）';
+	const hh = String(m[4]).padStart(2, '0');
+	const mm = String(m[5] || '00').padStart(2, '0');
+	const clock = m[2].length === 5 ? m[2] + ':00' : m[2];
+	const parsed = Date.parse(m[1] + 'T' + clock + m[3] + hh + ':' + mm);
+	if (!Number.isFinite(parsed)) return s;
+	return formatBeijingPreciseTime(parsed) + '（北京时间）';
 }
 
 const BOT_MODERATION_LOG_LABELS = {
@@ -15538,7 +15551,7 @@ async function renderKillerBlacklistLines(env, userId) {
 			lines.push('加黑方式　' + translateBlacklistReason(entry.reason));
 			if (entry.note) lines.push('执行原因　' + escapeHtml(entry.note));
 			lines.push('操作人　　' + (entry.by ? '<code>' + escapeHtml(entry.by) + '</code>' : '未知'));
-			lines.push('加黑时间　' + escapeHtml(formatBeijingTime(entry.at)));
+			lines.push('加黑时间　' + escapeHtml(formatBeijingDateTime(entry.at)));
 		}
 	} catch (error) {
 		lines.push('状态　　❌ 查询失败（' + escapeHtml(toChineseErrorText(error?.message || '未知错误')) + '）');
@@ -21144,7 +21157,7 @@ async function notifyOwnerBlacklistIntercept(targetUser, chat, action, blacklist
 	const reason = entry?.autoCaseId ? '本群广告自动检测' : translateBlacklistReason(entry?.reason);
 	const operator = await translateBlacklistOperator(entry?.by);
 	// 加黑时间统一按北京时间渲染（ISO / 秒 / 毫秒都吃）。
-	const addedAt = escapeHtml(formatBeijingTime(entry?.at));
+	const addedAt = escapeHtml(formatBeijingDateTime(entry?.at));
 
 	const lines = [
 		`🚫 <b>黑名单自动拦截</b>`,
@@ -21209,7 +21222,7 @@ async function notifyOwnerBlacklistAppeal(fromUser, blacklistInfo, kind = 'appea
 	const reason = translateBlacklistReason(entry?.reason);
 	const operator = await translateBlacklistOperator(entry?.by);
 	// 加黑时间统一按北京时间渲染（ISO / 秒 / 毫秒都吃）。
-	const addedAt = escapeHtml(formatBeijingTime(entry?.at));
+	const addedAt = escapeHtml(formatBeijingDateTime(entry?.at));
 	const isStart = kind === 'start';
 
 	const originLine = origin
@@ -21379,7 +21392,7 @@ function buildAdVoteMessageText(state) {
 		'',
 		'<b>被举报人:</b> ' + target + ' <code>' + escapeHtml(state.targetUserId) + '</code>',
 		'<b>发起人:</b> ' + creator,
-		'<b>截止时间:</b> <code>' + escapeHtml(formatBeijingTimeFromSeconds(state.deadlineAt)) + '</code>',
+		'<b>截止时间:</b> <code>' + escapeHtml(formatBeijingTimeFromSeconds(state.deadlineAt)) + '</code>（北京时间）',
 	];
 	if (state.messagePreview) lines.push('<b>被举报内容:</b> <tg-spoiler>' + escapeHtml(String(state.messagePreview).slice(0, 180)) + '</tg-spoiler>');
 	if (state.reason) lines.push('<b>举报原因:</b> ' + escapeHtml(state.reason));
@@ -21921,7 +21934,7 @@ async function notifyOwnerAdVoteClosed(state) {
 		'👤 发起人:' + formatAdVoteUser(state.creatorUserSnapshot, state.creatorUserId)
 			+ '（' + escapeHtml(state.initiatorRole || '未知身份') + '）',
 		'📍 来源群:' + sourceGroup,
-		'⏰ 截止时间:<code>' + escapeHtml(formatBeijingTimeFromSeconds(state.deadlineAt)) + '</code>',
+		'⏰ 截止时间:<code>' + escapeHtml(formatBeijingTimeFromSeconds(state.deadlineAt)) + '</code>（北京时间）',
 		'📊 最终票数:赞成 ' + state.approvers.length + ' / 反对 ' + state.rejecters.length,
 		'✅ 赞成人:' + formatAdVoteVoters(state.approvers),
 		'❎ 反对人:' + formatAdVoteVoters(state.rejecters),
@@ -26310,6 +26323,34 @@ function formatBeijingTime(value) {
 	const z = (n) => String(n).padStart(2, '0');
 	return d.getUTCFullYear() + '-' + z(d.getUTCMonth() + 1) + '-' + z(d.getUTCDate())
 		+ ' ' + z(d.getUTCHours()) + ':' + z(d.getUTCMinutes());
+}
+
+// 精准北京时间（含秒）：证据时间、通知、报告统一使用；存储仍保持 UTC/Unix 不变。
+function formatBeijingPreciseTime(value) {
+	if (value === null || value === undefined || value === '') return '未记录';
+	let ms;
+	if (typeof value === 'number') {
+		ms = value < 1e12 ? value * 1000 : value;
+	} else {
+		const raw = String(value).trim();
+		if (/^\d+(?:\.\d+)?$/.test(raw)) {
+			const n = Number(raw);
+			ms = n < 1e12 ? n * 1000 : n;
+		} else {
+			const parsed = Date.parse(raw);
+			if (!Number.isFinite(parsed)) return raw;
+			ms = parsed;
+		}
+	}
+	const d = new Date(ms + 8 * 3600 * 1000);
+	const z = (n) => String(n).padStart(2, '0');
+	return d.getUTCFullYear() + '-' + z(d.getUTCMonth() + 1) + '-' + z(d.getUTCDate())
+		+ ' ' + z(d.getUTCHours()) + ':' + z(d.getUTCMinutes()) + ':' + z(d.getUTCSeconds());
+}
+
+function formatBeijingDateTime(value) {
+	const out = formatBeijingPreciseTime(value);
+	return /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(out) ? out + '（北京时间）' : out;
 }
 
 // 读入群 / 退群 / 申请记录（表 stat_member_events 由第2批创建）。
@@ -40149,10 +40190,10 @@ function adDryRunReportCsv(records) {
 		if(/^[\s]*[=+\-@]/.test(text))text="'"+text;
 		return '"'+text.replace(/"/g,'""')+'"';
 	};
-	const lines=[['流水','用户TGID','群ID','原消息ID','原发送时间','人工判定','判定人','广告/正常素材位置','模型参考','采集完整','处理状态','删除结果','学习完成','学习/处理错误','昵称','用户名','简介','正文','头像ID','图片ID','逐群结果']];
+	const lines=[['流水','用户TGID','群ID','原消息ID','原发送时间（北京时间）','人工判定','判定人','广告/正常素材位置','模型参考','采集完整','处理状态','删除结果','学习完成','学习/处理错误','昵称','用户名','简介','正文','头像ID','图片ID','逐群结果']];
 	for(const record of records){
 		const e=record.evaluation||{},s={...(e.payload||{}),...(e.snapshot||{})},c=record.result||{};
-		lines.push([record.id,record.userId,record.chatId,s.dryRunMessageId,record.messageDate,record.decision,record.decisionBy,
+		lines.push([record.id,record.userId,record.chatId,s.dryRunMessageId,record.messageDate?formatBeijingPreciseTime(record.messageDate):'',record.decision,record.decisionBy,
 			JSON.stringify(record.positions),e.modelVerdict,e.globalDrill?.complete===true?'是':'否',c.status,c.delete_state,
 			record.learningDone?'是':'否',[record.learningError,c.error].filter(Boolean).join('；'),s.name,s.username,s.bio,s.text,s.avatarId,s.imageId,JSON.stringify(record.targets)]);
 	}
@@ -40209,7 +40250,7 @@ async function runAdDryRunReportJob(env,sessionId) {
 			const targets=(await env.DB.prepare('SELECT status,COUNT(*) AS n FROM ad_dryrun_close_bans WHERE session_id=? GROUP BY status').bind(id).all()).results||[];
 			const origin=adDryRunOrigin(env,'',{web_origin:state.web_origin});
 			const reportUrl=origin?origin+'/admin/dryrun/'+id:'';
-			const text='🧪 <b>全局演练'+(state.report_final?'最终':'阶段')+'完整结果 #'+id+' · v'+state.report_version+'</b>\n'+escapeHtml(state.opened_at)+' → '+escapeHtml(state.closed_at)
+			const text='🧪 <b>全局演练'+(state.report_final?'最终':'阶段')+'完整结果 #'+id+' · v'+state.report_version+'</b>\n'+escapeHtml(formatBeijingDateTime(state.opened_at))+' → '+escapeHtml(formatBeijingDateTime(state.closed_at))
 				+'\n'+Number(counts.total||0)+' 条现场，'+Number(counts.users||0)+' 位用户，'+Number(counts.groups||0)+' 个来源群。'
 				+'\n第一主人判定：广告 '+Number(counts.ads||0)+'；正常 '+Number(counts.normal||0)+'；未判定 '+Number(counts.unjudged||0)+'。'
 				+'\n处理完成 '+Number(counts.done||0)+'；合法跳过/未判定归档 '+Number(counts.skipped||0)+'；失败 '+Number(counts.failed||0)+'。'
@@ -46028,7 +46069,7 @@ async function evaluateAdSuspect(env, input, options = {}) {
 		if (profileOkUntil > 0) {
 			profileResult.reasons = profileResult.reasons.concat([
 				'（资料临时放行中，资料分 ' + profileResult.score + ' 不计入 —— '
-				+ '复判确认这份资料不构成广告，放行至 ' + new Date(profileOkUntil * 1000).toISOString().slice(0, 16).replace('T', ' ')
+				+ '复判确认这份资料不构成广告，放行至 ' + formatBeijingDateTime(profileOkUntil * 1000)
 				+ '；正文与引用照常判定）'
 			]);
 			profileResult.rawScore = profileResult.rawScore ?? profileResult.score;
@@ -46845,7 +46886,7 @@ async function handleAdBodyTraceCallback(callbackQuery, env) {
 		'群：' + (trace.chatTitle
 			? escapeHtml(String(trace.chatTitle)) + '（<code>' + escapeHtml(String(trace.chat)) + '</code>）'
 			: '<code>' + escapeHtml(String(trace.chat)) + '</code>'),
-		trace.at ? '判定时间：' + new Date(Number(trace.at) * 1000).toISOString().replace('T', ' ').slice(0, 19) + ' UTC' : '',
+		trace.at ? '判定时间：' + formatBeijingDateTime(Number(trace.at) * 1000) : '',
 		'判定层：' + escapeHtml(String(layerLabel)) + (scoreLine ? '　' + escapeHtml(scoreLine) : ''),
 		profileBits.length ? '资料：' + profileBits.join('　') : '',
 		'',
@@ -48341,7 +48382,7 @@ async function isIndependentGroupCurrent(env,chatId) {
 
 // 回执里给结论落款用的时间行（私聊通知已经过了发送时刻，落款要重新取）。
 function nowStampLine() {
-	return new Date().toLocaleString('zh-CN', { hour12: false });
+	return formatBeijingDateTime(Date.now());
 }
 // ===== 定罪即学习：把这次定罪的特征学进判据库 =====
 //
@@ -51219,8 +51260,8 @@ function renderTgidTraceRow(source, row) {
 	for (const [field,label] of Object.entries(labels)) {
 		if (row[field] === undefined || row[field] === null || row[field] === '') continue;
 		let value = row[field];
-		if (['created_at','at','first_seen','last_seen','bio_checked_at'].includes(field) && typeof value === 'number' && value > 0) {
-			value = new Date(value > 1e12 ? value : value * 1000).toISOString();
+		if (['created_at','at','first_seen','last_seen','opened_at','closed_at','bio_checked_at'].includes(field)) {
+			value = formatBeijingDateTime(value);
 		}
 		lines.push(label + '：' + escapeHtml(String(value)));
 	}
@@ -51492,12 +51533,12 @@ async function handleAdUserCommandLegacy(env, chatId, ownerId, arg) {
 		const evidences = arr.filter((r) => !String(r).startsWith('处置方式：')
 			&& !String(r).startsWith('操作人') && !String(r).startsWith('原因说明：'));
 		const when = Number(row.created_at)
-			? new Date(Number(row.created_at) * 1000).toISOString().replace('T', ' ').slice(0, 19) : '未知';
+			? formatBeijingPreciseTime(Number(row.created_at) * 1000) : '未知';
 		// expires_at = 0 表示这条已经 /ignore 复核过（回滚），行留着占序号 —— 照样列出并标注。
 		const reviewed = Number(row.expires_at) === 0;
 
 		lines.push('━━━━━━━━━━━━━━');
-		lines.push('🕐 <b>' + when + '</b> UTC　得分 <b>' + Number(row.score || 0) + '</b>'
+		lines.push('🕐 <b>' + when + '</b>（北京时间）　得分 <b>' + Number(row.score || 0) + '</b>'
 			+ (reviewed ? '　（已复核 /ignore）' : ''));
 		// 【主人要的三件事】如何被封 / 封禁原因 / 谁操作的 —— 全部顶在最前面。
 		if (snapshot.name || snapshot.username) {
@@ -51538,11 +51579,11 @@ async function handleAdPendingCommand(env, chatId, ownerId, arg) {
 	const lines = ['<b>📋 已处罚记录</b>', '共 <b>' + result.total + '</b> 条，显示 ' + result.rows.length + ' 条（最新在前）', ''];
 	for (const row of result.rows) {
 		const snap = row.snapshot || {};
-		const when = row.createdAt ? new Date(row.createdAt * 1000).toISOString().replace('T', ' ').slice(0, 19) : '未知';
+		const when = row.createdAt ? formatBeijingPreciseTime(row.createdAt) : '未知';
 		lines.push('<b>#' + row.seq + '</b>　<code>' + escapeHtml(row.userId) + '</code>　得分 ' + row.score);
 		if (snap.name) lines.push('　名称：' + escapeHtml(String(snap.name).slice(0, 60)));
 		if (snap.text) lines.push('　消息：' + escapeHtml(String(snap.text).slice(0, 60)));
-		lines.push('　时间：' + when + ' UTC');
+		lines.push('　时间：' + when + '（北京时间）');
 	}
 	lines.push('');
 	lines.push('判定正确：无需任何操作（指纹与 AI 样本已自动学入）');
@@ -53114,10 +53155,10 @@ async function buildAdStatsText(env, chatId, ctx = null) {
 			for (const row of joinRows) {
 				let joinReasons = [];
 				try { joinReasons = JSON.parse(String(row.reasons || '[]')); } catch (_) {}
-				const when = new Date((Number(row.created_at) || 0) * 1000).toISOString().slice(5, 16).replace('T', ' ');
+				const when = formatBeijingPreciseTime((Number(row.created_at) || 0) * 1000).slice(5, 19);
 				const verdictLabel = String(row.verdict) === 'ban' ? '处置'
 					: (String(row.verdict) === 'observe' ? '历史记录' : '正常');
-				lines.push('· #' + row.id + ' ' + when + '　user=' + escapeHtml(String(row.user_id))
+				lines.push('· #' + row.id + ' ' + when + '（北京时间）　user=' + escapeHtml(String(row.user_id))
 					+ '　' + (Number(row.score) || 0) + '/' + (Number(row.threshold) || 0) + '　' + verdictLabel);
 				if (joinReasons.length && String(row.verdict) !== 'pass') {
 					lines.push('　依据：' + escapeHtml(String(joinReasons[0]).slice(0, 60)));
@@ -53146,8 +53187,8 @@ async function buildAdStatsText(env, chatId, ctx = null) {
 				let reasons = [];
 				const mark = Number(row.fp) === 1 ? '　<b>❌误报</b>' : (Number(row.done) === 1 ? '　<b>✅已封</b>' : '　🧪已记录');
 				try { reasons = JSON.parse(String(row.reasons || '[]')); } catch (_) {}
-				const when = new Date((Number(row.created_at) || 0) * 1000).toISOString().slice(5, 16).replace('T', ' ');
-				lines.push('· #' + row.id + ' ' + when + '　user=' + escapeHtml(String(row.user_id))
+				const when = formatBeijingPreciseTime((Number(row.created_at) || 0) * 1000).slice(5, 19);
+				lines.push('· #' + row.id + ' ' + when + '（北京时间）　user=' + escapeHtml(String(row.user_id))
 					+ '　' + (Number(row.score) || 0) + '/' + (Number(row.threshold) || 0)
 					+ '　' + escapeHtml(AD_LAYER_LABELS[String(row.layer)] || String(row.layer)) + mark);
 				if (reasons.length) lines.push('　依据：' + escapeHtml(String(reasons[0]).slice(0, 60)));
@@ -55630,7 +55671,12 @@ function renderAdJoinOwnerNotice(data,row,groupResult){
 	const e=data.evaluation||{},s=e.snapshot||{},p=e.payload||{},r=data.receipt||{},d=r.decline||{},v=r.verification||{};
 	const pendingMute=r.mode==='mute'&&v.notInGroup===true;
 	const value=x=>escapeHtml(String(x??'未取得'));
-	const time=x=>Number(x)>0?new Date(Number(x)).toISOString().replace('T',' ').replace('Z',' UTC'):'未提供';
+	const time=x=>{
+		if (x === null || x === undefined || x === '') return '未提供';
+		if (typeof x === 'number' && x <= 0) return '未提供';
+		const out=formatBeijingDateTime(x);
+		return out==='未记录'?'未提供':out;
+	};
 	const userName=[data.user.first_name,data.user.last_name].filter(Boolean).join(' ')||s.name||'未提供';
 	// 任意嵌套结构压成一行：数组只报条数与前 3 项，对象展开成 k=v。
 	// 空数组 / 空对象返回空串 —— 否则会出现「未完成检查　0 项；0 项」这种纯噪音。
@@ -55691,7 +55737,7 @@ function renderAdJoinOwnerNotice(data,row,groupResult){
 	if(e.blacklistEntry){
 		const b=e.blacklistEntry;
 		lines.push('已有名单　'+value(String(b.reason||'未提供'))
-			+(b.at||b.by?'（'+[b.at?String(b.at):'',b.by?'操作人 '+String(b.by):''].filter(Boolean).join('，')+'）':''));
+			+(b.at||b.by?'（'+[b.at?formatBeijingDateTime(b.at):'',b.by?'操作人 '+String(b.by):''].filter(Boolean).join('，')+'）':''));
 	}
 	// 采集覆盖是「按位置」的完整度表（profile / nickname / bio / avatar / badge / image / emoji…），
 	// 每项自身又是一个小对象。整份展开会变成一行上千字符（实测 1,200+），
