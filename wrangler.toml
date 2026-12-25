@@ -5,6 +5,10 @@ compatibility_date = "2026-05-19"
 compatibility_flags = ["nodejs_als"]
 keep_vars = true
 
+# 自助解封回执的联系主群：原 -1002212563246 已失效，改指向第一主群「杀神专用黑名」。
+[vars]
+SELF_UNBAN_CONTACT_GROUP = "-1003989877895"
+
 # D1 数据库（唯一存储后端，必须绑定；表结构由代码自动建立）
 [[d1_databases]]
 binding = "DB"								# D1 绑定名默认不可修改
