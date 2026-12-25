@@ -5,9 +5,12 @@ compatibility_date = "2026-05-19"
 compatibility_flags = ["nodejs_als"]
 keep_vars = true
 
-# 自助解封回执的联系主群：原 -1002212563246 已失效，改指向第一主群「杀神专用黑名」。
+# 自助解封回执的联系入口：直接指向机器人主人的双向机器人。
+# 旧字段 SELF_UNBAN_CONTACT_GROUP 已废弃，留空仅用于清理历史配置。
 [vars]
-SELF_UNBAN_CONTACT_GROUP = "-1003989877895"
+SELF_UNBAN_CONTACT_URL = "https://t.me/lhtc044_bot"
+SELF_UNBAN_CONTACT_BUTTON_TEXT = "💬 点击联系机器人主人"
+SELF_UNBAN_CONTACT_GROUP = ""
 
 # D1 数据库（唯一存储后端，必须绑定；表结构由代码自动建立）
 [[d1_databases]]

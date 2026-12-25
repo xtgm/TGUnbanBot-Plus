@@ -59,36 +59,36 @@ const DEFAULT_SELF_UNBAN_PROMPT = `🤖 <b>亲爱的 {userId}</b>，我是 <b>�
 
 // 4) 用户输入正确确认句、解封请求被同意时回复的提示。
 //    本项目解封走全群、封禁也走全群，bot 无法知道用户原本在哪个群被封，
-//    因此不再说"返回某个群"，而是告知"全部群组限制已解除"，并把主群定位为【联系管理员的入口】。
+//    因此不再说"返回某个群"，而是告知"全部群组限制已解除"，并引导用户点击按钮
+//    联系机器人主人（双向机器人）。
 //    占位符：
 //      {groupcount} → 配置群组数量（GROUP_IDS.length）
-//      {groupname}  → 联系主群名称（纯文本，按钮上会再显示一次，正文一般不用）
-//      {username}   → 兼容旧配置：等价于 {groupname}，老的自定义文案不会失效
-//    主群链接以 Telegram 内联按钮呈现（按钮文字 = 💬 + 群名），拿不到链接时按钮不出现并自动换用
-//    DEFAULT_SELF_UNBAN_APPROVED_NOLINK，避免出现"点击一个点不动的东西"。
+//      {groupname} / {username} / {groupid} → 联系入口（机器人主人/@username），兼容旧自定义文案
 //    环境变量名：SELF_UNBAN_APPROVED
 const DEFAULT_SELF_UNBAN_APPROVED = `✅ 已同意给予解封
 
 📋 解封范围：全部 {groupcount} 个配置群组
    您的封禁与禁言限制已全部解除，现在可以正常发言。
 
-💬 如有疑问，可点击下方按钮前往主群联系管理员。
+💬 如有疑问，请直接点击此按钮联系机器人主人。
 
 ⚠️ 请注意：解封后请遵守群规，避免再次被封禁。`;
 
-// 4.1) 拿不到主群链接时使用的降级文案（不含"点击下方按钮"字样，也不会附带按钮）。
+// 4.1) 拿不到联系链接时使用的降级文案（不含"点击此按钮"字样，也不会附带按钮）。
 //    环境变量名：SELF_UNBAN_APPROVED_NOLINK
 const DEFAULT_SELF_UNBAN_APPROVED_NOLINK = `✅ 已同意给予解封
 
 📋 解封范围：全部 {groupcount} 个配置群组
    您的封禁与禁言限制已全部解除，现在可以正常发言。
 
-💬 如有疑问，请前往主群联系管理员。
+💬 如有疑问，请通过 @lhtc044_bot 联系机器人主人。
 
 ⚠️ 请注意：解封后请遵守群规，避免再次被封禁。`;
 
-// 4.2) 主群联系入口按钮的文字前缀（emoji）。按钮完整文字 = 该前缀 + 群名。
-const SELF_UNBAN_CONTACT_BUTTON_PREFIX = '💬 ';
+// 4.2) 自助解封回执的联系入口：默认直接联系机器人主人的双向机器人。
+//    可用环境变量 SELF_UNBAN_CONTACT_URL / SELF_UNBAN_CONTACT_BUTTON_TEXT 覆盖。
+const DEFAULT_SELF_UNBAN_CONTACT_URL = 'https://t.me/lhtc044_bot';
+const DEFAULT_SELF_UNBAN_CONTACT_BUTTON_TEXT = '💬 点击联系机器人主人';
 
 // 5) /blacklist 命令单次最多展示多少条（按时间倒序，最新在前）。
 //    环境变量名：BLACKLIST_PAGE_LIMIT （要求是正整数）
@@ -199,16 +199,6 @@ const MSG_CACHE_RETENTION_DAYS = 7;
 // 50000 行 × 约 300 字节 ≈ 15 MB，D1 付费层可忽略。
 const MSG_CACHE_HARD_LIMIT = 50000;
 
-// 11) 自助解封成功后，"联系管理员"按钮指向哪个群（主群 = 回家的入口）。
-//    留空 → 用 GROUP_IDS[0]（主群），与原行为一致。
-//    填了就直接用（2026-09-26 方案 A）：联系群只用来生成那颗按钮的链接，不参与封禁/检测/鉴权，
-//    因此【不要求它在 GROUP_ID 里】，可指向一个独立的主群。只做群 ID 格式校验（负整数），
-//    格式非法才回落主群并打日志。bot 需在该群里才取得到群名/邀请链接
-//    （公开群用 t.me/username 免权限；私密群需 bot 为带「邀请用户」权限的管理员），
-//    取不到时按钮自动降级为无链接文案，不会出现点不动的假链接。
-//    环境变量名：SELF_UNBAN_CONTACT_GROUP
-const DEFAULT_SELF_UNBAN_CONTACT_GROUP = '';
-
 // =============================================================================
 // =结束= 普通使用者一般无需修改下方任何内容
 // =============================================================================
@@ -279,7 +269,8 @@ function createRuntimeState() {
 		SELF_UNBAN_PROMPT: undefined,
 		SELF_UNBAN_APPROVED: undefined,
 		SELF_UNBAN_APPROVED_NOLINK: undefined,
-		SELF_UNBAN_CONTACT_GROUP: undefined,
+		SELF_UNBAN_CONTACT_URL: undefined,
+		SELF_UNBAN_CONTACT_BUTTON_TEXT: undefined,
 		BLACKLIST_PAGE_LIMIT: undefined,
 		BLACKLIST_REASON_LABELS: undefined,
 		GKY_BANLIST_ENDPOINT: undefined,
@@ -403,7 +394,8 @@ function applyRuntimeConfig(config) {
 	runtime().SELF_UNBAN_PROMPT = config.SELF_UNBAN_PROMPT;
 	runtime().SELF_UNBAN_APPROVED = config.SELF_UNBAN_APPROVED;
 	runtime().SELF_UNBAN_APPROVED_NOLINK = config.SELF_UNBAN_APPROVED_NOLINK;
-	runtime().SELF_UNBAN_CONTACT_GROUP = config.SELF_UNBAN_CONTACT_GROUP;
+	runtime().SELF_UNBAN_CONTACT_URL = config.SELF_UNBAN_CONTACT_URL;
+	runtime().SELF_UNBAN_CONTACT_BUTTON_TEXT = config.SELF_UNBAN_CONTACT_BUTTON_TEXT;
 	runtime().BLACKLIST_PAGE_LIMIT = config.BLACKLIST_PAGE_LIMIT;
 	runtime().BLACKLIST_REASON_LABELS = config.BLACKLIST_REASON_LABELS;
 	runtime().GKY_BANLIST_ENDPOINT = config.GKY_BANLIST_ENDPOINT;
@@ -950,20 +942,11 @@ function loadRequiredConfig(env) {
 	const selfUnbanPrompt = pickStr(env.SELF_UNBAN_PROMPT, DEFAULT_SELF_UNBAN_PROMPT);
 	const selfUnbanApproved = pickStr(env.SELF_UNBAN_APPROVED, DEFAULT_SELF_UNBAN_APPROVED);
 	const selfUnbanApprovedNoLink = pickStr(env.SELF_UNBAN_APPROVED_NOLINK, DEFAULT_SELF_UNBAN_APPROVED_NOLINK);
-	// 联系主群：留空用 GROUP_IDS[0]。填了就直接用（方案 A）——联系群只用来生成自助解封回执里
-	// 的「联系管理员」按钮链接，不参与封禁/检测/鉴权，因此不要求它在 GROUP_ID 里，可指向独立主群。
-	// 只做群 ID 格式校验（负整数）；格式非法才回落主群并打日志。取不到群名/链接时按钮降级为无链接文案。
-	let selfUnbanContactGroup = uniqueGroupIds[0];
-	const rawContactGroup = pickStr(env.SELF_UNBAN_CONTACT_GROUP, DEFAULT_SELF_UNBAN_CONTACT_GROUP).trim();
-	if (rawContactGroup) {
-		if (/^-\d+$/.test(rawContactGroup)) {
-			selfUnbanContactGroup = rawContactGroup;
-		} else {
-			console.error(
-				`SELF_UNBAN_CONTACT_GROUP=${rawContactGroup} 不是合法的群 ID（应为负整数，如 -100...），已回落主群 ${uniqueGroupIds[0]}`
-			);
-		}
-	}
+	// 自助解封回执联系入口：默认指向机器人主人的双向机器人，可用环境变量覆盖。
+	const selfUnbanContactUrl = pickStr(env.SELF_UNBAN_CONTACT_URL, DEFAULT_SELF_UNBAN_CONTACT_URL).trim()
+		|| DEFAULT_SELF_UNBAN_CONTACT_URL;
+	const selfUnbanContactButtonText = pickStr(env.SELF_UNBAN_CONTACT_BUTTON_TEXT, DEFAULT_SELF_UNBAN_CONTACT_BUTTON_TEXT).trim()
+		|| DEFAULT_SELF_UNBAN_CONTACT_BUTTON_TEXT;
 
 	let blacklistPageLimit = DEFAULT_BLACKLIST_PAGE_LIMIT;
 	if (env.BLACKLIST_PAGE_LIMIT !== undefined && env.BLACKLIST_PAGE_LIMIT !== null && String(env.BLACKLIST_PAGE_LIMIT).trim() !== '') {
@@ -1026,7 +1009,8 @@ function loadRequiredConfig(env) {
 		SELF_UNBAN_PROMPT: selfUnbanPrompt,
 		SELF_UNBAN_APPROVED: selfUnbanApproved,
 		SELF_UNBAN_APPROVED_NOLINK: selfUnbanApprovedNoLink,
-		SELF_UNBAN_CONTACT_GROUP: selfUnbanContactGroup,
+		SELF_UNBAN_CONTACT_URL: selfUnbanContactUrl,
+		SELF_UNBAN_CONTACT_BUTTON_TEXT: selfUnbanContactButtonText,
 		BLACKLIST_PAGE_LIMIT: blacklistPageLimit,
 		BLACKLIST_REASON_LABELS: blacklistReasonLabels,
 		GKY_BANLIST_ENDPOINT: gkyEndpoint,
@@ -16199,8 +16183,8 @@ async function startAdDryRunSession(env, at, legacy = false, requestUrl = '', kn
 }
 
 function globalDryRunScopeGroupIds() {
-	return [...new Set([...runtime().GROUP_IDS, ...runtime().KILLER_MODE_GROUPS, ...runtime().STAT_SEARCH_GROUPS, ...runtime().PROFILE_LOOKUP_GROUPS,
-		String(runtime().SELF_UNBAN_CONTACT_GROUP || '')].map((id) => String(id || '').trim()).filter((id) => /^-\d+$/.test(id) && !isIndependentGroup(id)))];
+	return [...new Set([...runtime().GROUP_IDS, ...runtime().KILLER_MODE_GROUPS, ...runtime().STAT_SEARCH_GROUPS, ...runtime().PROFILE_LOOKUP_GROUPS]
+		.map((id) => String(id || '').trim()).filter((id) => /^-\d+$/.test(id) && !isIndependentGroup(id)))];
 }
 
 function isGlobalDryRunScopeGroup(chatId) {
@@ -25464,34 +25448,28 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 	}
 }
 
-// 构造自助解封成功回执：文案 + 主群联系入口按钮。
-// 主群（SELF_UNBAN_CONTACT_GROUP，默认 GROUP_IDS[0]）在本项目里是"回家的入口" ——
+// 构造自助解封成功回执：文案 + 机器人主人联系入口按钮。
 // 解封走全群、封禁也走全群，bot 无法知道用户原本在哪个群被封，所以不说"返回某个群"，
-// 而是告知"全部群组限制已解除"，并给一个能联系到管理员的主群按钮。
-// 拿不到群链接时使用降级文案（无"点击下方按钮"字样）且不附按钮，绝不出现点不动的假链接。
+// 而是告知"全部群组限制已解除"，并给一个能联系到机器人主人的按钮。
+// 联系入口固定为双向机器人（默认 https://t.me/lhtc044_bot），不再依赖群信息/getChat，
+// 避免私密群无链接时按钮消失或产生 chat not found warn。
 async function buildSelfUnbanApprovedReply() {
-	const contactGroupId = runtime().SELF_UNBAN_CONTACT_GROUP || runtime().GROUP_ID;
-	let title = '';
-	let link = '';
-	try {
-		const info = await getChatInfoFromId(contactGroupId);
-		title = String(info?.title || '').trim();
-		link = String(info?.link || '').trim();
-	} catch (error) {
-		console.error('[自助解封] 获取联系主群信息失败:', error?.message || error);
-	}
 	const groupCount = Array.isArray(runtime().GROUP_IDS) ? runtime().GROUP_IDS.length : 0;
-	const clickable = Boolean(link && title);
+	const rawUrl = String(runtime().SELF_UNBAN_CONTACT_URL || DEFAULT_SELF_UNBAN_CONTACT_URL).trim();
+	const link = /^https:\/\/[^\s]+$/i.test(rawUrl) ? rawUrl : DEFAULT_SELF_UNBAN_CONTACT_URL;
+	const buttonText = String(runtime().SELF_UNBAN_CONTACT_BUTTON_TEXT || DEFAULT_SELF_UNBAN_CONTACT_BUTTON_TEXT).trim()
+		|| DEFAULT_SELF_UNBAN_CONTACT_BUTTON_TEXT;
+	const match = link.match(/^https:\/\/t\.me\/([A-Za-z0-9_]+)/i);
+	const contactName = '@' + (match?.[1] || 'lhtc044_bot');
+	const clickable = Boolean(link);
 	const template = clickable ? runtime().SELF_UNBAN_APPROVED : runtime().SELF_UNBAN_APPROVED_NOLINK;
-	const groupName = title || String(contactGroupId);
 	const text = String(template)
 		.replaceAll('{groupcount}', String(groupCount))
-		.replaceAll('{groupname}', groupName)
-		.replaceAll('{groupid}', String(contactGroupId))
-		// 兼容旧自定义文案里的 {username}：等价于 {groupname}，老配置不会失效
-		.replaceAll('{username}', groupName);
+		.replaceAll('{groupname}', contactName)
+		.replaceAll('{groupid}', contactName)
+		.replaceAll('{username}', contactName);
 	const replyMarkup = clickable
-		? { inline_keyboard: [[{ text: SELF_UNBAN_CONTACT_BUTTON_PREFIX + groupName, url: link }]] }
+		? { inline_keyboard: [[{ text: buttonText, url: link }]] }
 		: null;
 	return { text, replyMarkup };
 }
