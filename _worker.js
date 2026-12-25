@@ -5411,8 +5411,9 @@ const FED_SYNC_CRON = '*/10 * * * *';
 // 这条 cron 只做两件确定的事：把超时现场重判一次、把已判未封的账本推进一次。
 // 主人口径：可以慢，但不能漏；秒级做不到就一分钟内补上。
 const AD_RESUME_CRON = '* * * * *';
-// 超时现场重判的预算。比同步链的 25 秒短：cron 每分钟一轮，单条不能吃满一轮。
-const AD_RESUME_DETECT_BUDGET_MS = 20000;
+// 超时现场重判的预算。与同步链一致 24 秒（留 6 秒给处置/收尾），避免慢头像/资料卡
+// 检测在 20 秒被误杀后反复入队、重复调模型或漏掉结果。
+const AD_RESUME_DETECT_BUDGET_MS = 24000;
 // 入群链单独预算：webhook 的 60 秒是共享的，图片/头像/模型全串进去会拖死整个群。
 const AD_JOIN_DETECT_BUDGET_MS = 15000;
 // 同一条现场最多重判几次；账本目标最多补试几次。超过即收口，避免无限重试。
@@ -13894,10 +13895,38 @@ async function enqueueAdPendingDetection(env, kind, payload, reason = 'timeout')
 	} catch (error) { console.error('[补判] 入队失败: ' + formatD1SchemaError(error)); return false; }
 }
 
+// 超时补判前先确认这条消息是否已经被原始后台检测处理完：
+// 已封禁/禁言、已进群黑名单或已缓存为广告消息时直接收口，避免 waitUntil 超时后
+// 补判再跑一遍头像/资料卡检测并重复禁言、重复通知、重复烧模型额度。
+async function adPendingMessageAlreadyHandled(env, payload) {
+	const chatId = String(payload?.chat?.id || '');
+	const userId = String(payload?.from?.id || '');
+	const msgId = Number(payload?.message_id) || 0;
+	if (!env?.DB || !chatId || !userId) return false;
+	if (msgId > 0) {
+		try {
+			const raw = await readAdScanState(env, adBodyTraceKey(chatId, msgId), 'null');
+			const trace = raw ? JSON.parse(raw) : null;
+			if (trace && /封禁|禁言/.test(String(trace.action || ''))) return true;
+		} catch (_) { /* 痕迹缺失时继续查黑名单 */ }
+	}
+	try {
+		const row = await env.DB.prepare('SELECT 1 AS ok FROM group_blacklist WHERE chat_id=? AND user_id=? LIMIT 1')
+			.bind(chatId, userId).first();
+		if (row) return true;
+	} catch (_) { /* 群黑名单不可读时不阻断补判 */ }
+	try {
+		const row = await env.DB.prepare('SELECT 1 AS ok FROM moderation_messages WHERE chat_id=? AND mid=? AND is_ad=1 LIMIT 1')
+			.bind(chatId, msgId).first();
+		if (row) return true;
+	} catch (_) { /* 消息缓存不可读时不阻断补判 */ }
+	return false;
+}
+
 async function resumeAdPendingDetections(env, ctx = null) {
 	if (!env?.DB || !await ensureAdPendingDetectionTable(env)) return { checked: 0, resolved: 0 };
 	const now = Math.floor(Date.now() / 1000);
-	// 单轮 5 条并发：每条最慢 20 秒，并发后整轮仍能在一分钟内收口，账本补杀也排得上。
+	// 单轮 5 条并发：每条最慢 24 秒，并发后整轮仍能在一分钟内收口，账本补杀也排得上。
 	const rows = (await retryD1Read(() => env.DB.prepare("SELECT id,kind,payload_json,attempts FROM ad_pending_detections WHERE state='pending' AND next_at<=? ORDER BY next_at LIMIT 5").bind(now).all()))?.results || [];
 	if (!rows.length) return { checked: 0, resolved: 0 };
 	// 消息/入群重放依赖广告检测表就绪；就绪检查只做一次。未就绪时只顺延不扣次数，
@@ -13921,13 +13950,29 @@ async function resumeAdPendingDetections(env, ctx = null) {
 				// screenAdJoinMember 只有 pending / timeout / error 需要重判；clean / cooled /
 				// skipped / whitelisted / dryrun / partial 都是终态。旧实现只认 'banned'，
 				// 把 clean 也重试到上限再 dropped，白烧 3 轮检测和 AI 额度。
-				const verdict = await raceWithTimeout(screenAdJoinMember(env, payload.member || {}, {
-					chatId: String(payload.chatId || ''), chatTitle: payload.chatTitle || '',
-					messageId: payload.messageId || null, source: payload.source || 'chat_member',
-					joinDate: payload.joinDate || 0, joinApprover: payload.joinApprover || null,
-					joinRequest: payload.joinRequest || undefined
-				}), AD_RESUME_DETECT_BUDGET_MS, 'timeout');
-				handled = verdict !== 'pending' && verdict !== 'timeout' && verdict !== 'error';
+				// 原始后台检测可能已在超时后完成入群拦截并写入黑名单：此时直接收口，
+				// 不再重复跑头像/资料卡检测和重复禁言/通知。
+				let joinAlreadyHandled = false;
+				const joinChatId = String(payload?.chatId || '');
+				const joinUserId = String(payload?.member?.id || '');
+				if (joinChatId && joinUserId) {
+					try {
+						const rowBlack = await env.DB.prepare('SELECT 1 AS ok FROM group_blacklist WHERE chat_id=? AND user_id=? LIMIT 1')
+							.bind(joinChatId, joinUserId).first();
+						if (rowBlack) joinAlreadyHandled = true;
+					} catch (_) { /* 黑名单不可读时继续重判 */ }
+				}
+				if (joinAlreadyHandled) {
+					handled = true;
+				} else {
+					const verdict = await raceWithTimeout(screenAdJoinMember(env, payload.member || {}, {
+						chatId: joinChatId, chatTitle: payload.chatTitle || '',
+						messageId: payload.messageId || null, source: payload.source || 'chat_member',
+						joinDate: payload.joinDate || 0, joinApprover: payload.joinApprover || null,
+						joinRequest: payload.joinRequest || undefined
+					}), AD_RESUME_DETECT_BUDGET_MS, 'timeout');
+					handled = verdict !== 'pending' && verdict !== 'timeout' && verdict !== 'error';
+				}
 			} else if (row.kind === 'body') {
 				// 正文 AI 重判：整段现场都在 payload 里，直接重跑同一入口。
 				// 确定性规则命中时直接作为第二证据送入（不再空耗模型额度）；否则重调模型。
@@ -13948,8 +13993,12 @@ async function resumeAdPendingDetections(env, ctx = null) {
 			} else {
 				// detectAdOnMessage 返回 false 只代表「这次没定罪」，不是失败；
 				// 旧实现只认 true 为完成，把干净的现场也重试到上限再 dropped。
-				const verdict = await raceWithTimeout(detectAdOnMessage(payload, env, ctx), AD_RESUME_DETECT_BUDGET_MS, 'timeout');
-				handled = verdict !== 'timeout';
+				if (await adPendingMessageAlreadyHandled(env, payload)) {
+					handled = true;
+				} else {
+					const verdict = await raceWithTimeout(detectAdOnMessage(payload, env, ctx), AD_RESUME_DETECT_BUDGET_MS, 'timeout');
+					handled = verdict !== 'timeout';
+				}
 			}
 		} catch (error) {
 			console.error('[补判] 重放失败 ' + row.id + ': ' + formatD1SchemaError(error));
@@ -16518,6 +16567,17 @@ async function collectGlobalDryRunEvaluation(env, message, prior = null, options
 		capture.allowedMaterials=new Set(pending.slice(cursor,cursor+AD_DRYRUN_CAPTURE_MATERIALS));
 		capture.nextCursor=cursor+AD_DRYRUN_CAPTURE_MATERIALS>=pending.length?0:cursor+AD_DRYRUN_CAPTURE_MATERIALS;
 	}
+	// 资料卡挂载链接与图片/emoji/头像并行解析：链接只依赖昵称/简介/个人频道，
+	// 不依赖视觉结果。以前等完头像 OCR 才串行解析链接（最多再等 8 秒），
+	// 慢头像会把整条消息推过 waitUntil 30 秒窗口，导致头像/资料卡检测被取消或重复重跑。
+	const profileLinkOptions = { forceRefresh: options.refreshProfile === true, metadataOnly: Boolean(joinTextEvaluation),
+		signal: AbortSignal.timeout(joinScreen ? 5000 : 8000) };
+	const skipProfileLinks = Boolean(joinTextEvaluation) && joinTextEvaluation.verdict === 'ban';
+	const profileLinksTask = skipProfileLinks ? null : (
+		(joinScreen || message?.adJoinRequest || profile.personalChat)
+			? resolveAdProfileLinks(env, profile, profileLinkOptions)
+			: resolveAdProfileLinksElevated(env, profile, { ...profileLinkOptions, whitelist, text })
+	).then((links) => ({ ok: true, links })).catch(() => ({ ok: false, links: [] }));
 	// 【2026-11-15 提速】图片、正文 emoji、头像三路视觉识别并行跑：
 	// 原来是串行等待，单条自动检测光这一段就要 8~12 秒（gemma 约 2.6s/张）。
 	const [image, emojiRows, avatarBase] = await Promise.all([
@@ -16558,32 +16618,26 @@ async function collectGlobalDryRunEvaluation(env, message, prior = null, options
 		badgeId: badgeItem?.verifiedAd ? badgeId : '',
 		customEmojiIds: verifiedEmojiIds };
 	let profileLinksFailed = false;
-	// 保留完整纠错键需要的链接标题/简介；文字已确认后不再等待链接的语义识别。
-	// 【2026-11-18 超时兜底】原来只有入群闸（joinScreen）给 5 秒，普通消息这条路
-	// 一个上限都没有：resolveAdProfileLinks 串行跑最多 5 个 handle，每个都是一次
-	// 无超时的 getChat，资料卡挂 5 个慢 handle 就能把这条检测拖到几十秒 ——
-	// webhook 单条 60 秒硬限，撞上就是全群积压。8 秒是整条链的总预算，不是每个 handle。
-	const profileLinkOptions = { forceRefresh: options.refreshProfile === true, metadataOnly: Boolean(joinTextEvaluation),
-		signal: AbortSignal.timeout(joinScreen ? 5000 : 8000) };
 	// 【2026-11-19 秒级处置】闸一/入群文本已经定罪时，不再为「资料链接语义」等 5~8 秒。
 	// 链接只影响流水分数与案底学习，改不了「已经要封」这个结论；先封人，链接让后台
 	// 复核链（内容批次 / 重试）再补，不再卡在热路径上。
-	const skipProfileLinks = Boolean(joinTextEvaluation) && joinTextEvaluation.verdict === 'ban';
 	if (skipProfileLinks) {
 		// 快筛已经取到的链接元数据直接复用：纠错键必须与门前那条路完全一致。
 		evaluationProfile.adLinks = Array.isArray(message?.adJoinRequest?.adProfileLinks)
 			? message.adJoinRequest.adProfileLinks.map(link => ({ ...link })) : [];
-	} else try {
-		evaluationProfile.adLinks = joinScreen || message?.adJoinRequest || profile.personalChat
-			? await resolveAdProfileLinks(env, evaluationProfile, profileLinkOptions)
-			: await resolveAdProfileLinksElevated(env, evaluationProfile, { whitelist, text });
-		// 【2026-11-14】只有「暂时查不到」（429 / 5xx / timeout / 异常）才算待补缺口。
-		// 已删号、私有群、打错的用户名在 resolveAdLink 里已标 lookupTransient=false：
-		// 那是查过之后的确定结论，重试一辈子也是同一个结果；kind=unknown 同理，是
-		// Telegram 认得这个用户名却给不出类型，不是「没查」。这两类以前都会让学习记录
-		// 永远停在 learning_failed（线上 9267172901 的 laicai6681 就是 kind=unknown）。
-		profileLinksFailed = evaluationProfile.adLinks.some(link => link.lookupTransient === true);
-	} catch (_) { profileLinksFailed = true; }
+	} else {
+		const linkResult = await profileLinksTask;
+		if (!linkResult?.ok) profileLinksFailed = true;
+		else {
+			evaluationProfile.adLinks = Array.isArray(linkResult.links) ? linkResult.links : [];
+			// 【2026-11-14】只有「暂时查不到」（429 / 5xx / timeout / 异常）才算待补缺口。
+			// 已删号、私有群、打错的用户名在 resolveAdLink 里已标 lookupTransient=false：
+			// 那是查过之后的确定结论，重试一辈子也是同一个结果；kind=unknown 同理，是
+			// Telegram 认得这个用户名却给不出类型，不是「没查」。这两类以前都会让学习记录
+			// 永远停在 learning_failed（线上 9267172901 的 laicai6681 就是 kind=unknown）。
+			profileLinksFailed = evaluationProfile.adLinks.some(link => link.lookupTransient === true);
+		}
+	}
 	const judgeCollectedContent = async () => {
 	let evaluation = joinTextEvaluation ? JSON.parse(JSON.stringify(joinTextEvaluation)) : await evaluateAdSuspect(env, {
 		profile: evaluationProfile, text, quotedText: getAdQuotedText(message),
@@ -23187,17 +23241,17 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 
 	// detectAdOnMessage 三种返回：true = 已封禁处置（含演练命中，直接收尾）；
 	// 'observe' = 转入观察（继续走后续）；false = 放行。
-	// 【2026-11-15 稳定性】单条消息检测硬超时 25 秒：
+	// 【2026-11-15 稳定性】单条消息检测硬超时 24 秒：
 	// 线上实测一条 4272 字节长消息的处理超过 Telegram 的 60 秒 webhook 超时，worker 被取消、
 	// Telegram 持续重试，同一聊天的后续 update 按序阻塞，积压到 180 条、整个群断流。
 	// 超时按「放行」处理 —— 漏判一条广告远好过整个群十分钟收不到任何消息。
 	// 【2026-11-25 防卡死】超时不再等于放行：
-	//   · 底层 Promise 挂到 waitUntil，让它继续跑 —— 大多数「25 秒差一点」会自己封完；
-	//   · 现场同时入队，每分钟 cron 重判一次，3 次仍无线索才收口。
+	//   · 底层 Promise 挂到 waitUntil，让它继续跑 —— 资料链接与视觉已并行，24 秒足够大多数慢检测完成；
+	//   · 现场同时入队，每分钟 cron 重判一次，5 次仍无线索才收口；已处置的消息补判会直接收口。
 	// 超时期间不写消息缓存：宁可这条不进 /search，也不能把可能的广告标成正常。
 	const adDetection = detectAdOnMessage(message, env, ctx);
 	if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(Promise.resolve(adDetection).catch(() => {}));
-	const adVerdict = await raceWithTimeout(adDetection, 18000, 'deferred');
+	const adVerdict = await raceWithTimeout(adDetection, 24000, 'deferred');
 	// 【灰产地带专线】旧广告链路放行/观察/超时后，再走正文行为级灰产检测；
 	// 命中只在本群删帖+封禁+写本群黑名单，不跨群联动。旧链路已定罪的仍由旧链路收口。
 	if (adVerdict !== true) {
@@ -44263,7 +44317,19 @@ async function handleAdImageMissCallback(callbackQuery, env, { action, userId, c
 // 【退回旧行为的四道闸】与图片那侧一致，任一拦下都与实时化之前完全一致：
 // 没绑 AI（登记照做只是不判）、每日上限 AD_AVATAR_VISION_DAILY 跑满、
 // 连续失败熔断、超尺寸。429 不推熔断不落库。与 cron 轨共用同一个额度池。
+const AD_AVATAR_REALTIME_INFLIGHT = new Map();
 async function judgeAdAvatarRealtime(env, avatarId, profile, options = {}) {
+	const avatarKey = String(avatarId || '');
+	if (!avatarKey) return null;
+	const memoKey = [avatarKey, String(options?.scopeChatId || ''), options?.forceContent === true ? 'force' : 'normal'].join('|');
+	const running = AD_AVATAR_REALTIME_INFLIGHT.get(memoKey);
+	if (running) return running;
+	const task = judgeAdAvatarRealtimeUncached(env, avatarId, profile, options);
+	AD_AVATAR_REALTIME_INFLIGHT.set(memoKey, task);
+	try { return await task; }
+	finally { if (AD_AVATAR_REALTIME_INFLIGHT.get(memoKey) === task) AD_AVATAR_REALTIME_INFLIGHT.delete(memoKey); }
+}
+async function judgeAdAvatarRealtimeUncached(env, avatarId, profile, options = {}) {
 	if (!env?.DB) return null;
 	const key = String(avatarId || '');
 	if (!key) return null;
@@ -49474,7 +49540,7 @@ async function screenAdJoinMember(env, member, options = {}) {
       const joinCollect=collectGlobalDryRunEvaluation(env,inspection,null,{source:options.source||'join',normalDetection:!drill,scopeChatId:chatId,
         refreshProfile:true,config:options.config,whitelist:options.whitelist,reviewPool:'join',profile:profile||undefined});
       if(options.ctx&&typeof options.ctx.waitUntil==='function')options.ctx.waitUntil(Promise.resolve(joinCollect).catch(()=>{}));
-      result=await raceWithTimeout(joinCollect,12000,null);
+      result=await raceWithTimeout(joinCollect,AD_JOIN_DETECT_BUDGET_MS,null);
       if(!result){
         await enqueueAdPendingDetection(env,'join',{chatId:String(chatId||''),chatTitle:options.chatTitle||'',
           messageId:options.messageId||0,source:options.source||'join',joinDate:Number(options.joinDate)||0,
