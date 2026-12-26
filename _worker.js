@@ -16465,18 +16465,25 @@ function applyAdCollectedProfileText(evaluation, profile, text, materialTexts, m
 	const contactHints=[];
 	for(const key of ['name','bio','text']){
 		const source=sources[key];
-		if(adPositionExemptHits(source).length)continue;
-		if(/@[A-Za-z0-9_]{5,32}\b/.test(source)||key==='name'&&String(profile.username||'').length>=5)contactHints.push({position:key,type:'telegram'});
-		const candidates=source.match(/\b[A-Za-z][A-Za-z0-9_]{1,10}\d{5,12}\b/g)||[];
-		if(candidates.some(id=>source.trim()===id||/(?:微信|薇信|微号|[vVwW][xX]|加[微薇vV]|联系)[\s:：号]*[A-Za-z0-9_]+/.test(source)))contactHints.push({position:key,type:'wechat_candidate'});
-		if(/(?:联系|电话|手机|加微|加v).{0,8}[+\d][\d\s-]{8,}/i.test(source))contactHints.push({position:key,type:'phone'});
+		const scoped=adExemptScopedText(source);
+		if(scoped.exempt)continue;
+		const probe=scoped.text;
+		if(/@[A-Za-z0-9_]{5,32}\b/.test(probe)||key==='name'&&String(profile.username||'').length>=5)contactHints.push({position:key,type:'telegram'});
+		const candidates=probe.match(/\b[A-Za-z][A-Za-z0-9_]{1,10}\d{5,12}\b/g)||[];
+		if(candidates.some(id=>probe.trim()===id||/(?:微信|薇信|微号|[vVwW][xX]|加[微薇vV]|联系)[\s:：号]*[A-Za-z0-9_]+/.test(probe)))contactHints.push({position:key,type:'wechat_candidate'});
+		if(/(?:联系|电话|手机|加微|加v).{0,8}[+\d][\d\s-]{8,}/i.test(probe))contactHints.push({position:key,type:'phone'});
 	}
 	if(message?.contact?.phone_number)contactHints.push({position:'text',type:'contact_card'});
 	const role=AD_COLLECTED_PROFILE_ROLE_RE;
 	const promotion=/集团招商|全网招商|全球出款|(?:招募|招收|诚招).{0,12}(?:代理|客户|下级)|(?:提供|承接).{0,12}(?:出款|上分|下分|跑分|洗钱)/;
-	const promotional = source => !adPositionExemptHits(source).length && (promotion.test(source)
-		|| countAdKeywordHits(source,AD_TRADE_VERBS).length>0&&countAdKeywordHits(source,AD_BUSINESS_KEYWORDS).length>0
-		|| Boolean(scoreAdMoneySolicit(source)));
+	const promotional = source => {
+		const scoped=adExemptScopedText(source);
+		if(scoped.exempt)return false;
+		const probe=scoped.text;
+		return promotion.test(probe)
+			|| countAdKeywordHits(probe,AD_TRADE_VERBS).length>0&&countAdKeywordHits(probe,AD_BUSINESS_KEYWORDS).length>0
+			|| Boolean(scoreAdMoneySolicit(probe));
+	};
 	const hasPromotion=Object.values(sources).some(promotional);
 	for(const [key,source] of Object.entries(materialTexts)){
 		if(!source)continue;
@@ -16488,13 +16495,14 @@ function applyAdCollectedProfileText(evaluation, profile, text, materialTexts, m
 			markAdPositionHardBan(evaluation,key);
 			continue;
 		}
-		const exempt=adPositionExemptHits(source);
-		if(exempt.length){slot.exempt=true;slot.grade=0;slot.reasons.push('实际素材文字命中豁免语境：'+exempt.slice(0,3).join('/'));continue;}
-		const trade=countAdKeywordHits(source,AD_TRADE_VERBS),business=countAdKeywordHits(source,AD_BUSINESS_KEYWORDS);
-		if(trade.length||business.length||role.test(source))addAdPositionEvidence(evaluation,key,3,'实际素材文字含业务线索');
-		if(trade.length&&business.length||scoreAdMoneySolicit(source))addAdPositionEvidence(evaluation,key,6,'实际素材文字含招揽与业务证据');
-		if(role.test(source)&&hasPromotion&&contactHints.length){
-			addAdPositionEvidence(evaluation,key,6,'实际素材业务身份与可见推广、联系入口同现：'+source.slice(0,80));
+		const scoped=adExemptScopedText(source);
+		if(scoped.exempt){slot.exempt=true;slot.grade=0;slot.reasons.push('实际素材文字命中豁免语境：'+scoped.hits.slice(0,3).join('/'));continue;}
+		const probe=scoped.text;
+		const trade=countAdKeywordHits(probe,AD_TRADE_VERBS),business=countAdKeywordHits(probe,AD_BUSINESS_KEYWORDS);
+		if(trade.length||business.length||role.test(probe))addAdPositionEvidence(evaluation,key,3,'实际素材文字含业务线索');
+		if(trade.length&&business.length||scoreAdMoneySolicit(probe))addAdPositionEvidence(evaluation,key,6,'实际素材文字含招揽与业务证据');
+		if(role.test(probe)&&hasPromotion&&contactHints.length){
+			addAdPositionEvidence(evaluation,key,6,'实际素材业务身份与可见推广、联系入口同现：'+probe.slice(0,80));
 			for(const hint of contactHints)addAdPositionEvidence(evaluation,hint.position,3,'与业务推广同现的联系入口（单独不定罪）');
 		}
 	}
@@ -16850,7 +16858,10 @@ async function collectGlobalDryRunEvaluation(env, message, prior = null, options
 		// 6968066608 就是在这里漏出去的（bio 还原 + 正文「拉人」→ 硬证据「出口∧招揽」）。
 		if (!filtered.bio && linkCandidate) filtered.bio = stripAdRelayBotMentions(String(profile.bio || ''));
 		const reviewProfile = { ...evaluationProfile, firstName: filtered.name, lastName: '', username: filtered.username, bio: filtered.bio,
-			...Object.fromEntries(['avatarText','badgeText','customEmojiText'].map(key=>[key,adPositionExemptHits(evaluationProfile[key]).length?'':evaluationProfile[key]])) };
+			...Object.fromEntries(['avatarText','badgeText','customEmojiText'].map(key=>{
+				const scoped = adExemptScopedText(evaluationProfile[key]);
+				return [key, scoped.exempt ? '' : scoped.text];
+			})) };
 		const contactDisplay = message.contact ? [message.contact.first_name, message.contact.last_name].filter(Boolean).join(' ') : '';
 		const contactName = looksLikePersonName(contactDisplay) ? '' : contactDisplay;
 		const signals = (evaluation.reasons || []).filter((line) => !/机器生成|数字前缀|随机字符/.test(String(line)));
@@ -29258,8 +29269,10 @@ function isAdProxySubscriptionShare(...texts) {
 function adTechnicalExemptPayload(payload) {
 	const filtered = { ...(payload || {}) };
 	for (const key of ['name', 'username', 'bio', 'text']) {
-		// 豁免不能只清评分：指纹、语义及结构入口也不能再使用该位置的文字。
-		if (adPositionExemptHits(filtered[key]).length) filtered[key] = '';
+		// 豁免词只豁免词本身，不清空整段：命中普通豁免词时只把词剥掉，剩余文字继续
+		// 参与指纹/结构/语义检测；只有整段语境豁免（exempt=true，如纯技术/纯问候）才清空该位置。
+		const scoped = adExemptScopedText(filtered[key]);
+		filtered[key] = scoped.exempt ? '' : scoped.text;
 	}
 	const names=adReviewNameLearningFields(filtered);filtered.name=names.name;filtered.username=names.username;
 	filtered.domains = extractAdDomains([filtered.name, filtered.username, filtered.bio, filtered.text].filter(Boolean).join('\n'));
@@ -46594,8 +46607,10 @@ async function evaluateAdSuspect(env, input, options = {}) {
 	// 指纹 / 结构通道继续用 detectionPayload（不受影响）。
 	const semanticPayload = { ...detectionPayload };
 	if (!profileOkActive && !normalTextFeedback) {
-		semanticPayload.name = adPositionExemptHits(payload.name).length ? '' : payload.name;
-		semanticPayload.username = adPositionExemptHits(payload.username).length ? '' : payload.username;
+		const scopedName = adExemptScopedText(payload.name);
+		const scopedUsername = adExemptScopedText(payload.username);
+		semanticPayload.name = scopedName.exempt ? '' : scopedName.text;
+		semanticPayload.username = scopedUsername.exempt ? '' : scopedUsername.text;
 	}
 	const semanticText = buildAdSampleText(semanticPayload);
 	if (!normalTextFeedback && config.aiEnabled && semanticText.length >= 6) {
