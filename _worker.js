@@ -16451,6 +16451,12 @@ function applyAdCollectedProfileText(evaluation, profile, text, materialTexts, m
 		if(!source)continue;
 		const slot=evaluation.positionEvidence?.[key];
 		if(!slot)continue;
+		// A6api 品牌变体出现在头像/会员标/自定义表情文字里，同样直接按品牌命中处理。
+		if(isAdA6ApiVariant(source)){
+			addAdPositionEvidence(evaluation,key,10,'A6API 品牌变体（实际素材文字）');
+			markAdPositionHardBan(evaluation,key);
+			continue;
+		}
 		const exempt=adPositionExemptHits(source);
 		if(exempt.length){slot.exempt=true;slot.grade=0;slot.reasons.push('实际素材文字命中豁免语境：'+exempt.slice(0,3).join('/'));continue;}
 		const trade=countAdKeywordHits(source,AD_TRADE_VERBS),business=countAdKeywordHits(source,AD_BUSINESS_KEYWORDS);
@@ -28276,6 +28282,42 @@ const AD_MINIMAL_TEXT_FORWARD_SCORE = 0;
 const AD_EXEMPT_PENALTY = -3;
 const AD_EXEMPT_PENALTY_WITH_TRADE = -1;
 
+// ===== 广告品牌混淆归一化（2026-12-26）=====
+// 广告号会用同形字/变体字符绕过字面指纹：西里尔 А6api、全角 Ａ６ＡＰＩ、A6ap1 等。
+// 对 A6api 这类已确认品牌，不再依赖「原字符长什么样」，统一折叠后再判断。
+const AD_HOMOGLYPH_CHAR_MAP = Object.freeze({
+	// 西里尔字母（按常见拉丁同形字）
+	'а':'a','в':'b','с':'c','е':'e','ё':'e','к':'k','м':'m','н':'h','о':'o','р':'p','т':'t','у':'y','х':'x',
+	'і':'i','ї':'i','ј':'j','ѕ':'s','ԁ':'d','ɡ':'g','һ':'h','ӏ':'l','ԛ':'q','ԝ':'w','ү':'y','ҫ':'c','ғ':'f',
+	'ә':'a','ө':'o','ұ':'y','ң':'n',
+	// 希腊字母（常见拉丁同形字）
+	'α':'a','β':'b','γ':'y','δ':'d','ε':'e','ζ':'z','η':'n','θ':'o','ι':'i','κ':'k','λ':'l','μ':'m',
+	'ν':'v','ξ':'x','ο':'o','π':'p','ρ':'p','σ':'o','ς':'s','τ':'t','υ':'u','φ':'f','χ':'x','ψ':'y','ω':'w'
+});
+// 数字/符号替代写法只在品牌归一化里折叠，避免污染通用文本/头像文字匹配。
+const AD_BRAND_LEET_MAP = Object.freeze({
+	'0':'o','1':'i','3':'e','4':'a','5':'s','@':'a','$':'s','!':'i','|':'i','¡':'i'
+});
+function foldAdHomoglyphs(value) {
+	let source = String(value ?? '');
+	try { source = source.normalize('NFKC'); } catch (_) { /* 非法 Unicode 保持原文 */ }
+	let out = '';
+	for (const ch of source.toLowerCase()) out += AD_HOMOGLYPH_CHAR_MAP[ch] !== undefined ? AD_HOMOGLYPH_CHAR_MAP[ch] : ch;
+	return out;
+}
+function normalizeAdBrandText(value) {
+	const source = foldAdHomoglyphs(value).replace(/[\p{Default_Ignorable_Code_Point}]+/gu, '');
+	let out = '';
+	for (const ch of source) {
+		if (AD_BRAND_LEET_MAP[ch] !== undefined) out += AD_BRAND_LEET_MAP[ch];
+		else if (/[\p{L}\p{N}]/u.test(ch)) out += ch;
+	}
+	return out;
+}
+function isAdA6ApiVariant(value) {
+	return normalizeAdBrandText(value).includes('a6api');
+}
+
 // 平台自身域名：结构上不该被当作广告特征，绝不学入指纹库，也不计链接可疑分。
 // 与用户可维护的 ad_domain_whitelist 分离 —— 后者是「这个群认为无害」，
 // 本名单是「学它必然造成大面积误伤」，因此不允许被用户误删。
@@ -32160,7 +32202,11 @@ function scoreAdProfile(profile, options = {}) {
 	const privateInvite = hasAdPrivateInviteLink(combined);
 	if (privateInvite) add(AD_PRIVATE_INVITE_SCORE, '资料卡含私有群一次性邀请链接（t.me/+ 或 joinchat）');
 
-	let exemptHits = countAdKeywordHits(combined, AD_EXEMPT_KEYWORDS).filter((word) => adAsciiWordPresent(combined, word));
+	// A6api 是主人确认过的广告品牌：无论写成拉丁/西里尔/全角/变体字符，都按品牌命中处理，
+	// 并取消技术豁免词减分（与 adExemptAnalysis 的 a6api 全词规则保持一致）。
+	const a6ApiBrand = isAdA6ApiVariant(combined);
+	if (a6ApiBrand) add(10, 'A6API 品牌变体（不区分大小写/全半角/同形字/变体字符）');
+	let exemptHits = a6ApiBrand ? [] : countAdKeywordHits(combined, AD_EXEMPT_KEYWORDS).filter((word) => adAsciiWordPresent(combined, word));
 	// 【2026-11-25 主人重申】资料卡（昵称 + 简介）贴私有群 / 私有频道邀请链接 = 广告硬特征。
 	// 主人原话：「正常用户是不可能会在自己的资料卡上贴有私密的链接的。」
 	// 所以不再因为「同时写了公开频道链接」或「塞了足够多技术豁免词」而保留 -3 豁免：
@@ -32290,7 +32336,10 @@ function scoreAdMessageText(text, options = {}) {
 	const privateInvite = hasAdPrivateInviteLink(source);
 	if (privateInvite) add(AD_BODY_PRIVATE_INVITE_SCORE, '正文含私有群一次性邀请链接（t.me/+ 或 joinchat）');
 
-	let exemptHits = countAdKeywordHits(source, AD_EXEMPT_KEYWORDS).filter((word) => adAsciiWordPresent(source, word));
+	// A6api 品牌变体直接按品牌命中处理，且不受技术豁免词减分影响。
+	const a6ApiBrand = isAdA6ApiVariant(source);
+	if (a6ApiBrand) add(10, '正文含 A6API 品牌变体（不区分大小写/全半角/同形字/变体字符）');
+	let exemptHits = a6ApiBrand ? [] : countAdKeywordHits(source, AD_EXEMPT_KEYWORDS).filter((word) => adAsciiWordPresent(source, word));
 	// 【2026-11-25 统一口径】与资料卡侧同一条硬规则：t.me 豁免只保护公开账号链接，
 	// 私有邀请形态（t.me/+、joinchat）一律不吃。原条件里的 !hasAdPublicTelegramLink
 	// 让「同时写公开频道」成了私密链接的免罪符 —— 就是主人说的「豁免是 t.me
@@ -32504,8 +32553,7 @@ function normalizeAdFingerprintValue(value) {
 // \u4E0D\u80FD\u7528 \p{Emoji_Component}\uFF1A\u5B83\u628A ASCII \u6570\u5B57 0-9 \u548C # * \u4E5F\u7B97\u8FDB\u53BB\uFF0C\u4F1A\u628A\u6570\u5B57\u5265\u6389\u3002
 const AD_MATCH_STRIP_RE = /[\p{Default_Ignorable_Code_Point}\p{S}\uFFFD\u00B7\u2027\u0387\u30FB\u2219\u22C5\u0F3A\u0F3B\uA9C1\uA9C2]/gu;
 function normalizeAdMatchValue(value) {
-	return String(value ?? '')
-		.replace(AD_MATCH_STRIP_RE, '')
+	return foldAdHomoglyphs(String(value ?? '').replace(AD_MATCH_STRIP_RE, ''))
 		.replace(/\s+/g, ' ')
 		.trim()
 		.toLowerCase()
@@ -33401,11 +33449,30 @@ async function loadAdFingerprints(env, options = {}) {
 				return [];
 			}
 			// 【D1 过载重试】裸 prepare 遇 overloaded 直接抛，retryD1Read 包一层退避重试。
-			const response = await retryD1Read(() => env.DB.prepare(
+			// 【2026-12-26 防漏】不能只按 match_count 取前 500：低命中/零命中的已确认品牌指纹
+			//（例如 sban 的 www.a6api.ai、seed 的 a6api）会被挤出窗口，导致真广告漏判。
+			// 固定加载：全部 domain + 人工/sban/seed/learnlast + 常规 top 500，按指纹去重。
+			const sqlList = [
+				"SELECT fingerprint, type, value, weight, match_count, false_positive_count, confidence, source FROM ad_fingerprints WHERE type='domain'",
+				"SELECT fingerprint, type, value, weight, match_count, false_positive_count, confidence, source FROM ad_fingerprints WHERE source IN ('manual','sban','seed','learnlast') ORDER BY confidence DESC, match_count DESC LIMIT 500",
 				'SELECT fingerprint, type, value, weight, match_count, false_positive_count, confidence, source FROM ad_fingerprints ORDER BY confidence DESC, match_count DESC LIMIT 500'
-			).all());
-			if (options.strict && (response?.success === false || !Array.isArray(response?.results))) throw new Error('指纹纠错记录读取失败');
-			const results = response?.results;
+			];
+			const responses = [];
+			for (const sql of sqlList) {
+				const response = await retryD1Read(() => env.DB.prepare(sql).all());
+				if (options.strict && (response?.success === false || !Array.isArray(response?.results))) throw new Error('指纹纠错记录读取失败');
+				responses.push(response);
+			}
+			const seen = new Set();
+			const results = [];
+			for (const response of responses) {
+				for (const row of response?.results || []) {
+					const key = String(row?.fingerprint || '');
+					if (!key || seen.has(key)) continue;
+					seen.add(key);
+					results.push(row);
+				}
+			}
 			return (results || []).map((row) => {
 				const normalized = normalizeAdFingerprintValue(row.value);
 				// 宽松值：剥符号后的匹配用值。短值（<6）宽松化风险大，退回严格值。
@@ -42748,8 +42815,7 @@ const AD_AVATAR_TEXT_CACHE = new WeakMap();
 // 归一化：小写、去掉空白与常见标点。模型读字时空格断得不稳定 ——
 // 同一张「TAB 点我进群」gemma 读成「TAB 点我 进群」、qwen 读成「TAB 点我进群」。
 function normalizeAdAvatarText(value) {
-	return String(value ?? '')
-		.toLowerCase()
+	return foldAdHomoglyphs(String(value ?? ''))
 		.replace(/[\s​-‍﻿·•・,，.。!！?？:：;；、|｜\-_\/\\()（）《》〈〉【】\[\]「」『』"'“”‘’~～*#]+/g, '')
 		.slice(0, 1200);
 }
@@ -42776,6 +42842,8 @@ async function loadAdAvatarTexts(env) {
 // 头像文字 → 命中哪一条特征。返回 { value, from } 或 null。
 // from = 'avatar_text'（头像文字库）/ 'fingerprint'（现有指纹库里能单独定罪的那部分）。
 async function matchAdAvatarText(env, ocrText, options = {}) {
+	// A6api 品牌变体（西里尔 А、全角、数字/符号替代等）不依赖字符原形，直接命中。
+	if (isAdA6ApiVariant(ocrText)) return { value: 'A6api', from: 'avatar_text', source: 'seed' };
 	if (hasAdProtectedTechnicalContext(ocrText) && !hasAdIndependentHarmfulContent(ocrText)) return null;
 	const text = normalizeAdAvatarText(ocrText);
 	if (!text) return null;
@@ -45901,12 +45969,12 @@ function adAsciiWordPresent(source, word) {
 // （日常问候 / 反诈举报语境 / 技术语境），只能整段放过。
 function adExemptAnalysis(text) {
 	const source = String(text || '');
-	// 【2026-12-01 主人特批：a6api 全词不可豁免】A6api 是主人人工 /spam 提交确认过的
-	// 广告品牌（头像 + 资料卡 + 域名 www.a6api.ai / a6api.com 全在库）。技术群里
-	// 「Token 交流站」「API 接口」这类词本是豁免词，广告号拿它们当护身符把 score
-	// 压到 -3 放行。api / token 单独出现照常豁免，只有 a6api 这个【全词】出现才
-	// 整段豁免失效 —— 前后不能是 ASCII 字母数字下划线，mya6apix 这类不算。
-	if (/(?:^|[^a-z0-9_])a6api(?=$|[^a-z0-9_])/i.test(source)) return { hits: [], contextual: false };
+	// 【2026-12-01 主人特批：a6api 全词不可豁免；2026-12-26 扩展为品牌变体归一化】
+	// A6api 是主人人工 /spam 提交确认过的广告品牌（头像 + 资料卡 + 域名 www.a6api.ai /
+	// a6api.com 全在库）。技术群里「Token 交流站」「API 接口」这类词本是豁免词，
+	// 广告号拿它们当护身符把 score 压到 -3 放行。现在无论写成拉丁/西里尔同形字、
+	// 全角、数字或符号替代，只要品牌归一化后含 a6api，整段豁免失效。
+	if (isAdA6ApiVariant(source)) return { hits: [], contextual: false };
 	// 【2026-11-15 线上漏放】≥2 个 @xxxbot、正文几乎没有自然语言、无斜杠命令 ——
 	// 这是形态 B 的批量代发诱饵，「bot」在这里不是技术豁免词。旧逻辑把整条正文
 	// 判成「命中豁免词 bot」、位置证据 grade=0，形态 B 强档永远拿不到证据，
