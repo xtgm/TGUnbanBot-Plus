@@ -13932,9 +13932,20 @@ async function adPendingMessageAlreadyHandled(env, payload) {
 		} catch (_) { /* 痕迹缺失时继续查黑名单 */ }
 	}
 	try {
-		const row = await env.DB.prepare('SELECT 1 AS ok FROM group_blacklist WHERE chat_id=? AND user_id=? LIMIT 1')
+		const entry = await env.DB.prepare('SELECT auto_case_id FROM group_blacklist WHERE chat_id=? AND user_id=? LIMIT 1')
 			.bind(chatId, userId).first();
-		if (row) return true;
+		if (entry) {
+			const caseId = String(entry.auto_case_id || '');
+			// 没有自动案件归属的历史/手动黑名单视为已处理；自动案件必须看目标账本是否真的 done。
+			// 原实现只看黑名单行存在就跳过补判：检测在写黑名单后被取消时（目标还停在 owned=0/skipped），
+			// 补判会被误判为“已处理”，导致人未禁言、原消息也没删除。
+			if (!caseId) return true;
+			try {
+				const target = await env.DB.prepare('SELECT state FROM ad_automatic_case_targets WHERE case_id=? AND chat_id=? AND user_id=? LIMIT 1')
+					.bind(caseId, chatId, userId).first();
+				if (target && String(target.state || '') === 'done') return true;
+			} catch (_) { /* 目标账本不可读时按未完成处理，交给补判继续 */ }
+		}
 	} catch (_) { /* 群黑名单不可读时不阻断补判 */ }
 	try {
 		const row = await env.DB.prepare('SELECT 1 AS ok FROM moderation_messages WHERE chat_id=? AND mid=? AND is_ad=1 LIMIT 1')
@@ -13973,13 +13984,21 @@ async function processAdPendingDetectionRow(env, ctx, row, ready = null) {
 			let joinAlreadyHandled = false;
 			const joinChatId = String(payload?.chatId || '');
 			const joinUserId = String(payload?.member?.id || '');
-			if (joinChatId && joinUserId) {
-				try {
-					const rowBlack = await env.DB.prepare('SELECT 1 AS ok FROM group_blacklist WHERE chat_id=? AND user_id=? LIMIT 1')
-						.bind(joinChatId, joinUserId).first();
-					if (rowBlack) joinAlreadyHandled = true;
-				} catch (_) { /* 黑名单不可读时继续重判 */ }
-			}
+				if (joinChatId && joinUserId) {
+					try {
+						const rowBlack = await env.DB.prepare('SELECT auto_case_id FROM group_blacklist WHERE chat_id=? AND user_id=? LIMIT 1')
+							.bind(joinChatId, joinUserId).first();
+						if (rowBlack) {
+							const caseId = String(rowBlack.auto_case_id || '');
+							if (!caseId) joinAlreadyHandled = true;
+							else {
+								const target = await env.DB.prepare('SELECT state FROM ad_automatic_case_targets WHERE case_id=? AND chat_id=? AND user_id=? LIMIT 1')
+									.bind(caseId, joinChatId, joinUserId).first();
+								if (target && String(target.state || '') === 'done') joinAlreadyHandled = true;
+							}
+						}
+					} catch (_) { /* 黑名单/账本不可读时继续重判 */ }
+				}
 			if (joinAlreadyHandled) {
 				handled = true;
 			} else {
