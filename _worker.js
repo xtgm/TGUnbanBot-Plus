@@ -28387,6 +28387,8 @@ function adKnownProfileAdReason(value) {
 	// 视频 API 讨论群引流
 	if (/(?:视频\s*api|视频接口)/i.test(source)
 		&& /(?:讨论交流|交流群|t\.me\/)/i.test(source)) return '视频API引流';
+	// 歧义内容词（福利姬）只有叠加明确广告/交易/引流语境时才成立
+	if (adAmbiguousPornAdContext(source)) return '福利姬广告引流';
 	// AI Key / API 额度收售、合作频道引流
 	if (/(?:收|收购|出售|回收|出|卖).{0,10}(?:key|keys|api|账号|额度|token)/i.test(source)
 		&& /(?:gpt|gemini|claude|openai|anthropic|api)/i.test(source)
@@ -28723,7 +28725,7 @@ const AD_BUSINESS_KEYWORDS = [
 	// 色情招募类（2026-09 线上漏放补充）：原词表只有「约炮 / 辣妞 / 黑丝」等内容型词汇，
 	// 缺「探花」这类从业者招募黑话 —— 实测「探花来，一单9k，设备免费」整条得分为 0。
 	'探花', '操逼', '约啪', '楼凤', '外围', '空降', '快餐', '包夜', '上门服务',
-	'技师', '推油', '陪玩陪聊', '色粉', '视频裸', '裸聊', '福利姬', '资源群',
+	'技师', '推油', '陪玩陪聊', '色粉', '视频裸', '裸聊', '资源群',
 	// 伪钞类（2026-09-09 名片广告漏检后补）：旧代码 RECOMMENDED_AD_KEYWORDS.fraud 里
 	// 就有这两个词，走的是「名片显示名命中即杀」的单词直杀通道；本项目【不采用单词直杀】，
 	// 只把它们当行业指向词，仍需 AD_TRADE_VERBS 的招揽动词同现才凑成形态 A。
@@ -28795,7 +28797,7 @@ const AD_BURNER_CHANNEL_HANDLE_RE = /^jq_[0-9a-f]{10}$/i;
 // 里天天出现，只能当同现词。混在一起就等于把正常群聊也标成 hard。
 const AD_TAXONOMY = [
 	{ key: 'porn', label: '色情', severity: 4, subs: [
-		{ name: '色情招募', hard: ['探花', '楼凤', '外围', '空降', '技师', '推油', '陪玩陪聊', '色粉', '福利姬', '包夜', '招主播', '招技师', '色情直播', '裸聊', '视频裸', '约啪', '色播', '上门服务', '快餐', '同城约'],
+		{ name: '色情招募', hard: ['探花', '楼凤', '外围', '空降', '技师', '推油', '陪玩陪聊', '色粉', '包夜', '招主播', '招技师', '色情直播', '裸聊', '视频裸', '约啪', '色播', '上门服务', '快餐', '同城约'],
 			soft: ['辣妹', '黑丝', '反差', '包夜服务', '一夜情', '楼风'] },
 		{ name: '成人内容', hard: ['操逼', '约炮', '嫖娼', '玩妹', '成人视频', '看片群', '无码视频', '私密视频'],
 			soft: ['资源群', '福利', '写真', '女主'] },
@@ -31194,7 +31196,7 @@ const AD_STRUCT_MATCH = (patterns, text) => patterns.some((re) => re.test(text))
 //   影院 / 完整版 / 女友 / 免费 —— 影迷群与日常口语
 // 留下的每一个都几乎没有正当解释空间。宁可漏，不可误伤 —— 这是主人反复强调的口径。
 const AD_PORN_PATTERNS = [
-	'色色', '裸聊', '约炮', '楼凤', '福利姬', '无码', '有码',
+	'色色', '裸聊', '约炮', '楼凤', '无码', '有码',
 	'激情视频', '一夜情', '深夜福利', '看片资源', '在线看片',
 	'磁力种子', '开车资源',
 	// 【2026-10-15 丁】主人发来的 6 张图里判据够不着的色情引流形态。
@@ -31203,6 +31205,20 @@ const AD_PORN_PATTERNS = [
 	// 后者在游戏与日常梗里高频，收进来会连坐。
 	'成人短剧', '狗推', '内射', '淫水', '开火车视频'
 ];
+
+// 【2026-12-26 主人口径】「福利姬」是内容词，不是广告行为词：
+// 正常用户会直接聊、会问、会吐槽，单独发或讨论时不能封；只有同时出现明确广告/交易/
+// 引流用语时才按广告处理。因此把它从硬词表、业务词表、形态 C 色情词表移出，
+// 改用下面的“歧义词 + 明确广告语境”组合规则，并且不能被同款模板单独带出。
+const AD_AMBIGUOUS_PORN_WORDS = ['福利姬'];
+const AD_AMBIGUOUS_PORN_AD_RE = /(?:包夜|全套|可约|上门|有偿|价格|多少钱|收费|资源|看片|进群|加V|加微|加薇|频道|点我|领取|@[A-Za-z0-9_]{3,}|t\.me\/|https?:\/\/)/i;
+const AD_AMBIGUOUS_PORN_DISCUSSION_RE = /(?:什么是|是什么|啥是|怎么|为什么|为啥|听说|讨论|新闻|举报|反诈|警惕|不要信|别信|骗子|曝光|真假|科普|含义|意思|[?？])/;
+function adAmbiguousPornAdContext(value) {
+	const source = String(value || '');
+	if (!countAdKeywordHits(source, AD_AMBIGUOUS_PORN_WORDS).length) return false;
+	if (AD_AMBIGUOUS_PORN_DISCUSSION_RE.test(source)) return false;
+	return AD_AMBIGUOUS_PORN_AD_RE.test(source);
+}
 
 // ===== 身份查杀（identity）：昵称 + 简介，单类命中即封 =====
 // 2026-09-08 主人下令新增。原话三句，第三句纠正了前两句的对象：
@@ -32412,7 +32428,9 @@ function scoreAdProfile(profile, options = {}) {
 	if (a6ApiBrand) add(10, 'A6API 品牌变体（不区分大小写/全半角/同形字/变体字符）');
 	const knownProfileAd = adKnownProfileAdReason(combined);
 	if (knownProfileAd) add(10, '确定性资料卡规则：' + knownProfileAd);
-	let exemptHits = (a6ApiBrand || knownProfileAd) ? [] : countAdKeywordHits(combined, AD_EXEMPT_KEYWORDS).filter((word) => adAsciiWordPresent(combined, word));
+	const ambiguousPornAd = adAmbiguousPornAdContext(combined);
+	if (ambiguousPornAd && !knownProfileAd) add(10, '福利姬 + 明确广告语境');
+	let exemptHits = (a6ApiBrand || knownProfileAd || ambiguousPornAd) ? [] : countAdKeywordHits(combined, AD_EXEMPT_KEYWORDS).filter((word) => adAsciiWordPresent(combined, word));
 	// 【2026-11-25 主人重申】资料卡（昵称 + 简介）贴私有群 / 私有频道邀请链接 = 广告硬特征。
 	// 主人原话：「正常用户是不可能会在自己的资料卡上贴有私密的链接的。」
 	// 所以不再因为「同时写了公开频道链接」或「塞了足够多技术豁免词」而保留 -3 豁免：
@@ -32545,7 +32563,9 @@ function scoreAdMessageText(text, options = {}) {
 	// A6api 品牌变体直接按品牌命中处理，且不受技术豁免词减分影响。
 	const a6ApiBrand = isAdA6ApiVariant(source);
 	if (a6ApiBrand) add(10, '正文含 A6API 品牌变体（不区分大小写/全半角/同形字/变体字符）');
-	let exemptHits = a6ApiBrand ? [] : countAdKeywordHits(source, AD_EXEMPT_KEYWORDS).filter((word) => adAsciiWordPresent(source, word));
+	const ambiguousPornAd = adAmbiguousPornAdContext(source);
+	if (ambiguousPornAd) add(10, '福利姬 + 明确广告语境');
+	let exemptHits = (a6ApiBrand || ambiguousPornAd) ? [] : countAdKeywordHits(source, AD_EXEMPT_KEYWORDS).filter((word) => adAsciiWordPresent(source, word));
 	// 【2026-11-25 统一口径】与资料卡侧同一条硬规则：t.me 豁免只保护公开账号链接，
 	// 私有邀请形态（t.me/+、joinchat）一律不吃。原条件里的 !hasAdPublicTelegramLink
 	// 让「同时写公开频道」成了私密链接的免罪符 —— 就是主人说的「豁免是 t.me
@@ -50245,11 +50265,11 @@ const CHANNEL_PORN_RECENT_KILL_TTL_MS = 15 * 1000;
 const CHANNEL_PORN_RECENT_KILLS = new Map();
 
 // 频道标题里的色情指向（标题本身就已明确是色情频道）。
-const CHANNEL_PORN_TITLE_RE = /(?:色色|色情|情色|黄片|黃片|毛片|a片|三级片|三級片|无码|無碼|有码|有碼|成人影院|成人视频|成人視頻|成人网站|成人網站|成人社区|成人社區|成人论坛|成人論壇|成人频道|成人頻道|成人直播|成人动漫|成人動漫|av女优|av女優|av片|av视频|av視頻|约炮|約炮|裸聊|楼凤|樓鳳|招嫖|嫖娼|福利姬|迷奸|迷姦|轮奸|輪姦|强奸|強姦|乱伦|亂倫|兽交|獸交|porn|hentai)/;
+const CHANNEL_PORN_TITLE_RE = /(?:色色|色情|情色|黄片|黃片|毛片|a片|三级片|三級片|无码|無碼|有码|有碼|成人影院|成人视频|成人視頻|成人网站|成人網站|成人社区|成人社區|成人论坛|成人論壇|成人频道|成人頻道|成人直播|成人动漫|成人動漫|av女优|av女優|av片|av视频|av視頻|约炮|約炮|裸聊|楼凤|樓鳳|招嫖|嫖娼|迷奸|迷姦|轮奸|輪姦|强奸|強姦|乱伦|亂倫|兽交|獸交|porn|hentai)/;
 
 // 引用正文里的明确色情/性暴力词。刻意不收「操逼」「探花」等正在被「引用体查杀」
 // 既有夹具（bxbd：操逼赚钱，招探花9000一单，提供设备）用来测试的弱词，避免把举报/吐槽也误杀。
-const CHANNEL_PORN_BODY_RE = /(?:轮奸|輪姦|轮坚|輪堅|强奸|強姦|迷奸|迷姦|诱奸|誘姦|乱伦|亂倫|兽交|獸交|性侵|口交|肛交|性交|做爱|做愛|性爱|性愛|内射|內射|颜射|顏射|潮吹|淫水|淫荡|淫蕩|淫秽|淫穢|猥亵|猥褻|毛片|黄片|黃片|a片|三级片|三級片|色情视频|色情視頻|色情片|色情网站|色情網站|成人视频|成人視頻|成人影院|av女优|av女優|av片|女优|女優|招嫖|嫖娼|楼凤|樓鳳|约炮|約炮|裸聊|福利姬|高清无码|高清無碼|无码流出|無碼流出|无码视频|無碼視頻|无码av|無碼av|有码视频|有碼視頻|有码av|有碼av)/;
+const CHANNEL_PORN_BODY_RE = /(?:轮奸|輪姦|轮坚|輪堅|强奸|強姦|迷奸|迷姦|诱奸|誘姦|乱伦|亂倫|兽交|獸交|性侵|口交|肛交|性交|做爱|做愛|性爱|性愛|内射|內射|颜射|顏射|潮吹|淫水|淫荡|淫蕩|淫秽|淫穢|猥亵|猥褻|毛片|黄片|黃片|a片|三级片|三級片|色情视频|色情視頻|色情片|色情网站|色情網站|成人视频|成人視頻|成人影院|av女优|av女優|av片|女优|女優|招嫖|嫖娼|楼凤|樓鳳|约炮|約炮|裸聊|高清无码|高清無碼|无码流出|無碼流出|无码视频|無碼視頻|无码av|無碼av|有码视频|有碼視頻|有码av|有碼av)/;
 // 兜底：色情正文用了词表外的同义写法（如「少妇/偷拍/人妻」）时，
 // 还必须同时出现「免费观看完整版 / 点击下方按钮」这类视频引流 CTA，且频道来源已核验为 channel。
 const CHANNEL_PORN_BODY_CTA_RE = /(?:免费观看完整版|完整版免费观看|点击下方按钮|在线观看完整版|观看完整版)/;
@@ -50610,7 +50630,7 @@ function detectGrayIndustryAd(text) {
 	};
 
 	// 1) 色情：色情招募 / 成人内容
-	const pornRecruit = find(/(?:探花|楼凤|楼风|推油|陪玩陪聊|色粉|色量|福利姬|包夜|招主播|招技师|色情直播|裸聊|视频裸|约啪|色播|上门服务|同城约|招嫖|嫖娼|包养|一夜情)/i);
+	const pornRecruit = find(/(?:探花|楼凤|楼风|推油|陪玩陪聊|色粉|色量|包夜|招主播|招技师|色情直播|裸聊|视频裸|约啪|色播|上门服务|同城约|招嫖|嫖娼|包养|一夜情)/i);
 	const pornAdult = find(/(?:操逼|约炮|玩妹|成人视频|看片群|无码视频|私密视频|黄片|毛片|三级片|av女优|色情视频|色情服务|色情直播|裸聊)/i);
 	const pornAmbiguous = find(/(?:外围|空降|技师|快餐)/i);
 	const pornSoft = find(/(?:辣妹|黑丝|反差|资源群|福利|写真|女主|偷拍|流出)/i);
