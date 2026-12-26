@@ -5413,10 +5413,10 @@ const FED_SYNC_CRON = '*/10 * * * *';
 // 这条 cron 只做两件确定的事：把超时现场重判一次、把已判未封的账本推进一次。
 // 主人口径：可以慢，但不能漏；秒级做不到就一分钟内补上。
 const AD_RESUME_CRON = '* * * * *';
-// 超时现场补判在 Cron 里运行，Cron Trigger 有 15 分钟 wall-time，不再受 webhook
-// waitUntil 的 30 秒限制。单条给 120 秒，确保慢头像 OCR、资料卡链接解析和模型调用
-// 能在一次补判内完整跑完；不会因为 20~24 秒预算反复超时、最终 dropped 漏广告。
-const AD_RESUME_DETECT_BUDGET_MS = 120000;
+// 超时现场补判在 Cron / Queue 里运行，不受 webhook waitUntil 的 30 秒限制。
+// 2026-12-26：先走快判（资料卡/正文/缓存头像/特征库/AI 样本库），命中即杀；
+// 未命中的慢采集单条预算从 120 秒收紧到 45 秒，超时按 attempts 重试，避免一条慢任务拖几分钟。
+const AD_RESUME_DETECT_BUDGET_MS = 45000;
 // 入群链单独预算：webhook 的 60 秒是共享的，图片/头像/模型全串进去会拖死整个群。
 const AD_JOIN_DETECT_BUDGET_MS = 15000;
 // 同一条现场最多重判几次；账本目标最多补试几次。超过即收口，避免无限重试。
@@ -14059,7 +14059,7 @@ async function processAdPendingDetectionRow(env, ctx, row, ready = null) {
 			} else if (await adPendingMessageAlreadyHandled(env, payload)) {
 				handled = true;
 			} else {
-				const verdict = await raceWithTimeout(detectAdOnMessage(payload, env, ctx), AD_RESUME_DETECT_BUDGET_MS, 'timeout');
+				const verdict = await raceWithTimeout(detectAdOnMessage(payload, env, ctx, { fastResume: true }), AD_RESUME_DETECT_BUDGET_MS, 'timeout');
 				handled = verdict !== 'timeout';
 			}
 		}
@@ -16661,7 +16661,7 @@ async function collectGlobalDryRunEvaluation(env, message, prior = null, options
 	// 只用于实时消息入口（detectAdOnMessage 不带 source）；演练、cron、/spam 等仍走完整采集。
 	if (!joinTextEvaluation && options.normalDetection === true && !options.source
 		&& options.drillCollection !== true && options.forceMaterialReview !== true
-		&& String(profile.bio || '').trim()) {
+		&& (String(profile.bio || '').trim() || options.fastResume === true)) {
 		let fastAvatar = profile.avatarId ? await readAdAvatar(env, profile.avatarId).catch(() => null) : null;
 		if (fastAvatar && String(fastAvatar.ocr_text || '').trim()) {
 			try {
@@ -16676,13 +16676,16 @@ async function collectGlobalDryRunEvaluation(env, message, prior = null, options
 		const fastAvatarTechnical = hasAdProtectedTechnicalContext(fastAvatarVisibleText) && !hasAdIndependentHarmfulContent(fastAvatarVisibleText);
 		const fastAvatarAd = !fastAvatarOwnerClean && (isReliableAdImageSource(fastAvatar)
 			|| !fastAvatarTextOnlyRole && !fastAvatarTechnical && isVerifiedAdAvatarRow(fastAvatar));
+		const fastProfilePrecheck = scoreAdProfile({ firstName: profile.firstName, lastName: profile.lastName,
+			username: profile.username, bio: profile.bio }, { whitelist, skipMissingBioPenalty: !profileFetched && !requestBio });
+		const fastAi = Boolean(config.aiEnabled && (fastAvatarAd || fastProfilePrecheck.score >= 3 || detectStrongAdRule(text).hit));
 		let candidate = await evaluateAdSuspect(env, {
 			profile: { firstName: profile.firstName, lastName: profile.lastName, username: profile.username, bio: profile.bio },
 			text, quotedText: getAdQuotedText(message),
 			forwardChat: message?.forward_from_chat || message?.forward_origin?.chat || null,
 			media: extractAdMedia(message),
 			contactCard: message?.contact ? { name: [message.contact.first_name, message.contact.last_name].filter(Boolean).join(' '), phone: String(message.contact.phone_number || '') } : null
-		}, { config: { ...config, aiEnabled: false }, whitelist, skipMissingBioPenalty: !profileFetched && !requestBio });
+		}, { config: { ...config, aiEnabled: fastAi }, whitelist, skipMissingBioPenalty: !profileFetched && !requestBio });
 		if (fastAvatarAd) {
 			try {
 				candidate = applyAvatarVerdict(candidate, fastAvatar);
@@ -16763,26 +16766,6 @@ async function collectGlobalDryRunEvaluation(env, message, prior = null, options
 		badgeId: badgeItem?.verifiedAd ? badgeId : '',
 		customEmojiIds: verifiedEmojiIds };
 	let profileLinksFailed = false;
-	// 【2026-11-19 秒级处置】闸一/入群文本已经定罪时，不再为「资料链接语义」等 5~8 秒。
-	// 链接只影响流水分数与案底学习，改不了「已经要封」这个结论；先封人，链接让后台
-	// 复核链（内容批次 / 重试）再补，不再卡在热路径上。
-	if (skipProfileLinks) {
-		// 快筛已经取到的链接元数据直接复用：纠错键必须与门前那条路完全一致。
-		evaluationProfile.adLinks = Array.isArray(message?.adJoinRequest?.adProfileLinks)
-			? message.adJoinRequest.adProfileLinks.map(link => ({ ...link })) : [];
-	} else {
-		const linkResult = await profileLinksTask;
-		if (!linkResult?.ok) profileLinksFailed = true;
-		else {
-			evaluationProfile.adLinks = Array.isArray(linkResult.links) ? linkResult.links : [];
-			// 【2026-11-14】只有「暂时查不到」（429 / 5xx / timeout / 异常）才算待补缺口。
-			// 已删号、私有群、打错的用户名在 resolveAdLink 里已标 lookupTransient=false：
-			// 那是查过之后的确定结论，重试一辈子也是同一个结果；kind=unknown 同理，是
-			// Telegram 认得这个用户名却给不出类型，不是「没查」。这两类以前都会让学习记录
-			// 永远停在 learning_failed（线上 9267172901 的 laicai6681 就是 kind=unknown）。
-			profileLinksFailed = evaluationProfile.adLinks.some(link => link.lookupTransient === true);
-		}
-	}
 	const judgeCollectedContent = async () => {
 	let evaluation = joinTextEvaluation ? JSON.parse(JSON.stringify(joinTextEvaluation)) : await evaluateAdSuspect(env, {
 		profile: evaluationProfile, text, quotedText: getAdQuotedText(message),
@@ -16815,7 +16798,42 @@ async function collectGlobalDryRunEvaluation(env, message, prior = null, options
 	evaluation = applyAdCollectedProfileText(evaluation,evaluationProfile,text,{avatar:avatarText,badge:badgeText,sticker:customEmojiText},message);
 	return evaluation;
 	};
-	let evaluation = await judgeCollectedContent();
+	// 【2026-12-26 秒级处置】头像文字/图片/会员标已确认广告时，先判一次；命中 ban 就
+	// 不再等资料卡挂载链接解析（最多 8 秒）。链接只补分和案底，改不了已经要封的结论。
+	const materialBanLikely = Boolean(avatarAd || isVerifiedAdMediaRow(image) || badgeItem?.verifiedAd
+		|| emojiRows.some((item) => item.verifiedAd));
+	let evaluation = null;
+	if (skipProfileLinks) {
+		// 快筛已经取到的链接元数据直接复用：纠错键必须与门前那条路完全一致。
+		evaluationProfile.adLinks = Array.isArray(message?.adJoinRequest?.adProfileLinks)
+			? message.adJoinRequest.adProfileLinks.map(link => ({ ...link })) : [];
+		evaluation = await judgeCollectedContent();
+	} else if (materialBanLikely) {
+		evaluationProfile.adLinks = [];
+		evaluation = await judgeCollectedContent();
+		if (evaluation.verdict !== 'ban') {
+			const linkResult = await profileLinksTask;
+			if (!linkResult?.ok) profileLinksFailed = true;
+			else {
+				evaluationProfile.adLinks = Array.isArray(linkResult.links) ? linkResult.links : [];
+				profileLinksFailed = evaluationProfile.adLinks.some(link => link.lookupTransient === true);
+			}
+			evaluation = await judgeCollectedContent();
+		}
+	} else {
+		const linkResult = await profileLinksTask;
+		if (!linkResult?.ok) profileLinksFailed = true;
+		else {
+			evaluationProfile.adLinks = Array.isArray(linkResult.links) ? linkResult.links : [];
+			// 【2026-11-14】只有「暂时查不到」（429 / 5xx / timeout / 异常）才算待补缺口。
+			// 已删号、私有群、打错的用户名在 resolveAdLink 里已标 lookupTransient=false：
+			// 那是查过之后的确定结论，重试一辈子也是同一个结果；kind=unknown 同理，是
+			// Telegram 认得这个用户名却给不出类型，不是「没查」。这两类以前都会让学习记录
+			// 永远停在 learning_failed（线上 9267172901 的 laicai6681 就是 kind=unknown）。
+			profileLinksFailed = evaluationProfile.adLinks.some(link => link.lookupTransient === true);
+		}
+		evaluation = await judgeCollectedContent();
+	}
 	// 只影响「还要不要继续补」；completeness 里仍如实记录没核验到，诊断信息不粉饰。
 	const drillIncomplete = [];
 	const materialComplete = (row, verifiedAd) => Boolean(row && !row.missReason
@@ -50337,12 +50355,14 @@ async function screenAdJoinMember(env, member, options = {}) {
       const fastProfile=requestBio.trim()&&requestBio.trim()!==String(profile.bio||'').trim()
         ?{...profile,bio:requestBio}:profile;
       try{
+        const joinFastPrecheck=scoreAdProfile({firstName:fastProfile.firstName,lastName:fastProfile.lastName,username:fastProfile.username,bio:fastProfile.bio},{whitelist,skipMissingBioPenalty:false});
+        const joinFastAi=Boolean(config.aiEnabled&&joinFastPrecheck.score>=3);
         fastEvaluation=await evaluateAdSuspect(env,{profile:{
           userId:String(userId||''),
           firstName:fastProfile.firstName,lastName:fastProfile.lastName,username:fastProfile.username,
           bio:fastProfile.bio,avatarId:fastProfile.avatarId,badgeId:fastProfile.badgeId,
           customEmojiIds:fastProfile.customEmojiIds,adLinks:fastProfile.adLinks
-        },text:''},{config:{...config,aiEnabled:false},whitelist,skipMissingBioPenalty:false});
+        },text:''},{config:{...config,aiEnabled:joinFastAi},whitelist,skipMissingBioPenalty:false});
         if(fastEvaluation.verdict!=='ban'&&!fastEvaluation.proxyShareExempt){
           const fastMulti=judgeAdJoinProfileMulti(classifyAdProfileSlots(fastProfile));
           if(fastMulti.ban){
@@ -51456,7 +51476,7 @@ async function detectAdOnJoin(message, env, ctx) {
 // 是不是广告、什么类别、依据是什么，全由模型自己说。
 // 返回 true 表示已处置（调用方应立即 return）；'observe' 表示转入观察（调用方继续走后续逻辑，
 // 但不把这条正文写进 moderation_messages —— 那是 /search 的检索源）；false 表示放行。
-async function detectAdOnMessage(message, env, ctx) {
+async function detectAdOnMessage(message, env, ctx, options = {}) {
 	if (!env?.DB || !message?.chat || !message?.from || isAdExemptBot(message.from)) return false;
 	const chat = message.chat, from = message.from, userId = from.id;
 	// 杀手群默认过滤所有检测（正文 / 图片 / 表情 / 头像都不判）；
@@ -51497,7 +51517,7 @@ async function detectAdOnMessage(message, env, ctx) {
 	}
 
 	const result = await collectGlobalDryRunEvaluation(env, message, null, {
-		normalDetection: true, scopeChatId: String(chat.id)
+		normalDetection: true, scopeChatId: String(chat.id), fastResume: options.fastResume === true
 	});
 	const evaluation = result.evaluation;
 	// 【行为画像加权】入群时长 / 发言次数 / 资料卡是否改过 / 关键词密度，四路加权。
