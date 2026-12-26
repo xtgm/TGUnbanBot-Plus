@@ -28348,6 +28348,16 @@ function normalizeAdBrandText(value) {
 function isAdA6ApiVariant(value) {
 	return normalizeAdBrandText(value).includes('a6api');
 }
+// 主流/平台域名（含其子域）不得成为指纹命中或 AI 候选：v.douyin.com 这类普通分享链接
+// 在正常聊天里大量出现，一旦被学成指纹或当成第二证据就会误封普通用户。
+function isAdMainstreamDomainValue(value) {
+	const source = String(value || '').trim();
+	if (!/^(?:https?:\/\/[^\s]+|(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:[/?#][^\s]*)?)$/i.test(source)) return false;
+	const domains = extractAdDomains(source);
+	if (!domains.length) return false;
+	const seed = new Set(AD_DOMAIN_WHITELIST_SEED);
+	return domains.every((domain) => isAdPlatformDomain(domain) || isAdDomainWhitelisted(domain, seed));
+}
 
 // 已确认漏检过的资料卡广告形态（2026-12-26）：私聊主号/双向机器人、新澳娱乐彩金、
 // 幼女萝莉色情引流、视频 API 引流。只收语义明确、正常用户不会写的组合，避免放宽误伤。
@@ -33575,6 +33585,7 @@ async function matchAdFingerprints(env, payload, options = {}) {
 	// 宽松 haystack：剥掉符号/emoji 后的文本，用于变体折叠比对（见 normalizeAdMatchValue）。
 	const textsLoose = Object.fromEntries(['name', 'bio', 'text'].map(key => [key, normalizeAdMatchValue(payload?.[key])]));
 	const original = options.originalPayload || payload;
+	const whitelistSet = options.whitelist instanceof Set ? options.whitelist : new Set(AD_DOMAIN_WHITELIST_SEED);
 	const domains = new Set((payload?.domains || []).map((d) => normalizeAdDomain(d)).filter(Boolean));
 
 	const hits = [];
@@ -33583,6 +33594,8 @@ async function matchAdFingerprints(env, payload, options = {}) {
 	let nonSingleMaxWeight = 0; // 非单业务词命中的最大权重 —— P1：只有它才能构成指纹级封禁
 	for (const row of fingerprints) {
 		if (row.confidence < config.fingerprintMinConfidence) continue;
+		// 主流/平台域名或 URL 型指纹（如 v.douyin.com、Vimeo/B站短链）永不参与命中。
+		if ((row.type === 'domain' || row.type === 'keyword') && isAdMainstreamDomainValue(row.value)) continue;
 		// username 型指纹只比对账号自身 handle，不扫 haystack（昵称/简介/正文）。
 		// 广告号自己命中 → 封；正常人文字里艾特广告号 → 不命中、不误封。
 		if (row.type === 'username') {
@@ -33626,6 +33639,9 @@ async function matchAdFingerprints(env, payload, options = {}) {
 		let matched = false, positions = [], exemptOverridePositions = [];
 		if (row.type === 'domain') {
 			for (const domain of domains) {
+				// 平台/白名单主域名及其子域（如 v.douyin.com）不是广告指纹；
+				// 即使历史库/候选池里混入了，也不能命中。
+				if (isAdPlatformDomain(domain) || isAdDomainWhitelisted(domain, whitelistSet)) continue;
 				if (domain === row.normalized || domain.endsWith('.' + row.normalized)) { matched = true; break; }
 			}
 		} else {
@@ -39202,6 +39218,9 @@ function sanitizeAdLLMFeatures(features, input) {
 		const asHost = value.replace(/^https?:\/\//i, '').split(/[/?#]/)[0].split('[')[0].toLowerCase();
 		if (asHost === 't.me' || asHost === 'telegram.me' || asHost === 't.dog'
 			|| asHost.endsWith('.t.me') || asHost.endsWith('.telegram.me')) continue;
+		// 平台/白名单主域名及子域（抖音短链、B站短链、YouTube 等）不作为 AI 候选，
+		// 避免普通分享链接被转正成指纹后误伤正常用户。
+		if (isAdMainstreamDomainValue(value)) continue;
 		if (type === 'domain') {
 			// 域名还要有真域名形态（含点）—— 「找我」这种标成 domain 的直接丢掉。
 			if (!asHost.includes('.')) continue;
@@ -39305,11 +39324,11 @@ function collectAdLLMSecondEvidence(input, current) {
 			hits.push('同一招揽词复读 ' + repeat.count + ' 次（' + repeat.word + '）');
 		}
 	}
-	// ② 指纹库命中。文案见 evaluateAdRisk：'+N 指纹库命中：...'
-	const reasons = Array.isArray(current?.reasons) ? current.reasons : [];
-	if (reasons.some((r) => /^\+[0-9]/.test(String(r).trim()) && String(r).includes('指纹库命中'))) {
-		hits.push('指纹库命中');
-	}
+	// ② 指纹库命中。只认强指纹（非单词、weight >= 0.8）；llm-candidate 等 0.5 弱指纹
+	// 不能作为第二证据让模型单独定罪，否则普通平台短链（如 v.douyin.com）会被误封。
+	const strongFingerprint = (Array.isArray(current?.fingerprintHits) ? current.fingerprintHits : [])
+		.some((hit) => hit && hit.singleWord !== true && Number(hit.weight) >= AD_FINGERPRINT_BAN_WEIGHT);
+	if (strongFingerprint) hits.push('指纹库命中');
 	// ②-b 确定性广告规则：与正文 AI 的第二证据同源，让模型判广告+引文核对通过时，
 	// 强规则可以作为独立证据落地（如私聊主号/双向机器人、新澳彩金、网贷群呼料子等）。
 	if (text.trim()) {
@@ -39422,14 +39441,19 @@ async function recordAdLLMCandidates(env, features, input) {
 async function promoteAdLLMCandidates(env) {
 	try {
 		const now = Math.floor(Date.now() / 1000);
-		const res = await env.DB.prepare(
-			'INSERT OR IGNORE INTO ad_fingerprints '
-			+ '(fingerprint, type, value, weight, confidence, source, created_at, updated_at) '
-			+ "SELECT fingerprint, type, value, ?, 1, 'llm-candidate', ?, ? FROM ad_llm_candidates "
-			+ 'WHERE promoted = 0 AND hits >= ? AND LENGTH(value) >= ?')
-			.bind(AD_LLM_FEATURE_PROMOTE_WEIGHT, now, now,
-				AD_LLM_FEATURE_PROMOTE_HITS, AD_LLM_FEATURE_PROMOTE_LEN).run();
-		const moved = Number(res?.meta?.changes || res?.changes || 0);
+		const pending = await env.DB.prepare(
+			'SELECT fingerprint, type, value FROM ad_llm_candidates WHERE promoted = 0 AND hits >= ? AND LENGTH(value) >= ?')
+			.bind(AD_LLM_FEATURE_PROMOTE_HITS, AD_LLM_FEATURE_PROMOTE_LEN).all();
+		const rows = (pending?.results || []).filter((row) => !isAdMainstreamDomainValue(row.value));
+		let moved = 0;
+		for (const row of rows) {
+			const res = await env.DB.prepare(
+				'INSERT OR IGNORE INTO ad_fingerprints '
+				+ '(fingerprint, type, value, weight, confidence, source, created_at, updated_at) '
+				+ 'VALUES (?, ?, ?, ?, 1, ?, ?, ?)')
+				.bind(row.fingerprint, row.type, row.value, AD_LLM_FEATURE_PROMOTE_WEIGHT, 'llm-candidate', now, now).run();
+			moved += Number(res?.meta?.changes || res?.changes || 0);
+		}
 		await env.DB.prepare(
 			'UPDATE ad_llm_candidates SET promoted = 1 '
 			+ 'WHERE promoted = 0 AND hits >= ? AND LENGTH(value) >= ?')
@@ -39464,6 +39488,7 @@ async function promoteAdLLMCandidatesFromPayload(env, payload) {
 			const norm = normalizeAdFingerprintValue(row.value);
 			if (!norm || norm.length < AD_LLM_FEATURE_MIN_LEN) return false;
 			if (row.type === 'phone') return false;   // 号码型不做正文子串匹配（与 matchAdFingerprints 同口径）
+			if (isAdMainstreamDomainValue(row.value)) return false;
 			return haystack.includes(norm);
 		});
 		if (!matched.length) return 0;
@@ -46392,7 +46417,7 @@ async function evaluateAdSuspect(env, input, options = {}) {
 		detectionPayload.domains = extractAdDomains(String(detectionPayload.name || ''));
 		reasons.push('正文与简介完整命中主人确认的正常反例，仅否证这两个文字位置');
 	}
-	const fingerprint = await matchAdFingerprints(env, detectionPayload, { config,
+	const fingerprint = await matchAdFingerprints(env, detectionPayload, { config, whitelist,
 		originalPayload: normalTextFeedback ? { ...payload, bio: '', text: '' } : payload });
 	if (fingerprint.hits.length) {
 		score += fingerprint.score;
