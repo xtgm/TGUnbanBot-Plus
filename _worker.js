@@ -13924,13 +13924,15 @@ async function adPendingMessageAlreadyHandled(env, payload) {
 	const userId = String(payload?.from?.id || '');
 	const msgId = Number(payload?.message_id) || 0;
 	if (!env?.DB || !chatId || !userId) return false;
-	if (msgId > 0) {
-		try {
-			const raw = await readAdScanState(env, adBodyTraceKey(chatId, msgId), 'null');
-			const trace = raw ? JSON.parse(raw) : null;
-			if (trace && /封禁|禁言/.test(String(trace.action || ''))) return true;
-		} catch (_) { /* 痕迹缺失时继续查黑名单 */ }
-	}
+		if (msgId > 0) {
+			try {
+				const raw = await readAdScanState(env, adBodyTraceKey(chatId, msgId), 'null');
+				const trace = raw ? JSON.parse(raw) : null;
+				// trace.action 在禁言/封禁后、清扫原消息之前写入，不能单凭它判定「已处理」；
+				// 必须确认原消息删除也已落账（messageDeleted=true），否则交给补判做清理补偿。
+				if (trace && /封禁|禁言/.test(String(trace.action || '')) && trace.messageDeleted === true) return true;
+			} catch (_) { /* 痕迹缺失时继续查黑名单 */ }
+		}
 	try {
 		const entry = await env.DB.prepare('SELECT auto_case_id FROM group_blacklist WHERE chat_id=? AND user_id=? LIMIT 1')
 			.bind(chatId, userId).first();
@@ -13953,6 +13955,23 @@ async function adPendingMessageAlreadyHandled(env, payload) {
 		if (row) return true;
 	} catch (_) { /* 消息缓存不可读时不阻断补判 */ }
 	return false;
+}
+
+// 超时发生在「已禁言/封禁、trace 已写，但原消息还没删」的窗口时，补判只做清理补偿，
+// 不重跑整套检测、不重复通知/学习。返回待清理现场或 null。
+async function adPendingMessageCleanupPending(env, payload) {
+	const chatId = String(payload?.chat?.id || '');
+	const userId = String(payload?.from?.id || '');
+	const msgId = Number(payload?.message_id) || 0;
+	if (!env?.DB || !chatId || !userId || msgId <= 0) return null;
+	try {
+		const raw = await readAdScanState(env, adBodyTraceKey(chatId, msgId), 'null');
+		const trace = raw ? JSON.parse(raw) : null;
+		if (!trace || String(trace.user || '') !== userId) return null;
+		if (!/封禁|禁言/.test(String(trace.action || ''))) return null;
+		if (trace.messageDeleted === true) return null;
+		return { chatId, userId, msgId };
+	} catch (_) { return null; }
 }
 
 async function processAdPendingDetectionRow(env, ctx, row, ready = null) {
@@ -14028,9 +14047,16 @@ async function processAdPendingDetectionRow(env, ctx, row, ready = null) {
 			})(), AD_RESUME_DETECT_BUDGET_MS, 'timeout');
 			handled = verdict === 'done';
 		} else {
-			// detectAdOnMessage 返回 false 只代表「这次没定罪」，不是失败；
-			// 旧实现只认 true 为完成，把干净的现场也重试到上限再 dropped。
-			if (await adPendingMessageAlreadyHandled(env, payload)) {
+			// 先看是不是「已禁言但原消息未确认删除」的超时窗口：只补清理，不重跑检测。
+			const cleanupPending = await adPendingMessageCleanupPending(env, payload);
+			if (cleanupPending) {
+				const cleanup = await cleanupCurrentChatUserMessages(env, cleanupPending.chatId, cleanupPending.userId, [cleanupPending.msgId]);
+				const triggerFailure = (cleanup?.errors || []).find((item) => Number(item?.messageId) === cleanupPending.msgId);
+				if (!triggerFailure) {
+					try { await saveAdCaseTrace(env, { chatId: cleanupPending.chatId, messageId: cleanupPending.msgId, messageDeleted: true }); } catch (_) { /* 痕迹回写失败不影响已删除事实 */ }
+					handled = true;
+				}
+			} else if (await adPendingMessageAlreadyHandled(env, payload)) {
 				handled = true;
 			} else {
 				const verdict = await raceWithTimeout(detectAdOnMessage(payload, env, ctx), AD_RESUME_DETECT_BUDGET_MS, 'timeout');
@@ -14177,6 +14203,11 @@ async function processAdMissedRemediation(env) {
 				if (moderation?.ok === true) {
 					result = listed && !owned ? 'already_blacklisted_muted' : 'muted';
 					try { await recordDisposalsFromBanResults(env, [{ groupId: gid, ok: true }]); } catch (_) { /* 统计失败不影响补处置 */ }
+					// 漏检补处置同步撤回原广告消息（缓存消息 + mids 兜底）；失败只记日志，不回退禁言/黑名单。
+					try {
+						const fallbackMids = String(mids || '').split(/[,\s]+/).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0);
+						await cleanupCurrentChatUserMessages(env, gid, uid, fallbackMids);
+					} catch (error) { console.warn('[漏检补处置] 撤回消息失败 ' + gid + '/' + uid + ': ' + formatD1SchemaError(error)); }
 				} else {
 					const err = String(moderation?.error || 'mute_failed').slice(0, 240);
 					if (attempts + 1 >= AD_MISSED_REMEDIATION_MAX_ATTEMPTS) { status = 'failed'; result = 'mute_failed'; lastError = err; }
@@ -28318,6 +28349,27 @@ function isAdA6ApiVariant(value) {
 	return normalizeAdBrandText(value).includes('a6api');
 }
 
+// 已确认漏检过的资料卡广告形态（2026-12-26）：私聊主号/双向机器人、新澳娱乐彩金、
+// 幼女萝莉色情引流、视频 API 引流。只收语义明确、正常用户不会写的组合，避免放宽误伤。
+function adKnownProfileAdReason(value) {
+	const source = String(value || '');
+	if (!source) return '';
+	// 私聊主号 + 双向联系机器人：项目私聊主号 / 业务联系 / 广告号不聊天 / 合作交流联系主号
+	if (/(?:项目私聊主号|业务联系|广告号不聊天|合作交流联系主号)/i.test(source)
+		&& /(?:双向联系|机器人|bot)/i.test(source)
+		&& /@[A-Za-z0-9_]{3,}/.test(source)) return '私聊主号/双向机器人引流';
+	// 新澳娱乐/新澳国际 + 彩金/邀请码/官网/客服
+	if (/(?:新澳娱乐|新澳国际|新澳彩|新澳六合彩)/i.test(source)
+		&& /(?:彩金|邀请码|官网|APP|客服|注册礼)/i.test(source)) return '新澳娱乐/彩金推广';
+	// 幼女/萝莉类非法色情引流
+	if (/(?:幼女|呦女|强奸萝莉|处女破处|学生自慰|教室做爱)/i.test(source)
+		&& /(?:视频|看片|群|客服|搜索|@|初高中生|萝莉|做爱)/i.test(source)) return '幼女/萝莉色情引流';
+	// 视频 API 讨论群引流
+	if (/(?:视频\s*api|视频接口)/i.test(source)
+		&& /(?:讨论交流|交流群|t\.me\/)/i.test(source)) return '视频API引流';
+	return '';
+}
+
 // 平台自身域名：结构上不该被当作广告特征，绝不学入指纹库，也不计链接可疑分。
 // 与用户可维护的 ad_domain_whitelist 分离 —— 后者是「这个群认为无害」，
 // 本名单是「学它必然造成大面积误伤」，因此不允许被用户误删。
@@ -32206,7 +32258,9 @@ function scoreAdProfile(profile, options = {}) {
 	// 并取消技术豁免词减分（与 adExemptAnalysis 的 a6api 全词规则保持一致）。
 	const a6ApiBrand = isAdA6ApiVariant(combined);
 	if (a6ApiBrand) add(10, 'A6API 品牌变体（不区分大小写/全半角/同形字/变体字符）');
-	let exemptHits = a6ApiBrand ? [] : countAdKeywordHits(combined, AD_EXEMPT_KEYWORDS).filter((word) => adAsciiWordPresent(combined, word));
+	const knownProfileAd = adKnownProfileAdReason(combined);
+	if (knownProfileAd) add(10, '确定性资料卡规则：' + knownProfileAd);
+	let exemptHits = (a6ApiBrand || knownProfileAd) ? [] : countAdKeywordHits(combined, AD_EXEMPT_KEYWORDS).filter((word) => adAsciiWordPresent(combined, word));
 	// 【2026-11-25 主人重申】资料卡（昵称 + 简介）贴私有群 / 私有频道邀请链接 = 广告硬特征。
 	// 主人原话：「正常用户是不可能会在自己的资料卡上贴有私密的链接的。」
 	// 所以不再因为「同时写了公开频道链接」或「塞了足够多技术豁免词」而保留 -3 豁免：
@@ -33454,7 +33508,7 @@ async function loadAdFingerprints(env, options = {}) {
 			// 固定加载：全部 domain + 人工/sban/seed/learnlast + 常规 top 500，按指纹去重。
 			const sqlList = [
 				"SELECT fingerprint, type, value, weight, match_count, false_positive_count, confidence, source FROM ad_fingerprints WHERE type='domain'",
-				"SELECT fingerprint, type, value, weight, match_count, false_positive_count, confidence, source FROM ad_fingerprints WHERE source IN ('manual','sban','seed','learnlast') ORDER BY confidence DESC, match_count DESC LIMIT 500",
+				"SELECT fingerprint, type, value, weight, match_count, false_positive_count, confidence, source FROM ad_fingerprints WHERE source IN ('manual','spam','sban','seed','learnlast') ORDER BY confidence DESC, match_count DESC LIMIT 1500",
 				'SELECT fingerprint, type, value, weight, match_count, false_positive_count, confidence, source FROM ad_fingerprints ORDER BY confidence DESC, match_count DESC LIMIT 500'
 			];
 			const responses = [];
@@ -35170,8 +35224,8 @@ const AD_STRONG_RULE_BRAND_RE = /(?:claude|anthropic|openai|chatgpt|gpt-?[45]|ge
 // 交易词只收明确买卖/渠道/报价动作；api key / 账号 这类名词不算，避免「OpenAI API Key 怎么申请」误伤。
 // 注意：接码 / KYC / 开卡 / 报价单独都不命中，交给组合规则判断（主人口径 2026-12-19）。
 const AD_STRONG_RULE_COMMERCE_RE = /(?:收购|出售|转售|回收|出租|低价|低至|渠道|货源|批发|代充|充值|共享|合租|拼车|注册机|大量|库存|中转|号池|官渠)/i;
-const AD_STRONG_RULE_JOB_RE = /(?:招聘|招收|急招|急需|诚招|招人|群管理员|客服|助理|员工|水房|刷单|刷礼物|就能干|来就干|兼职|副业)/i;
-const AD_STRONG_RULE_PAY_RE = /(?:八十油|80油|\d+\s*(?:油|u|usdt)|油一天|日结|日薪|时薪|工资|待遇|日赚|日入|月入|一天\s*\d+\s*[kKwW万千]|每天.{0,4}\d+\s*[kKwW万]|\d+\s*[kKwW]\s*(?:一天|每天)?|3000|5000|9千|9仟)/i;
+const AD_STRONG_RULE_JOB_RE = /(?:招聘|招收|急招|急需|诚招|招人|召人|召募|群管理员|客服|助理|员工|水房|刷单|刷礼物|就能干|来就干|兼职|副业)/i;
+const AD_STRONG_RULE_PAY_RE = /(?:八十油|80油|\d+\s*(?:油|u|usdt)|油一天|日结|日薪|时薪|工资|待遇|日赚|日入|月入|一天\s*\d+\s*[kKwW万千]|每天.{0,4}\d+\s*[kKwW万]|\d+\s*[kKwW]\s*(?:一天|每天)?|3000|5000|9千|9仟|每天稳定\s*\d+(?:\.\d+)?|稳定\s*\d{3,})/i;
 const AD_STRONG_RULE_GAMBLE_RE = /(?:跑分|洗钱|代收|代付|水房|车队|卡接|卡池|收码|收款码|黑分|负号|输钱|上岸|带单|下注|盘口|博彩|六合|百家乐|狗庄|上分|下分|大水平台|电子社区|pg之家|戒赌中心|算力彩票|彩票外挂|合彩|合菜|六合彩|新澳彩|澳彩|劫持量|U币担保|u币担保|找担保|公群担保|担保公群)/i;
 // 色情只收明确交易/招揽词；「色情内容危害」这类讨论不会仅凭「色情」命中。
 const AD_STRONG_RULE_PORN_RE = /(?:探花|操逼|會操|会操|招嫖|嫖娼|包夜|上门服务|裸聊|约炮|楼凤|外围|收色量|收色粉|色粉交流|金莱联盟)/i;
@@ -35295,8 +35349,48 @@ function detectStrongAdRule(text) {
 		return { hit: true, type: '违禁品交易', reason: '商品词与价格/交易同现' };
 	}
 	// 4) 虚假招聘/兼职：招聘词 + 报酬 + 招揽
-	if (job && pay && (contact || /(来|联系|私聊|报名|认真|踏实|干|做|靠谱|就能干)/.test(joined))) {
+	if (job && (pay || money) && (contact || /(来|联系|私聊|报名|认真|踏实|干|做|靠谱|就能干)/.test(joined))) {
 		return { hit: true, type: '虚假招聘', reason: '招聘词与报酬/招揽同现' };
+	}
+	// 4a) 摄影/拍照任务单计价招揽
+	if (/(?:摄影|拍照|拍摄).{0,40}(?:任务单|元\s*[\/／每]?\s*张|100\s*[—\-~至]\s*900)/i.test(joined)
+		&& (money || contact || /报名|联系|@/.test(joined))) {
+		return { hit: true, type: '虚假招聘', reason: '摄影/拍照任务单计价招揽' };
+	}
+	// 4a2) 网贷/群呼数据料子招揽
+	if (/(?:网贷|贷款).{0,10}(?:群呼|料子|数据)|群呼.{0,4}料子|网贷群呼/i.test(compact)
+		&& /(?:千\d|添加|包|赔|稳定|来|收|需)/i.test(compact)) {
+		return { hit: true, type: '灰产数据', reason: '网贷/群呼数据招揽' };
+	}
+	// 4a3) 「做这个不想发财都难 @xxx」收益承诺+联系入口
+	if (/(?:做这个|搞这个).{0,6}(?:不想|想不)?发财都难/i.test(compact)
+		&& (contact || /@/.test(joined))) {
+		return { hit: true, type: '引流推广', reason: '收益承诺与联系入口同现' };
+	}
+	// 4a4) 自动化搞U项目
+	if (/(?:自动化搞u|搞u项目|自动化搞usdt|搞usdt项目)/i.test(compact)) {
+		return { hit: true, type: '诈骗跑分洗钱', reason: '自动化搞U项目招揽' };
+	}
+	// 4a5) 私聊主号/双向机器人引流
+	if (/(?:项目私聊主号|业务联系|广告号不聊天|合作交流联系主号)/i.test(joined)
+		&& /(?:双向联系|机器人|@[A-Za-z0-9_]{3,}bot)/i.test(joined)
+		&& /@[A-Za-z0-9_]{3,}/.test(joined)) {
+		return { hit: true, type: '引流推广', reason: '私聊主号/双向机器人引流' };
+	}
+	// 4a6) 新澳娱乐/新澳国际彩金推广
+	if (/(?:新澳娱乐|新澳国际|新澳彩|新澳六合彩)/i.test(joined)
+		&& /(?:彩金|邀请码|官网|app|客服|注册礼)/i.test(joined)) {
+		return { hit: true, type: '赌博跑分洗钱', reason: '新澳娱乐/彩金推广' };
+	}
+	// 4a7) 幼女/萝莉色情引流
+	if (/(?:幼女|呦女|强奸萝莉|处女破处|学生自慰|教室做爱)/i.test(joined)
+		&& /(?:视频|看片|群|客服|搜索|@|初高中生|萝莉|做爱)/i.test(joined)) {
+		return { hit: true, type: '色情招嫖', reason: '幼女/萝莉色情引流' };
+	}
+	// 4a8) 视频 API 讨论群引流
+	if (/(?:视频\s*api|视频接口).{0,12}(?:讨论交流|交流群)/i.test(joined)
+		&& /t\.me\/|@/.test(joined)) {
+		return { hit: true, type: '引流推广', reason: '视频API讨论群引流' };
 	}
 	// 4b) 拍违停/挪车/车牌、刷礼物：只认明确短语，不拿「拍照」「拍卖」泛匹配
 	if (/(?:拍违停|拍挪车|拍车牌|帮拍|代拍)(?:电话)?/i.test(compact)
@@ -39205,6 +39299,12 @@ function collectAdLLMSecondEvidence(input, current) {
 	const reasons = Array.isArray(current?.reasons) ? current.reasons : [];
 	if (reasons.some((r) => /^\+[0-9]/.test(String(r).trim()) && String(r).includes('指纹库命中'))) {
 		hits.push('指纹库命中');
+	}
+	// ②-b 确定性广告规则：与正文 AI 的第二证据同源，让模型判广告+引文核对通过时，
+	// 强规则可以作为独立证据落地（如私聊主号/双向机器人、新澳彩金、网贷群呼料子等）。
+	if (text.trim()) {
+		const strongRule = detectStrongAdRule(text);
+		if (strongRule?.hit) hits.push('强广告规则：' + String(strongRule.reason || strongRule.type || '命中'));
 	}
 	// ⑤ 资料卡挂的频道 / 群 / bot 自己的内容是广告，或已有广告案底（2026-11）。
 	// 这是被挂号【自己写的】标题与简介，由 inspectAdLinkContent 用代码验出，不来自模型。
@@ -47334,6 +47434,7 @@ async function saveAdCaseTrace(env, input = {}) {
 	if (input.notice) trace.notice = String(input.notice);
 	if (input.noticeMarkup) trace.noticeMarkup = input.noticeMarkup;
 	if (Array.isArray(input.noticeChunks) && input.noticeChunks.length) trace.noticeChunks = input.noticeChunks.slice();
+	if (input.messageDeleted !== undefined) trace.messageDeleted = input.messageDeleted === true;
 	await writeAdScanState(env, key, JSON.stringify(trace), trace.at);
 	return trace;
 }
@@ -49417,15 +49518,20 @@ async function enforceAdDetection(env, input, evaluation, options = {}) {
 			messageDeletion=triggerFailure
 				?{ok:false,error:String(triggerFailure.error||'删除失败'),cleanup:messageCleanup}
 				:{ok:true,cleanup:messageCleanup};
-		} catch (error) {
-			console.error('[广告检测] 清扫本人消息失败，回退单条删除:', error);
-			if (triggerMessageId) {
-				try { messageDeletion=await deleteMessage(chatId, triggerMessageId); }
-				catch (fallbackError) { console.error('[广告检测] 删除触发消息失败:', fallbackError); }
+			} catch (error) {
+				console.error('[广告检测] 清扫本人消息失败，回退单条删除:', error);
+				if (triggerMessageId) {
+					try { messageDeletion=await deleteMessage(chatId, triggerMessageId); }
+					catch (fallbackError) { console.error('[广告检测] 删除触发消息失败:', fallbackError); }
+				}
 			}
 		}
-	}
-	await deleteAdScreening(env, userId);
+		// 把「原消息已删除」写进现场痕迹：补判据此判断是否还需要清理补偿。
+		if (triggerMessageId > 0 && messageDeletion?.ok === true) {
+			try { await saveAdCaseTrace(env, { chatId, messageId: triggerMessageId, message: input?.message, messageDeleted: true }); }
+			catch (_) { /* 痕迹回写失败不影响已删除事实 */ }
+		}
+		await deleteAdScreening(env, userId);
 	console.log(
 		'[广告检测] 已处置 user=' + userId + ' chat=' + chatId
 		+ ' layer=' + evaluation.layer + ' score=' + evaluation.score
