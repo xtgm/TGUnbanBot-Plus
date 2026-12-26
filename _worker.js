@@ -17127,6 +17127,8 @@ function adLearningBodySignal(evaluation, rawText, options = {}) {
 	const interrogative = AD_LEARNING_BODY_INTERROGATIVE_RE.test(source);
 	const normalLife = AD_LEARNING_BODY_NORMAL_LIFE_RE.test(source);
 	const hardPattern = adLearningHardPattern(source);
+	const platformAbuse = adPlatformAbuseServiceAd(source);
+	if (platformAbuse) return { code: 'platform_abuse', detail: '正文平台灰产服务：' + platformAbuse };
 	// 技术语境豁免不能把「招代理 / 下款 / 解封频道」这类明确投放话术一起放过：
 	// 只允许硬话术兜底命中；普通技术讨论（节点订阅、代理配置）仍在这里直接拒绝。
 	if (contextExempt) {
@@ -19845,10 +19847,196 @@ async function learnAdTextSkeleton(env, payload, options = {}) {
 	}
 }
 
+// ===== 原体变体模板（2026-12-26）=====
+// 自动从已确认广告正文学习 canonical/骨架；后续变体通过归一化、骨架、别名、模糊相似度
+// 自动归回原体，不依赖第一主人逐条提交。第一主人 /spam 只在自动漏检时补录新变体。
+const D1_AD_VARIANT_TEMPLATE_INIT = new WeakMap();
+const AD_VARIANT_TEMPLATE_CACHE = new WeakMap();
+const AD_VARIANT_TEMPLATE_CACHE_TTL_MS = 60000;
+async function ensureAdVariantTemplateTable(env) {
+	if (!env?.DB) return false;
+	const cached = D1_AD_VARIANT_TEMPLATE_INIT.get(env.DB);
+	if (cached) return cached;
+	const init = (async () => {
+		try {
+			await runD1SchemaStatement(env, 'ad_variant_templates',
+				"CREATE TABLE IF NOT EXISTS ad_variant_templates (canonical_hash TEXT PRIMARY KEY, canonical TEXT NOT NULL, compact TEXT NOT NULL, skeleton TEXT NOT NULL DEFAULT '', variants TEXT NOT NULL DEFAULT '[]', aliases TEXT NOT NULL DEFAULT '{}', source TEXT NOT NULL DEFAULT 'auto', owner_confirmed INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
+			return true;
+		} catch (error) {
+			console.error('[变体模板] 建表失败:', error?.message || error);
+			return false;
+		}
+	})();
+	return rememberD1Initialization(D1_AD_VARIANT_TEMPLATE_INIT, env.DB, init);
+}
+function hasAdVariantObfuscation(value) {
+	const raw = String(value || '');
+	if (!raw) return false;
+	if (/[\u3400-\u4dbf\uf900-\ufaff\u200b-\u200f\u2060\ufeff]/u.test(raw)) return true;
+	if (/[\/|\\]/.test(raw) && /[\u4e00-\u9fff]/.test(raw)) return true;
+	if (/[A-Za-z]/.test(raw) && /[\u4e00-\u9fff]/.test(raw)) return true;
+	const variant = normalizeAdVariantText(raw);
+	if (variant && variant !== raw) return true;
+	const deob = deobfuscateAdCharSplit(raw);
+	if (deob && deob !== raw) return true;
+	return false;
+}
+function buildAdVariantSignature(rawText) {
+	const raw = String(rawText ?? '').trim();
+	if (!raw) return null;
+	let text = deobfuscateAdCharSplit(raw) || raw;
+	const variant = normalizeAdVariantText(text);
+	if (variant) text = variant;
+	text = toAdSimplified(text) || text;
+	text = foldAdHomoglyphs(text) || text;
+	const compact = text.toLowerCase().replace(/[\s\p{P}\p{S}\p{Cf}]+/gu, '').slice(0, 200);
+	if (!compact) return null;
+	const skeleton = buildAdTextSkeleton(raw, 200) || '';
+	return { raw, canonical: text.trim().slice(0, 200), compact, hash: adTextHash(compact), skeleton };
+}
+function adVariantSimilarity(a, b) {
+	const x = String(a || ''), y = String(b || '');
+	if (!x || !y) return 0;
+	if (x === y) return 1;
+	if (x.length < 2 || y.length < 2) return 0;
+	const grams = (s) => {
+		const m = new Map();
+		for (let i = 0; i < s.length - 1; i++) { const g = s.slice(i, i + 2); m.set(g, (m.get(g) || 0) + 1); }
+		return m;
+	};
+	const A = grams(x), B = grams(y);
+	let inter = 0, total = 0;
+	for (const [g, n] of A) { total += n; const m = B.get(g) || 0; if (m) inter += Math.min(n, m); }
+	for (const n of B.values()) total += n;
+	const bigram = total ? (2 * inter) / total : 0;
+	// 编辑距离相似度：短句换一个生僻字/形近字（I 䒕莳/上仟 vs I 苏莳/上千）时
+	// bigram 只有 0.5，但实际只差一个字，应按 0.8 命中。
+	const n = x.length, m = y.length;
+	const dp = new Array(m + 1);
+	for (let j = 0; j <= m; j++) dp[j] = j;
+	for (let i = 1; i <= n; i++) {
+		let prev = dp[0]; dp[0] = i;
+		for (let j = 1; j <= m; j++) {
+			const temp = dp[j];
+			dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + (x[i - 1] === y[j - 1] ? 0 : 1));
+			prev = temp;
+		}
+	}
+	const lev = 1 - dp[m] / Math.max(n, m);
+	return Math.max(bigram, lev);
+}
+async function loadAdVariantTemplates(env) {
+	if (!env?.DB || !await ensureAdVariantTemplateTable(env)) return [];
+	try {
+		const value = await loadAdCachedValue(AD_VARIANT_TEMPLATE_CACHE, env.DB, AD_VARIANT_TEMPLATE_CACHE_TTL_MS, async () => {
+			const { results } = await env.DB.prepare('SELECT canonical_hash,canonical,compact,skeleton,variants,aliases,source,owner_confirmed FROM ad_variant_templates WHERE active=1 ORDER BY updated_at DESC LIMIT 1500').all();
+			return (results || []).map((row) => {
+				let variants = [], aliases = {};
+				try { variants = JSON.parse(row.variants || '[]'); } catch (_) { variants = []; }
+				try { aliases = JSON.parse(row.aliases || '{}'); } catch (_) { aliases = {}; }
+				return { canonical_hash: String(row.canonical_hash || ''), canonical: String(row.canonical || ''), compact: String(row.compact || ''),
+					skeleton: String(row.skeleton || ''), variants: Array.isArray(variants) ? variants : [],
+					aliases: aliases && typeof aliases === 'object' ? aliases : {}, source: String(row.source || ''),
+					owner_confirmed: Number(row.owner_confirmed) || 0 };
+			});
+		});
+		return Array.isArray(value) ? value : [];
+	} catch (error) {
+		console.error('[变体模板] 读取失败:', error?.message || error);
+		return [];
+	}
+}
+async function matchAdVariantTemplate(env, rawText) {
+	const none = { matched: false, kind: '', key: '', canonical: '', similarity: 0 };
+	const sig = buildAdVariantSignature(rawText);
+	if (!sig || sig.compact.length < 4) return none;
+	const templates = await loadAdVariantTemplates(env);
+	if (!templates.length) return none;
+	let best = null;
+	for (const t of templates) {
+		let kind = '', sim = 1;
+		if (sig.hash === t.canonical_hash) kind = 'exact';
+		else if (sig.skeleton && t.skeleton && Math.min(sig.skeleton.length, t.skeleton.length) >= 4
+			&& (sig.skeleton === t.skeleton || sig.skeleton.includes(t.skeleton) || t.skeleton.includes(sig.skeleton))) kind = 'skeleton';
+		else {
+			let rewritten = sig.compact;
+			if (t.aliases) for (const [k, v] of Object.entries(t.aliases)) {
+				const from = String(k || '').toLowerCase(), to = String(v || '').toLowerCase();
+				if (from && to) rewritten = rewritten.split(from).join(to);
+			}
+			if (rewritten === t.compact) kind = 'alias';
+			else {
+				sim = adVariantSimilarity(rewritten, t.compact);
+				const need = t.owner_confirmed ? 0.7 : 0.82;
+				if (sig.compact.length >= 4 && t.compact.length >= 4 && sim >= need) kind = 'fuzzy';
+			}
+		}
+		if (!kind) continue;
+		const rank = kind === 'exact' ? 4 : kind === 'skeleton' ? 3 : kind === 'alias' ? 2 : 1;
+		const score = rank * 100 + sim * 10;
+		if (!best || score > best.score) best = { matched: true, kind, key: t.canonical_hash, canonical: t.canonical, similarity: Number(sim.toFixed(3)), score };
+	}
+	return best || none;
+}
+async function learnAdVariantTemplate(env, rawText, options = {}) {
+	const sig = buildAdVariantSignature(rawText);
+	if (!sig || sig.compact.length < 4) return { learned: 0, reason: 'too_short' };
+	const owner = options.ownerConfirmed === true;
+	const normalWords = /^(?:你好|您好|在吗|签到|打卡|收到|谢谢|好的|好|ok|okay|哈哈|嗯|在|早安|晚安|早上好|晚上好|大家好)+$/i;
+	if (normalWords.test(sig.compact)) return { learned: 0, reason: 'normal_short' };
+	if (AD_LEARNING_BODY_NORMAL_LIFE_RE.test(String(rawText || ''))) return { learned: 0, reason: 'normal_life' };
+	const hasSignal = owner
+		? (Boolean(adLearningBodySignal(null, rawText, {})) || Boolean(adPlatformAbuseServiceAd(rawText)) || hasAdVariantObfuscation(rawText))
+		: options.textConfirmed === true;
+	if (!hasSignal) return { learned: 0, reason: 'not_confirmed' };
+	if (!await ensureAdVariantTemplateTable(env)) return { learned: 0, reason: 'table' };
+	const templates = await loadAdVariantTemplates(env);
+	let match = null;
+	for (const t of templates) {
+		if (sig.hash === t.canonical_hash) { match = { t, kind: 'exact' }; break; }
+		if (sig.skeleton && t.skeleton && Math.min(sig.skeleton.length, t.skeleton.length) >= 4
+			&& (sig.skeleton === t.skeleton || sig.skeleton.includes(t.skeleton) || t.skeleton.includes(sig.skeleton))) { match = { t, kind: 'skeleton' }; break; }
+		const sim = adVariantSimilarity(sig.compact, t.compact);
+		if (sig.compact.length >= 4 && t.compact.length >= 4 && sim >= (t.owner_confirmed ? 0.74 : 0.82)) { match = { t, kind: 'fuzzy' }; break; }
+	}
+	const now = Math.floor(Date.now() / 1000);
+	try {
+		if (match) {
+			const variants = Array.isArray(match.t.variants) ? match.t.variants.slice() : [];
+			if (!variants.includes(sig.raw)) variants.push(sig.raw);
+			await env.DB.prepare('UPDATE ad_variant_templates SET variants=?, owner_confirmed=CASE WHEN ?=1 THEN 1 ELSE owner_confirmed END, updated_at=? WHERE canonical_hash=?')
+				.bind(JSON.stringify(variants.slice(-50)), owner ? 1 : 0, now, match.t.canonical_hash).run();
+			AD_VARIANT_TEMPLATE_CACHE.delete(env.DB);
+			return { learned: 1, merged: true, key: match.t.canonical_hash, kind: match.kind };
+		}
+		await env.DB.prepare('INSERT INTO ad_variant_templates(canonical_hash,canonical,compact,skeleton,variants,aliases,source,owner_confirmed,active,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,1,?,?) ON CONFLICT(canonical_hash) DO UPDATE SET canonical=excluded.canonical, compact=excluded.compact, skeleton=excluded.skeleton, variants=excluded.variants, source=excluded.source, owner_confirmed=CASE WHEN excluded.owner_confirmed=1 THEN 1 ELSE ad_variant_templates.owner_confirmed END, active=1, updated_at=excluded.updated_at')
+			.bind(sig.hash, sig.canonical, sig.compact, sig.skeleton, JSON.stringify([sig.raw]), '{}', String(options.source || 'auto'), owner ? 1 : 0, now, now).run();
+		AD_VARIANT_TEMPLATE_CACHE.delete(env.DB);
+		return { learned: 1, merged: false, key: sig.hash };
+	} catch (error) {
+		console.error('[变体模板] 学习失败:', error?.message || error);
+		return { learned: 0, reason: 'error' };
+	}
+}
+
+async function clearAdVariantTemplateOnIgnore(env, rawText) {
+	if (!env?.DB) return;
+	try {
+		if (!(await ensureAdVariantTemplateTable(env))) return;
+		const sig = buildAdVariantSignature(rawText);
+		if (!sig?.hash) return;
+		await env.DB.prepare('UPDATE ad_variant_templates SET active=0, updated_at=? WHERE canonical_hash=?')
+			.bind(Math.floor(Date.now() / 1000), sig.hash).run();
+		AD_VARIANT_TEMPLATE_CACHE.delete(env.DB);
+	} catch (_) { /* 变体回滚失败不影响其它纠错 */ }
+}
 async function clearAdTextSkeletonOnIgnore(env, payload, options = {}) {
 	const raw = String(payload?.text || '');
+	if (!env?.DB) return { ok: true, removed: 0 };
+	// 短正文可能没有骨架，但变体模板仍必须随 /ignore 一起撤销。
+	await clearAdVariantTemplateOnIgnore(env, raw);
 	const keys = new Set([payload?.textSkeleton, payload?.matchedTextSkeleton, buildAdTextSkeleton(raw, 200)].filter(Boolean));
-	if (!env?.DB || !keys.size) return { ok: true, removed: 0 };
+	if (!keys.size) return { ok: true, removed: 0 };
 	if (!(await ensureAdTextSkeletonTables(env))) return { ok: false, removed: 0 };
 	try {
 		// 同一正文可能命中多个长短模板，包括缓存窗口外的旧模板，须在数据库中一起撤。
@@ -28393,6 +28581,9 @@ function adKnownProfileAdReason(value) {
 	if (/(?:收|收购|出售|回收|出|卖).{0,10}(?:key|keys|api|账号|额度|token)/i.test(source)
 		&& /(?:gpt|gemini|claude|openai|anthropic|api)/i.test(source)
 		&& /(?:t\.me\/|@|频道|合作|联系)/i.test(source)) return 'AI Key/账号收售引流';
+	// 正规平台 + 灰产服务（抖音代刷/刷粉/解封/收号/账号交易/代运营等）
+	const platformAbuse = adPlatformAbuseServiceAd(source);
+	if (platformAbuse) return platformAbuse;
 	return '';
 }
 
@@ -28968,6 +29159,23 @@ function classifyAdProfileSlots(profile = {}) {
 		personalChat: classifyAdTaxonomy([personalChat?.title, personalChat?.about].filter(Boolean).join(' ')),
 		links: classifyAdTaxonomy(linkText),
 	};
+	// 平台灰产服务：频道/群/个人频道标题简介里「平台词 + 代刷/刷粉/解封/收号/代运营」
+	// 或「点我进公群 + 0风险项目」直接作为硬分类，不依赖单字平台词。
+	const linkPlatformAbuse = adPlatformAbuseServiceAd(linkText);
+	if (linkPlatformAbuse) {
+		slots.links = { ...slots.links, categories: [...new Set([...(slots.links.categories || []), 'platform_abuse'])],
+			severity: Math.max(5, Number(slots.links.severity) || 0), hard: true,
+			labels: [...new Set([...(slots.links.labels || []), '平台灰产服务·' + linkPlatformAbuse])],
+			hardCount: Math.max(1, Number(slots.links.hardCount) || 0) };
+	}
+	const personalText = [personalChat?.title, personalChat?.about].filter(Boolean).join(' ');
+	const personalPlatformAbuse = adPlatformAbuseServiceAd(personalText);
+	if (personalPlatformAbuse) {
+		slots.personalChat = { ...slots.personalChat, categories: [...new Set([...(slots.personalChat.categories || []), 'platform_abuse'])],
+			severity: Math.max(5, Number(slots.personalChat.severity) || 0), hard: true,
+			labels: [...new Set([...(slots.personalChat.labels || []), '平台灰产服务·' + personalPlatformAbuse])],
+			hardCount: Math.max(1, Number(slots.personalChat.hardCount) || 0) };
+	}
 	// 【2026-11-26 头像识图】头像 OCR 里「点我赚米 / 主页赚钱 / 头像福利」这类吆喝不在正文词表里，
 	// 但它是直接画在头像上的广告。这里补一条只认「赚钱/福利」语义的判据，纯「进群/私聊」导流不算。
 	// 只提升 avatar 槽位，不改变 nickname/username 的既有边界。
@@ -30967,6 +31175,13 @@ function normalizeAdVariantText(text) {
 	if (!source) return '';
 	const result = source
 		.replace(/來/g, '来')
+		.replace(/曰/g, '日')
+		.replace(/収/g, '收')
+		.replace(/帶/g, '带')
+		.replace(/漲/g, '涨')
+		.replace(/唰/g, '刷')
+		.replace(/掃/g, '扫')
+		.replace(/讚/g, '赞')
 		// 【2026-12-22 线上漏放】「六彩合」是「六合彩」的倒序规避写法。
 		// 放在统一变体入口，让正文/资料卡/灰产专线/识图 OCR/强规则共用一份还原，
 		// 不再出现「只补了某一张词表，另一条通道仍漏」的分叉。
@@ -31218,6 +31433,38 @@ function adAmbiguousPornAdContext(value) {
 	if (!countAdKeywordHits(source, AD_AMBIGUOUS_PORN_WORDS).length) return false;
 	if (AD_AMBIGUOUS_PORN_DISCUSSION_RE.test(source)) return false;
 	return AD_AMBIGUOUS_PORN_AD_RE.test(source);
+}
+
+// ===== 平台灰产服务广告（2026-12-26）=====
+// 正规平台本身不是广告词；但「平台词 + 代刷/刷粉/解封/收号/账号交易/代运营」是灰产服务。
+// 单看平台不判、单看服务词不直接判；两者同现（或频道 CTA + 风险承诺）才归为同一类型。
+const AD_PLATFORM_ABUSE_PLATFORM_RE = /(?:抖音|快手|小红书|哔哩哔哩|b站|微博|微信|支付宝|钉钉|电报|飞机|淘宝|天猫|京东|拼多多|美团|大众点评|饿了么|携程|去哪儿|飞猪|同程|马蜂窝|盒马|唯品会|苏宁|闲鱼|转转|得物|58同城|滴滴|高德|百度|腾讯|网易|知乎|豆瓣|贴吧|头条|西瓜视频|虎牙|斗鱼|陌陌|探探|学习通|超星|知网|(?:^|[^a-z0-9_])(?:douyin|tiktok|kuaishou|xiaohongshu|xhs|bilibili|weibo|wechat|weixin|alipay|qq|telegram|tg|whatsapp|discord|twitch|reddit|snapchat|youtube|instagram|facebook|twitter|steam|epic|playstation|xbox|12306|amazon|ebay|shopee|lazada|soul|appstore|googleplay|google play|paypal|netflix|spotify|chatgpt|openai|claude|gemini|midjourney)(?=$|[^a-z0-9_]))/i;
+const AD_PLATFORM_ABUSE_SERVICE_RE = /(?:代刷|代唰|带刷|刷粉|涨粉|涨粉絲|买粉|买粉絲|刷赞|刷讚|刷播放|刷阅读|刷订阅|刷观看|刷销量|刷好评|刷评分|刷单|刷量|刷人气|刷礼物|刷步数|刷时长|收.{0,6}号|出.{0,6}号|买.{0,6}号|卖.{0,6}号|收.{0,6}账号|出.{0,6}账号|账号交易|帐号交易|账号出租|账号租借|成品号|白号|老号|实名号|批量号|号商|解封|代解封|解封号|解封账号|账号申诉|解除限制|代实名|过认证|过验证|过人脸|代过脸|代过人脸|养号|刷权重|上热门|dou\+代投|会员代开|代充|低价充值)/i;
+// 这些服务词本身可能是正常功能/普通服务（微信群发、微信代付、淘宝代运营），
+// 必须再带频道 CTA 或风险承诺才算广告，避免把正常讨论当灰产。
+const AD_PLATFORM_ABUSE_SOFT_SERVICE_RE = /(?:代运营|代发|代投放|代推广|群发|拉群|引流|代付|代练|代打|代抽|代肝|代挂|代抢|代预约|代挂号|代排队|代写|代考)/i;
+const AD_PLATFORM_ABUSE_CTA_RE = /(?:点我进公群|进公群|公群|进群|加群|私聊|加V|加微|加薇|加我|点我|来兄弟看过来)/i;
+const AD_PLATFORM_ABUSE_RISK_RE = /(?:0风险|零风险|来兄弟看过来|日入|日赚|月入|包赔|稳赚|躺赚|高回报)/i;
+// 正常用户在群里问「抖音解封怎么弄」「微信群发怎么用」不是广告；有明确招揽/报价时仍抓。
+const AD_PLATFORM_ABUSE_QUESTION_RE = /(?:怎么|如何|为什么|为啥|多久|能不能|可以吗|是什么|什么意思|教程|方法|步骤|求助|请问|吗[？?]?$|[？?]$)/i;
+const AD_PLATFORM_ABUSE_SOLICIT_RE = /(?:专业|接单|收费|价格|多少钱|低价|秒解|秒刷|秒出|包解|包过|包成功|包售后|长期接单|长期稳定|出售|收购|回收|收号|出号|卖号)/i;
+function adPlatformAbuseServiceAd(value) {
+	const raw = String(value || '');
+	if (!raw) return '';
+	const variants = [raw, normalizeAdVariantText(raw) || raw, toAdSimplified(raw) || raw, foldAdHomoglyphs(raw) || raw].filter(Boolean);
+	for (const item of variants) {
+		const source = String(item).toLowerCase();
+		const platform = AD_PLATFORM_ABUSE_PLATFORM_RE.test(source);
+		const cta = AD_PLATFORM_ABUSE_CTA_RE.test(source);
+		const risk = AD_PLATFORM_ABUSE_RISK_RE.test(source);
+		if (platform && AD_PLATFORM_ABUSE_SERVICE_RE.test(source)) {
+			if (!cta && !risk && AD_PLATFORM_ABUSE_QUESTION_RE.test(source) && !AD_PLATFORM_ABUSE_SOLICIT_RE.test(source)) continue;
+			return '平台+灰产服务';
+		}
+		if (platform && AD_PLATFORM_ABUSE_SOFT_SERVICE_RE.test(source) && (cta || risk)) return '平台+灰产服务';
+		if (cta && risk) return '频道引流话术';
+	}
+	return '';
 }
 
 // ===== 身份查杀（identity）：昵称 + 简介，单类命中即封 =====
@@ -32095,6 +32342,9 @@ async function inspectAdLinkContent(env, link) {
 	const source = scoped.text;
 	const found = [];
 	if (hasAdPrivateInviteLink(body)) found.push('私有邀请链接');
+	// 平台词 + 灰产服务 / 频道 CTA + 风险承诺：用原始 title+about，避免平台词被词豁免剥掉后漏判。
+	const platformAbuse = adPlatformAbuseServiceAd(body);
+	if (platformAbuse) found.push(platformAbuse);
 	const businessHits = countAdKeywordHits(source, AD_BUSINESS_KEYWORDS);
 	if (businessHits.length) found.push('行业词 ' + businessHits.slice(0, 3).join('/'));
 	// 【2026-11-25】实物批发类标题同样是被挂号自己写的门面，与行业词同层记录。
@@ -32274,7 +32524,8 @@ function scoreAdProfileLinks(links) {
 		//    与 ② 互斥：② 已经给过 +2 的同一条简介不再算第二遍；已确认案底的只给 +3。
 		const adContent = Array.isArray(link.adContent) ? link.adContent : [];
 		if (isAdSlot && !confirmed && !aboutSolicit && !goodsSlot && adContent.length) {
-			add(2, '挂的 @' + handle + '（' + kind + '「' + title.slice(0, 30) + '」）内容是广告：'
+			const strongPlatformAbuse = adContent.some((item) => /平台\+灰产服务|频道引流话术/.test(String(item || '')));
+			add(strongPlatformAbuse ? 10 : 2, '挂的 @' + handle + '（' + kind + '「' + title.slice(0, 30) + '」）内容是广告：'
 				+ adContent.slice(0, 3).join('、'));
 			scoredHandles.push(handle);
 		}
@@ -32565,7 +32816,9 @@ function scoreAdMessageText(text, options = {}) {
 	if (a6ApiBrand) add(10, '正文含 A6API 品牌变体（不区分大小写/全半角/同形字/变体字符）');
 	const ambiguousPornAd = adAmbiguousPornAdContext(source);
 	if (ambiguousPornAd) add(10, '福利姬 + 明确广告语境');
-	let exemptHits = (a6ApiBrand || ambiguousPornAd) ? [] : countAdKeywordHits(source, AD_EXEMPT_KEYWORDS).filter((word) => adAsciiWordPresent(source, word));
+	const platformAbuseAd = adPlatformAbuseServiceAd(source);
+	if (platformAbuseAd) add(10, '平台灰产服务广告：' + platformAbuseAd);
+	let exemptHits = (a6ApiBrand || ambiguousPornAd || platformAbuseAd) ? [] : countAdKeywordHits(source, AD_EXEMPT_KEYWORDS).filter((word) => adAsciiWordPresent(source, word));
 	// 【2026-11-25 统一口径】与资料卡侧同一条硬规则：t.me 豁免只保护公开账号链接，
 	// 私有邀请形态（t.me/+、joinchat）一律不吃。原条件里的 !hasAdPublicTelegramLink
 	// 让「同时写公开频道」成了私密链接的免罪符 —— 就是主人说的「豁免是 t.me
@@ -34388,6 +34641,19 @@ async function learnAdOperatorSnapshot(env, targetUserId, message, options = {})
 			out.learned+=Number(learn?.learned||0);
 		}
 		out.skeletons = Number((await step('skeleton:'+adTextHash(text),()=>learnAdTextSkeleton(env, payload, { source: 'manual' })))?.learned||0);
+		// 第一主人 /spam 是自动漏检时的兜底：正文自身证据弱但带变体/混淆特征时，
+		// 也把这条变体挂到原体模板，后续同原体变体自动识别；正常短句/问候在这里被拒绝。
+		try {
+			const variantText = String(text || rawSnapshotText || '').trim();
+			const variantLearn = variantText ? await step('variant:'+adTextHash(variantText),()=>learnAdVariantTemplate(env, variantText, {
+				source: 'manual', ownerConfirmed: true, textConfirmed: true
+			})) : null;
+			out.variants = Number(variantLearn?.learned || 0);
+			if (!bodyConfirmed && variantLearn?.learned && variantText) {
+				const norm = normalizeAdFingerprintValue(variantText);
+				if (norm && !out.confirmedBodyLines.includes(norm)) out.confirmedBodyLines.push(norm);
+			}
+		} catch (_) { /* 变体学习失败不影响封禁本职 */ }
 
 		// 【人工指令 = 参与学习（2026-10-18 乙方案）】把第⑥层候选池里与这次载荷命中的候选
 		// 立即转正为真指纹（weight 0.5，只计分不定罪）。
@@ -35457,6 +35723,8 @@ function buildStrongRuleProbes(text) {
 function detectStrongAdRule(text) {
 	const source = String(text || '').trim();
 	if (!source) return { hit: false };
+	const platformAbuse = adPlatformAbuseServiceAd(source);
+	if (platformAbuse) return { hit: true, type: '平台灰产服务', reason: platformAbuse === '平台+灰产服务' ? '平台词与灰产服务词同现' : '频道 CTA 与风险承诺同现' };
 	const probes = buildStrongRuleProbes(source);
 	const joined = probes.join('\n');
 	const compact = probes
@@ -46867,12 +47135,14 @@ async function evaluateAdSuspect(env, input, options = {}) {
 	}
 
 	const bodySkeleton = await matchAdTextSkeleton(env, text);
+	const bodyVariant = text ? await matchAdVariantTemplate(env, text) : { matched: false };
 	const evaluation = {
 		verdict,
 		score,
 		layer: convictLayer,
 		reasons,
 		bodySkeleton,
+		bodyVariant,
 		threshold: config.scoreThreshold,
 		// 【2026-11-26 误封修复】完整正常反例命中标记。正文 AI 送审前读到它
 		// 就直接跳过，不再把已经确认正常的内容送模型二次定罪。
@@ -46972,7 +47242,37 @@ async function evaluateAdSuspect(env, input, options = {}) {
 			evaluation.positionEvidence[key].reasons.push('完整正常反例否证本位置');
 		}
 	}
+	// 平台灰产服务 / 频道 CTA+风险承诺：平台词本身豁免，但组合成立即广告，直接作为硬位置证据。
+	if (!proxyShare && !normalTextFeedback) {
+		const platformPositions = [
+			['name', [displayName, profile.username].filter(Boolean).join(' ')],
+			['bio', String(profile.bio || '')],
+			['text', text]
+		];
+		for (const [key, value] of platformPositions) {
+			const platformAbuse = adPlatformAbuseServiceAd(value);
+			if (!platformAbuse) continue;
+			addAdPositionEvidence(evaluation, key, 10, '平台灰产服务广告：' + platformAbuse);
+			markAdPositionHardBan(evaluation, key);
+		}
+		const linkPlatformAbuse = (Array.isArray(profile.adLinks) ? profile.adLinks : []).some((link) => {
+			const content = Array.isArray(link?.adContent) ? link.adContent.join(' ') : '';
+			return /平台\+灰产服务|频道引流话术/.test(content)
+				|| Boolean(adPlatformAbuseServiceAd([link?.title, link?.about].filter(Boolean).join(' ')));
+		});
+		if (linkPlatformAbuse) {
+			addAdPositionEvidence(evaluation, 'bio', 10, '挂载频道/群标题简介为平台灰产服务广告');
+			markAdPositionHardBan(evaluation, 'bio');
+		}
+	}
 	if (evaluation.bodySkeleton?.matched) addAdPositionEvidence(evaluation, 'text', 6, '已学正文骨架命中');
+	if (evaluation.bodyVariant?.matched && !proxyShare && !normalTextFeedback) {
+		const variantStrong = ['exact', 'skeleton', 'alias'].includes(evaluation.bodyVariant.kind)
+			|| (evaluation.bodyVariant.kind === 'fuzzy' && Number(evaluation.bodyVariant.similarity) >= 0.8);
+		addAdPositionEvidence(evaluation, 'text', variantStrong ? 10 : 6,
+			'已学原体变体命中（' + evaluation.bodyVariant.kind + '，相似度 ' + evaluation.bodyVariant.similarity + '）');
+		if (variantStrong) markAdPositionHardBan(evaluation, 'text');
+	}
 	return rejudgeAdPositionEvidence(evaluation);
 }
 
@@ -49028,8 +49328,24 @@ async function learnAdFeaturesOnVerdict(env, evaluation, options = {}) {
 		}));
 		skeletons = Number(learnedSkeleton?.learned)||0;
 	} catch (_) { errors.push('skeleton'); }
+	let variants = 0;
+	try {
+		const rawVariantText = String(textLearningPayload?.text || '').trim();
+		if (rawVariantText) {
+			const textConfirmed = options.ownerConfirmed === true || evaluation?.verdict === 'ban'
+				|| (evaluation?.positionEvidence
+					? evaluation.positionEvidence.text?.exempt !== true && Number(evaluation.positionEvidence.text?.grade) >= 3
+					: false);
+			const learnedVariant = await step('variant',()=>learnAdVariantTemplate(env, rawVariantText, {
+				source: options.ownerConfirmed ? 'manual' : 'auto',
+				ownerConfirmed: options.ownerConfirmed === true,
+				textConfirmed
+			}));
+			variants = Number(learnedVariant?.learned) || 0;
+		}
+	} catch (_) { errors.push('variant'); }
 	progress.complete=errors.length===0&&!yielded;progress.errors=errors;
-	return { learned, sampleAdded, badges, avatars, images, shapes, links, packs, skeletons, complete:progress.complete };
+	return { learned, sampleAdded, badges, avatars, images, shapes, links, packs, skeletons, variants, complete:progress.complete };
 }
 
 // === 处置执行 ===
