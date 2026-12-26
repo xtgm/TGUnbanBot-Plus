@@ -568,6 +568,21 @@ export default {
 					有成员状态变更: Boolean(update.chat_member),
 					有按钮回调: Boolean(update.callback_query)
 				}));
+				// 【2026-12-26 waitUntil 取消根治】入群/成员事件是第一道防线的慢路径
+				// （资料 + 头像 + 通知 + 学习经常超过 webhook 响应后的 30 秒 waitUntil 窗口）。
+				// 生产 Queue 绑定支持 sendBatch；把这类低频事件交给 Queue（15 分钟 wall-time）
+				// 直接 await 处理，不再受 waitUntil 30 秒取消影响。测试/无 Queue 环境保持原 waitUntil 路径。
+				const isJoinUpdate = Boolean(update.chat_member)
+					|| (Array.isArray(update.message?.new_chat_members) && update.message.new_chat_members.length > 0);
+				if (isJoinUpdate && env?.BULK_QUEUE && typeof env.BULK_QUEUE.send === 'function'
+					&& typeof env.BULK_QUEUE.sendBatch === 'function') {
+					try {
+						await env.BULK_QUEUE.send({ type: 'telegram_join_update', update, url: request.url });
+						return new Response('OK');
+					} catch (error) {
+						console.warn('[Webhook] 入群更新转 Queue 失败，回退 waitUntil: ' + String(error?.message || error));
+					}
+				}
 
 				// 【2026-11-19 秒回】Webhook 只等 1.5 秒就返回 200，实际处置全部挂在 waitUntil 上继续跑。
 				// 以前等 50 秒：Telegram 串行投递同一 webhook 的下一条 update，这里一等，
@@ -715,6 +730,13 @@ export default {
 			if(body.type==='drill_report'){await runAdDryRunReportJob(env,Number(body.rowId));continue;}
 			if(body.type==='ad_body_judge'){await judgeAdBodyAsync(env,String(body.bodyText||''),body.input||{});continue;}
 			if(body.type==='ad_pending_wake'){await processAdPendingDetectionById(env,ctx,String(body.id||''));continue;}
+			if(body.type==='telegram_join_update'){
+				const joinUpdate=body.update||{};
+				await handleBotSelfJoin(joinUpdate,env);
+				if(joinUpdate.chat_member)await handleChatMemberUpdate(joinUpdate.chat_member,env,ctx);
+				else if(joinUpdate.message)await handleMessage(joinUpdate.message,env,ctx,String(body.url||''));
+				continue;
+			}
 			if (body.type === 'drill_close') {
 				try {
 					// 【2026-11-25 终态收口】不重投；未收完的会话由 cron 扫 ad_dryrun_sessions.next_at 续跑。
