@@ -28355,8 +28355,7 @@ function isAdMainstreamDomainValue(value) {
 	if (!/^(?:https?:\/\/[^\s]+|(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:[/?#][^\s]*)?)$/i.test(source)) return false;
 	const domains = extractAdDomains(source);
 	if (!domains.length) return false;
-	const seed = new Set(AD_DOMAIN_WHITELIST_SEED);
-	return domains.every((domain) => isAdPlatformDomain(domain) || isAdDomainWhitelisted(domain, seed));
+	return domains.every((domain) => isAdPlatformDomain(domain) || isAdDomainWhitelisted(domain, AD_DOMAIN_WHITELIST_SEED_SET));
 }
 
 // 已确认漏检过的资料卡广告形态（2026-12-26）：私聊主号/双向机器人、新澳娱乐彩金、
@@ -29509,9 +29508,11 @@ const AD_RANDOM_USERNAME_SCORE = 0;
 
 const AD_DOMAIN_CANDIDATE_RE = /(?:https?:\/\/)?(?:[A-Za-z0-9_-]+\.)+[A-Za-z]{2,}(?:\/[^\s]*)?/g;
 
-// 域名白名单预置种子：AI 模型站 / 国内外官方站 / 视频站 / 图片站 / Telegram 官方。
-// 建表时一次性写入，避免空白名单状态下正常用户贴官方链接被计分。
+// 域名白名单预置种子：只写注册主域/官方短链，子域自动继承。
+// 多国品牌（Google/Amazon/...）走下方正则；政府/教育走公共后缀；
+// Cloudflare 官方自有域名全部列出，不用危险的通配符。
 const AD_DOMAIN_WHITELIST_SEED = [
+	// —— 原有种子 ——
 	'github.com', 'gitlab.com', 'gitee.com', 'npmjs.com', 'pypi.org', 'stackoverflow.com',
 	'anthropic.com', 'claude.ai', 'openai.com', 'chatgpt.com', 'gemini.google.com',
 	'huggingface.co', 'deepseek.com', 'moonshot.cn', 'bigmodel.cn', 'aliyun.com',
@@ -29520,7 +29521,124 @@ const AD_DOMAIN_WHITELIST_SEED = [
 	'163.com', 'sina.com.cn', 'zhihu.com', 'juejin.cn', 'csdn.net', 'cnblogs.com',
 	'youtube.com', 'youtu.be', 'bilibili.com', 'b23.tv', 'douyin.com', 'vimeo.com',
 	'netflix.com', 'imgur.com', 'unsplash.com', 'pixiv.net', 'flickr.com', 'sm.ms',
-	'telegram.org', 'telegram.me', 'core.telegram.org', 'wikipedia.org', 'archive.org'
+	'telegram.org', 'telegram.me', 'core.telegram.org', 'wikipedia.org', 'archive.org',
+	// —— 国内短视频/社交/直播/社区 ——
+	'iesdouyin.com', 'tiktok.com', 'kuaishou.com', 'gifshow.com', 'xiaohongshu.com', 'xhslink.com',
+	'weibo.com', 'weibo.cn', 't.cn', 'weixin.com', 'wechat.com', 'acfun.cn', 'ixigua.com', 'toutiao.com',
+	'iqiyi.com', 'iq.com', 'youku.com', 'mgtv.com', 'douyu.com', 'huya.com', 'yy.com', 'zhanqi.tv',
+	'meipai.com', 'miaopai.com', 'pearvideo.com', 'douban.com', 'hupu.com', 'v2ex.com', 'nga.cn',
+	'okjike.com', 'maimai.cn', 'immomo.com', 'soulapp.cn', 'taptap.com', 'taptap.cn',
+	'huaban.com', 'zcool.com.cn', 'duitang.com',
+	// —— 国内资讯/搜索/教育/电商/支付/出行/招聘/音乐/办公/政务 ——
+	'sohu.com', '126.com', 'ifeng.com', 'thepaper.cn', 'people.com.cn', 'xinhuanet.com', 'cctv.com',
+	'chinanews.com.cn', 'china.com.cn', 'huanqiu.com', 'guancha.cn', 'jiemian.com', 'caixin.com',
+	'36kr.com', 'huxiu.com', 'sspai.com', 'ithome.com', 'mydrivers.com', 'cnbeta.com', 'ifanr.com',
+	'segmentfault.com', 'oschina.net', 'infoq.cn', '51cto.com', 'ruanyifeng.com', 'icourse163.org',
+	'xuetangx.com', 'youdao.com', 'iciba.com', 'hujiang.com', 'tmall.com', 'tb.cn', 'pinduoduo.com',
+	'yangkeduo.com', '1688.com', 'alibaba.com', 'aliexpress.com', 'suning.com', 'vip.com', 'dewu.com',
+	'alipay.com', 'unionpay.com', 'meituan.com', 'dianping.com', 'ele.me', 'ctrip.com', 'trip.com',
+	'fliggy.com', 'qunar.com', '12306.cn', 'didiglobal.com', 'didichuxing.com', 'amap.com',
+	'zhipin.com', 'lagou.com', '51job.com', 'liepin.com', 'zhaopin.com', '58.com', 'ganji.com',
+	'lianjia.com', 'ke.com', 'anjuke.com', 'fang.com', 'mi.com', 'huawei.com', 'oppo.com', 'vivo.com',
+	'kugou.com', 'kuwo.cn', 'ximalaya.com', 'qingting.fm', 'lizhi.fm', 'feishu.cn', 'larksuite.com',
+	'dingtalk.com', 'wps.cn', 'wps.com', 'aliyundrive.com', 'quark.cn', '115.com', 'tencent.com',
+	'tencentcloud.com', 'huaweicloud.com', 'qweather.com', 'weather.com.cn', 'sina.cn',
+	// —— 国际社交/视频/社区/官方短链 ——
+	'x.com', 'twitter.com', 't.co', 'facebook.com', 'fb.com', 'fb.me', 'messenger.com', 'instagram.com',
+	'threads.net', 'whatsapp.com', 'wa.me', 'twitch.tv', 'kick.com', 'dailymotion.com', 'disneyplus.com',
+	'hulu.com', 'primevideo.com', 'max.com', 'paramountplus.com', 'peacocktv.com', 'spotify.com',
+	'soundcloud.com', 'bandcamp.com', 'deezer.com', 'tidal.com', 'pandora.com', 'last.fm', 'audible.com',
+	'reddit.com', 'redd.it', 'pinterest.com', 'pin.it', 'snapchat.com', 'discord.com', 'discord.gg',
+	'linkedin.com', 'lnkd.in', 'tumblr.com', 'quora.com', 'medium.com', 'substack.com', 'bsky.app',
+	'vk.com', 'vk.ru', 'ok.ru', 'line.me', 'kakao.com', 'naver.com', 'viber.com', 'signal.org',
+	'threema.ch', 'mail.ru', 'dzen.ru', 'rutube.ru', 'ivi.ru', 'kinopoisk.ru', '2gis.ru', 'avito.ru',
+	'ozon.ru', 'wildberries.ru', 'sberbank.ru', 'tinkoff.ru', 'gosuslugi.ru',
+	// —— 国际技术/开发者/云/AI ——
+	'githubusercontent.com', 'github.dev', 'bitbucket.org', 'sourceforge.net', 'codeberg.org',
+	'crates.io', 'rubygems.org', 'packagist.org', 'nuget.org', 'apache.org', 'nodejs.org', 'python.org',
+	'golang.org', 'go.dev', 'rust-lang.org', 'java.com', 'oracle.com', 'openjdk.org', 'docker.com',
+	'kubernetes.io', 'helm.sh', 'ubuntu.com', 'debian.org', 'archlinux.org', 'fedoraproject.org',
+	'redhat.com', 'linux.org', 'kernel.org', 'gnu.org', 'nginx.org', 'postgresql.org', 'mysql.com',
+	'redis.io', 'mongodb.com', 'sqlite.org', 'stackexchange.com', 'superuser.com', 'serverfault.com',
+	'w3.org', 'whatwg.org', 'vercel.com', 'netlify.com', 'heroku.com', 'digitalocean.com', 'ibm.com',
+	'azure.com', 'office.com', 'office365.com', 'microsoftonline.com', 'sharepoint.com', 'live.com',
+	'skype.com', 'visualstudio.com', 'notion.so', 'figma.com', 'canva.com', 'adobe.com', 'slack.com',
+	'trello.com', 'atlassian.com', 'zoom.us', 'webex.com', 'teamviewer.com', 'anydesk.com',
+	'grammarly.com', 'deepl.com', 'speedtest.net', 'virustotal.com', 'abuse.ch', 'urlscan.io',
+	'kimi.com', 'zhipuai.cn', 'ollama.com', 'perplexity.ai', 'midjourney.com', 'cursor.com',
+	'groq.com', 'x.ai', 'mistral.ai', 'cohere.com', 'stability.ai', 'runwayml.com', 'elevenlabs.io',
+	'suno.com', 'udio.com', 'replicate.com', 'together.ai', 'fireworks.ai', 'openrouter.ai', 'kaggle.com',
+	// —— 国际搜索/新闻/教育 ——
+	'bing.com', 'msn.com', 'aol.com', 'duckduckgo.com', 'opera.com', 'bbc.com', 'bbc.co.uk', 'cnn.com',
+	'reuters.com', 'apnews.com', 'nytimes.com', 'theguardian.com', 'washingtonpost.com', 'bloomberg.com',
+	'wsj.com', 'ft.com', 'economist.com', 'time.com', 'forbes.com', 'businessinsider.com', 'npr.org',
+	'cnbc.com', 'foxnews.com', 'nbcnews.com', 'cbsnews.com', 'usatoday.com', 'dailymail.co.uk',
+	'telegraph.co.uk', 'independent.co.uk', 'spiegel.de', 'bild.de', 'welt.de', 'zeit.de', 'faz.net',
+	'sueddeutsche.de', 'lemonde.fr', 'lefigaro.fr', 'france24.com', 'elpais.com', 'elmundo.es',
+	'corriere.it', 'repubblica.it', 'ansa.it', 'nhk.or.jp', 'asahi.com', 'yomiuri.co.jp', 'nikkei.com',
+	'aljazeera.com', 'indiatimes.com', 'ndtv.com', 'hindustantimes.com', 'globo.com', 'uol.com.br',
+	'seznam.cz', 'wp.pl', 'wikimedia.org', 'wikidata.org', 'khanacademy.org', 'coursera.org', 'edx.org',
+	'udemy.com', 'duolingo.com', 'quizlet.com', 'ted.com', 'arxiv.org', 'nature.com', 'science.org',
+	'ieee.org', 'acm.org', 'jstor.org', 'springer.com', 'wiley.com', 'sciencedirect.com',
+	'researchgate.net', 'dictionary.com', 'merriam-webster.com', 'cambridge.org', 'britannica.com',
+	'canada.ca', 'un.org', 'who.int', 'worldbank.org', 'imf.org', 'oecd.org', 'unicef.org', 'unesco.org',
+	'icrc.org',
+	// —— 国际电商/支付/生活/出行/娱乐/办公 ——
+	'ebay.com', 'etsy.com', 'walmart.com', 'target.com', 'bestbuy.com', 'homedepot.com', 'ikea.com',
+	'nike.com', 'adidas.com', 'shopify.com', 'temu.com', 'shein.com', 'shopee.com', 'lazada.com',
+	'tokopedia.com', 'mercadolibre.com', 'mercadolivre.com.br', 'flipkart.com', 'paypal.com',
+	'stripe.com', 'visa.com', 'mastercard.com', 'wise.com', 'revolut.com', 'airbnb.com', 'booking.com',
+	'agoda.com', 'expedia.com', 'tripadvisor.com', 'uber.com', 'lyft.com', 'skyscanner.com', 'kayak.com',
+	'marriott.com', 'hilton.com', 'ihg.com', 'accor.com', 'yelp.com', 'zillow.com', 'indeed.com',
+	'glassdoor.com', 'fiverr.com', 'upwork.com', 'freelancer.com', 'eventbrite.com', 'calendly.com',
+	'usps.com', 'ups.com', 'fedex.com', 'dhl.com', 'weather.com', 'accuweather.com', 'weather.gov',
+	'openstreetmap.org', 'mapbox.com', 'espn.com', 'nba.com', 'nfl.com', 'mlb.com', 'fifa.com',
+	'olympics.com', 'premierleague.com', 'uefa.com', 'imdb.com', 'rottentomatoes.com', 'goodreads.com',
+	'wattpad.com', 'fandom.com', 'chess.com', 'roblox.com', 'epicgames.com', 'steamcommunity.com',
+	'steampowered.com', 'playstation.com', 'xbox.com', 'nintendo.com', 'ea.com', 'ubisoft.com',
+	'riotgames.com', 'blizzard.com', 'battle.net', 'supercell.com', 'itch.io', 'gmail.com',
+	'googlemail.com', 'outlook.com', 'hotmail.com', 'icloud.com', 'me.com', 'proton.me',
+	'protonmail.com', 'zoho.com', 'dropbox.com', 'box.com', 'mega.nz', 'mediafire.com',
+	// —— Cloudflare 官方自有域名（全部）——
+	'cloudflare.net', 'cloudflare-dns.com', 'cloudflareinsights.com', 'cloudflareclient.com',
+	'cloudflarestream.com', 'cloudflareapps.com', 'cloudflarechallenge.com', 'cloudflarestatus.com',
+	'cloudflarecp.com', 'cloudflare-quic.com', 'cloudflareaccess.com', 'r2.dev', 'trycloudflare.com',
+	'cfargotunnel.com', 'argotunnel.com', 'one.one.one.one', 'cloudflare-ipfs.com', 'cf-ipfs.com',
+	'imagedelivery.net', 'videodelivery.net',
+	// —— 官方短链补充 ——
+	'amzn.to', 'goo.gl', 'g.page', 'forms.gle', 'share.google'
+];
+const AD_DOMAIN_WHITELIST_SEED_SET = new Set(AD_DOMAIN_WHITELIST_SEED);
+
+// 受信任的政府/教育/公共机构后缀：覆盖所有 *.gov.cn / *.edu.cn / *.gov.uk / *.ac.uk 等，
+// 不需要逐条列学校/政府网站。仅限受监管的公共后缀，绝不放 com/net/org 这类开放 TLD。
+const AD_DOMAIN_WHITELIST_SUFFIXES = [
+	'gov', 'edu', 'mil', 'int',
+	'gov.cn', 'edu.cn', 'ac.cn', 'gov.hk', 'edu.hk', 'gov.tw', 'edu.tw',
+	'gov.uk', 'ac.uk', 'gov.au', 'edu.au', 'gc.ca', 'gouv.fr', 'gouv.qc.ca',
+	'go.jp', 'ac.jp', 'go.kr', 'ac.kr', 'gov.br', 'edu.br', 'gob.es', 'edu.es',
+	'gob.mx', 'gov.in', 'gov.sg', 'gov.za', 'gov.ru', 'gov.tr', 'edu.tr',
+	'gov.il', 'ac.il', 'gov.ua', 'edu.ua', 'gov.pl', 'edu.pl', 'gov.cz', 'edu.cz',
+	'gov.hu', 'edu.hu', 'gov.ro', 'edu.ro', 'gov.gr', 'edu.gr', 'gov.pt', 'edu.pt',
+	'gov.ie', 'edu.ie', 'gov.nl', 'gov.se', 'edu.se', 'gov.no', 'edu.no',
+	'gov.dk', 'edu.dk', 'gov.fi', 'edu.fi', 'gov.nz', 'ac.nz', 'gov.ar', 'edu.ar',
+	'gov.co', 'edu.co', 'gov.pe', 'edu.pe', 'gov.cl', 'edu.cl', 'gov.vn', 'edu.vn',
+	'gov.ph', 'edu.ph', 'gov.id', 'ac.id', 'go.id', 'go.th', 'ac.th', 'gov.my',
+	'edu.my', 'gov.sa', 'gov.ae', 'gov.eg', 'europa.eu', 'admin.ch', 'bund.de'
+];
+
+// 多国品牌：用一条正则覆盖各国 TLD（google.co.jp / google.com.hk / amazon.de / ebay.co.uk 等），
+// 不逐个国家列域名；后缀限定 com / co.xx / com.xx / 两位国家码，防止 google.evil.com 之类混入。
+const AD_DOMAIN_WHITELIST_BRAND_PATTERNS = [
+	/^(?:[a-z0-9-]+\.)*google\.(?:com|co\.[a-z]{2}|com\.[a-z]{2}|[a-z]{2})$/i,
+	/^(?:[a-z0-9-]+\.)*amazon\.(?:com|co\.[a-z]{2}|com\.[a-z]{2}|[a-z]{2})$/i,
+	/^(?:[a-z0-9-]+\.)*yahoo\.(?:com|co\.[a-z]{2}|com\.[a-z]{2}|[a-z]{2})$/i,
+	/^(?:[a-z0-9-]+\.)*ebay\.(?:com|co\.[a-z]{2}|com\.[a-z]{2}|[a-z]{2})$/i,
+	/^(?:[a-z0-9-]+\.)*apple\.(?:com|co\.[a-z]{2}|com\.[a-z]{2}|[a-z]{2})$/i,
+	/^(?:[a-z0-9-]+\.)*shopee\.(?:com|co\.[a-z]{2}|com\.[a-z]{2}|[a-z]{2})$/i,
+	/^(?:[a-z0-9-]+\.)*lazada\.(?:com|co\.[a-z]{2}|com\.[a-z]{2}|[a-z]{2})$/i,
+	/^(?:[a-z0-9-]+\.)*rakuten\.(?:com|co\.[a-z]{2}|com\.[a-z]{2}|[a-z]{2})$/i,
+	/^(?:[a-z0-9-]+\.)*samsung\.(?:com|co\.[a-z]{2}|com\.[a-z]{2}|[a-z]{2})$/i
 ];
 
 // AI 语义层样本种子（真实广告文本，供首次部署初始化向量库）
@@ -30211,10 +30329,15 @@ function extractAdDomains(text) {
 // 因此 evil-github.com / github.com.cn / github.com.evil.tk 一律判为不在白名单，
 // 只有 github.com 与 api.github.com 这类真子域才通过。
 function isAdDomainWhitelisted(domain, whitelistSet) {
-	if (!whitelistSet || typeof whitelistSet.has !== 'function') return false;
 	const value = normalizeAdDomain(domain);
 	if (!value) return false;
 	const bare = value.startsWith('*.') ? value.slice(2) : value;
+	// 1) 政府/教育等受信任公共后缀（*.gov.cn / *.edu.cn / *.gov.uk / *.ac.uk 等）
+	if (AD_DOMAIN_WHITELIST_SUFFIXES.some((suffix) => bare === suffix || bare.endsWith('.' + suffix))) return true;
+	// 2) 多国品牌正则（google.* / amazon.* / yahoo.* / ebay.* / apple.* / shopee.* / lazada.* / rakuten.* / samsung.*）
+	if (AD_DOMAIN_WHITELIST_BRAND_PATTERNS.some((re) => re.test(bare))) return true;
+	// 3) 主域白名单（含子域继承）
+	if (!whitelistSet || typeof whitelistSet.has !== 'function') return false;
 	if (whitelistSet.has(bare)) return true;
 	const parts = bare.split('.');
 	for (let i = 1; i < parts.length - 1; i++) {
@@ -30233,12 +30356,14 @@ async function loadAdDomainWhitelist(env) {
 		const value = await loadAdCachedValue(AD_DOMAIN_WHITELIST_CACHE, env.DB, AD_WHITELIST_CACHE_TTL_MS, async () => {
 			if (!(await adDetectionReady(env))) throw new Error('域名白名单存储未就绪');
 			const { results } = await env.DB.prepare('SELECT domain FROM ad_domain_whitelist').all();
-			const set = new Set();
+			// 始终并上最新种子：D1 里已有的旧种子不会自动同步新加的官方主域，
+			// 若只返回 D1 集合，新写入 AD_DOMAIN_WHITELIST_SEED 的域名会不生效。
+			const set = new Set(AD_DOMAIN_WHITELIST_SEED);
 			for (const row of results || []) {
 				const domain = normalizeAdDomain(row?.domain);
 				if (domain) set.add(domain);
 			}
-			return set.size ? set : fallback();
+			return set;
 		});
 		return value instanceof Set ? value : fallback();
 	} catch (error) {
