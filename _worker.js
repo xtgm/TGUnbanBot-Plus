@@ -28367,6 +28367,10 @@ function adKnownProfileAdReason(value) {
 	// 视频 API 讨论群引流
 	if (/(?:视频\s*api|视频接口)/i.test(source)
 		&& /(?:讨论交流|交流群|t\.me\/)/i.test(source)) return '视频API引流';
+	// AI Key / API 额度收售、合作频道引流
+	if (/(?:收|收购|出售|回收|出|卖).{0,10}(?:key|keys|api|账号|额度|token)/i.test(source)
+		&& /(?:gpt|gemini|claude|openai|anthropic|api)/i.test(source)
+		&& /(?:t\.me\/|@|频道|合作|联系)/i.test(source)) return 'AI Key/账号收售引流';
 	return '';
 }
 
@@ -35391,6 +35395,12 @@ function detectStrongAdRule(text) {
 	if (/(?:视频\s*api|视频接口).{0,12}(?:讨论交流|交流群)/i.test(joined)
 		&& /t\.me\/|@/.test(joined)) {
 		return { hit: true, type: '引流推广', reason: '视频API讨论群引流' };
+	}
+	// 4a9) AI Key / API 额度收售、合作频道引流
+	if (/(?:收|收购|出售|回收|出|卖).{0,10}(?:key|keys|api|账号|额度|token)/i.test(joined)
+		&& /(?:gpt|gemini|claude|openai|anthropic)/i.test(joined)
+		&& (contact || /频道|合作|联系/.test(joined))) {
+		return { hit: true, type: '账号服务', reason: 'AI Key/账号收售引流' };
 	}
 	// 4b) 拍违停/挪车/车牌、刷礼物：只认明确短语，不拿「拍照」「拍卖」泛匹配
 	if (/(?:拍违停|拍挪车|拍车牌|帮拍|代拍)(?:电话)?/i.test(compact)
