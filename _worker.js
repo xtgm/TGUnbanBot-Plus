@@ -16622,7 +16622,8 @@ async function collectGlobalDryRunEvaluation(env, message, prior = null, options
 	let profile;
 	if (gateOne) profile = { ...updateProfile, profileSource: 'message_from' };
 	else try { profile = options.profile || await fetchAdUserProfile(userId, message?.from || {}, { forceRefresh:options.refreshProfile === true,
-		...(joinScreen ? {timeoutMs:5000,deferRetry:true} : {}) }); }
+		...(joinScreen ? {timeoutMs:5000,deferRetry:true}
+			: (options.normalDetection === true && !options.source ? {timeoutMs:4000,deferRetry:true} : {})) }); }
 	catch (_) { profile = { firstName: message?.from?.first_name || '', lastName: message?.from?.last_name || '', username: message?.from?.username || '', bio: '' }; }
 	const profileFetched = profile.bioFetched === true;
 	// 申请更新本身含有简介；getChat 失败时仍核验这份真实内容，但不冒充已取得头像和会员标。
@@ -16654,6 +16655,47 @@ async function collectGlobalDryRunEvaluation(env, message, prior = null, options
 			firstName: profile.firstName, lastName: profile.lastName, username: profile.username, bio: profile.bio
 		}, text }, { config: { ...config, aiEnabled: false }, whitelist, skipMissingBioPenalty: !profileFetched && !requestBio });
 		if (candidate.verdict === 'ban') joinTextEvaluation = candidate;
+	}
+	// 【2026-12-26 秒级处置】普通消息拿到资料卡后，先用「资料卡 + 正文」做一次纯规则快判；
+	// 命中即跳过头像视觉、图片/贴纸、挂载链接解析和 LLM 复核，避免 24 秒超时后补判重跑。
+	// 只用于实时消息入口（detectAdOnMessage 不带 source）；演练、cron、/spam 等仍走完整采集。
+	if (!joinTextEvaluation && options.normalDetection === true && !options.source
+		&& options.drillCollection !== true && options.forceMaterialReview !== true
+		&& String(profile.bio || '').trim()) {
+		let fastAvatar = profile.avatarId ? await readAdAvatar(env, profile.avatarId).catch(() => null) : null;
+		if (fastAvatar && String(fastAvatar.ocr_text || '').trim()) {
+			try {
+				const textHit = await matchAdAvatarText(env, fastAvatar.ocr_text);
+				if (textHit) fastAvatar = { ...fastAvatar, textHit };
+			} catch (_) { /* 头像文字缓存比对失败不阻断资料卡快判 */ }
+		}
+		const fastAvatarVisibleText = adCollectedMaterialText(fastAvatar, true);
+		const fastAvatarOwnerClean = fastAvatar?.verdict === 'clean' && ['owner', 'manual', 'group_feedback'].includes(String(fastAvatar.source || ''));
+		const fastAvatarTextOnlyRole = isAdNeutralCollectedProfileText(fastAvatarVisibleText)
+			|| AD_COLLECTED_PROFILE_ROLE_RE.test(fastAvatarVisibleText) && !hasAdIndependentHarmfulContent(fastAvatarVisibleText);
+		const fastAvatarTechnical = hasAdProtectedTechnicalContext(fastAvatarVisibleText) && !hasAdIndependentHarmfulContent(fastAvatarVisibleText);
+		const fastAvatarAd = !fastAvatarOwnerClean && (isReliableAdImageSource(fastAvatar)
+			|| !fastAvatarTextOnlyRole && !fastAvatarTechnical && isVerifiedAdAvatarRow(fastAvatar));
+		let candidate = await evaluateAdSuspect(env, {
+			profile: { firstName: profile.firstName, lastName: profile.lastName, username: profile.username, bio: profile.bio },
+			text, quotedText: getAdQuotedText(message),
+			forwardChat: message?.forward_from_chat || message?.forward_origin?.chat || null,
+			media: extractAdMedia(message),
+			contactCard: message?.contact ? { name: [message.contact.first_name, message.contact.last_name].filter(Boolean).join(' '), phone: String(message.contact.phone_number || '') } : null
+		}, { config: { ...config, aiEnabled: false }, whitelist, skipMissingBioPenalty: !profileFetched && !requestBio });
+		if (fastAvatarAd) {
+			try {
+				candidate = applyAvatarVerdict(candidate, fastAvatar);
+				if (candidate.verdict === 'ban') {
+					candidate.payload = { ...(candidate.payload || {}), avatarText: fastAvatarVisibleText, avatarId: String(profile.avatarId || '') };
+					candidate.snapshot = { ...(candidate.snapshot || {}), avatarText: fastAvatarVisibleText, avatarId: String(profile.avatarId || '') };
+				}
+			} catch (_) { /* 缓存头像判定异常时回落到完整采集 */ }
+		}
+		if (candidate.verdict === 'ban') {
+			candidate.reasons = (candidate.reasons || []).concat(['（资料卡/缓存头像快速通道命中：跳过实时头像/链接/模型等待）']);
+			joinTextEvaluation = candidate;
+		}
 	}
 	const media = extractAdMedia(message);
 	const emojiIds = extractCustomEmojiIds(message);
