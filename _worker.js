@@ -16705,7 +16705,8 @@ async function collectGlobalDryRunEvaluation(env, message, prior = null, options
 			username: profile.username, bio: profile.bio }, { whitelist, skipMissingBioPenalty: !profileFetched && !requestBio });
 		const fastAi = Boolean(config.aiEnabled && (fastAvatarAd || fastProfilePrecheck.score >= 3 || detectStrongAdRule(text).hit));
 		let candidate = await evaluateAdSuspect(env, {
-			profile: { firstName: profile.firstName, lastName: profile.lastName, username: profile.username, bio: profile.bio },
+			profile: { firstName: profile.firstName, lastName: profile.lastName, username: profile.username, bio: profile.bio,
+				personalChat: profile.personalChat || null },
 			text, quotedText: getAdQuotedText(message),
 			forwardChat: message?.forward_from_chat || message?.forward_origin?.chat || null,
 			media: extractAdMedia(message),
@@ -16994,6 +16995,7 @@ async function collectGlobalDryRunEvaluation(env, message, prior = null, options
 		evaluation.payload.customEmojiMedia = (evaluation.payload.customEmojiMedia || []).concat(badgeMaterial);
 	}
 	evaluation.payload = { ...(evaluation.payload || {}), avatarId: String(profile.avatarId || ''), badgeId,
+		personalChat: profile.personalChat && typeof profile.personalChat === 'object' ? { ...profile.personalChat } : (evaluation.payload?.personalChat || null),
 		name:[profile.firstName,profile.lastName].filter(Boolean).join(' ').trim(),username:String(profile.username||''),bio:String(profile.bio||''),text,
 		avatarText,badgeText,customEmojiText,contactHints:evaluation.contactHints||[],
 		profileLinks:(evaluationProfile.adLinks||[]).map(link=>({handle:String(link.handle||''),kind:String(link.kind||''),title:String(link.title||''),about:String(link.about||''),
@@ -33741,6 +33743,7 @@ async function prewarmCheck(env, message, profile, stats) {
 		// 会把一次 D1 / Telegram 抖动变成一条定罪依据。与 bioFetched 同一取向。
 		avatar_missing: profile.bioFetched === true && !String(profile.avatarId || ''),
 		is_premium: profile.isPremium === true,
+		personal_channel: [profile.personalChat?.title, profile.personalChat?.about].filter(Boolean).join(' ').slice(0, 200),
 		message: String(message.text || '').slice(0, 40),
 		join_hours_ago: Math.max(0, Math.round((Date.now() / 1000 - Number(stats.joinedAt || 0)) / 3600))
 	});
@@ -37541,8 +37544,8 @@ function readAdProfileCache(userId) {
 		return null;
 	}
 	// 返回副本：调用方会往 profile 上写 status，直接返回同一对象会把
-	// A 群的 status 泄漏给 B 群的下一次命中。
-	return { ...hit.profile };
+	// A 群的 status 泄漏给 B 群的下一次命中。personalChat 同样深拷贝一层。
+	return { ...hit.profile, personalChat: hit.profile.personalChat ? { ...hit.profile.personalChat } : null };
 }
 
 // 清空资料缓存。测试里模拟「用户改了 bio」时必须调用 —— 否则拿到的是 5 分钟前的旧 bio，
@@ -37593,6 +37596,7 @@ function writeAdProfileCache(userId, profile) {
 			avatarId: profile.avatarId,
 			avatarFileId: profile.avatarFileId,
 			badgeId: profile.badgeId,
+			isPremium: typeof profile.isPremium === 'boolean' ? profile.isPremium : null,
 			// 【2026-12-27 个人频道丢失修复】getChat 返回的 personal_chat 必须跟着缓存，
 			// 否则 prewarm 首次 forceRefresh 抓到后写缓存丢掉它，随后完整检测命中缓存就拿不到
 			// 个人频道；资料卡挂载的频道广告在第一道/第二道防线上会被直接漏掉。
@@ -37722,7 +37726,8 @@ async function fetchAdUserProfile(userId, fallback = {}, options = {}) {
 			profile.badgeId = String(data.emoji_status_custom_emoji_id || '');
 			if (data.personal_chat?.id) profile.personalChat = {
 				id: String(data.personal_chat.id), type: String(data.personal_chat.type || 'channel'),
-				username: String(data.personal_chat.username || ''), title: String(data.personal_chat.title || '')
+				username: String(data.personal_chat.username || ''), title: String(data.personal_chat.title || ''),
+				about: String(data.personal_chat.description || data.personal_chat.about || '')
 			};
 			profile.bioFetched = true;
 			profile.profileSource = 'telegram_getChat';
@@ -46896,11 +46901,15 @@ async function evaluateAdSuspect(env, input, options = {}) {
 		username: profile.username ? '@' + String(profile.username).replace(/^@/, '') : '',
 		bio: profile.bio || '',
 		text,
+		// 资料卡个人频道/群组：title/about/username 同样属于用户自己写的资料卡门面，
+		// 进 payload/snapshot 供上下文键、行为画像、指纹候选与通知展示共同读取。
+		personalChat: profile.personalChat && typeof profile.personalChat === 'object' ? { ...profile.personalChat } : null,
 		// 引用体正文（他引用/回复的那条别人的消息）。只喂给 quoted 通道做布尔判定，
 		// 【刻意不进 domains、不进 semanticText、不进指纹学习】—— 那段文字不是他写的，
 		// 拿它去学指纹等于把别人的话记成他的特征，也会污染 AI 语义样本库。
 		quoted: quotedText,
-		domains: extractAdDomains([displayName, profile.bio, text].filter(Boolean).join('\n')),
+		domains: extractAdDomains([displayName, profile.bio, text,
+			profile.personalChat?.title, profile.personalChat?.about, profile.personalChat?.username].filter(Boolean).join('\n')),
 		// 头像指纹主键（ChatPhoto.big_file_unique_id）。跟到这里是为了让定罪处置
 		// 能就地写头像库 —— enforceAdDetection 只拿到 evaluation，没有 profile。
 		// 它【不进 domains、不进 semanticText、不进指纹学习】：那是图片标识不是文本，
@@ -50413,6 +50422,7 @@ async function screenAdJoinMember(env, member, options = {}) {
           userId:String(userId||''),
           firstName:fastProfile.firstName,lastName:fastProfile.lastName,username:fastProfile.username,
           bio:fastProfile.bio,avatarId:fastProfile.avatarId,badgeId:fastProfile.badgeId,
+          personalChat:fastProfile.personalChat||null,
           customEmojiIds:fastProfile.customEmojiIds,adLinks:fastProfile.adLinks
         },text:''},{config:{...config,aiEnabled:joinFastAi},whitelist,skipMissingBioPenalty:false});
         if(fastEvaluation.verdict!=='ban'&&!fastEvaluation.proxyShareExempt){
@@ -56114,6 +56124,7 @@ async function quickJoinRequestGate(env, user, chatId, chatTitle, request = {}) 
 			firstName: profile.firstName, lastName: profile.lastName,
 			username: profile.username, bio: profile.bio,
 			avatarId: profile.avatarId, badgeId: profile.badgeId,
+			personalChat: profile.personalChat || null,
 			customEmojiIds: profile.customEmojiIds, adLinks: profile.adLinks
 		},
 		text: ''
