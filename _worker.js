@@ -29261,6 +29261,18 @@ function classifyAdProfileSlots(profile = {}) {
 			labels: [...new Set([...(slots.personalChat.labels || []), '平台灰产服务·' + personalPlatformAbuse])],
 			hardCount: Math.max(1, Number(slots.personalChat.hardCount) || 0) };
 	}
+	// 个人频道标题/简介命中确定性强规则（如「召散户或车队」「一单一结 轻松日赚2ooo-9ooo」）
+	// 时，与平台灰产同档作为硬广告位，不能只靠词表/普通链接 +2。
+	const personalStrong = detectStrongAdRule(personalText);
+	if (personalStrong.hit) {
+		const strongCat = /赌|跑分|洗钱|六合|博彩/.test(personalStrong.type) ? 'gambling'
+			: /诈骗|刷单/.test(personalStrong.type) ? 'scam' : 'gray';
+		slots.personalChat = { ...slots.personalChat,
+			categories: [...new Set([...(slots.personalChat.categories || []), strongCat])],
+			severity: Math.max(5, Number(slots.personalChat.severity) || 0), hard: true,
+			labels: [...new Set([...(slots.personalChat.labels || []), '强规则·' + personalStrong.type])],
+			hardCount: Math.max(1, Number(slots.personalChat.hardCount) || 0) };
+	}
 	// 【2026-11-26 头像识图】头像 OCR 里「点我赚米 / 主页赚钱 / 头像福利」这类吆喝不在正文词表里，
 	// 但它是直接画在头像上的广告。这里补一条只认「赚钱/福利」语义的判据，纯「进群/私聊」导流不算。
 	// 只提升 avatar 槽位，不改变 nickname/username 的既有边界。
@@ -32437,6 +32449,9 @@ async function inspectAdLinkContent(env, link) {
 	// 平台词 + 灰产服务 / 频道 CTA + 风险承诺：用原始 title+about，避免平台词被词豁免剥掉后漏判。
 	const platformAbuse = adPlatformAbuseServiceAd(body);
 	if (platformAbuse) found.push(platformAbuse);
+	// 被挂频道/群标题简介本身命中确定性强规则（如「召散户或车队」「一单一结 轻松日赚2ooo-9ooo」）。
+	const linkStrongRule = detectStrongAdRule(body);
+	if (linkStrongRule.hit) found.push('强规则：' + linkStrongRule.type + (linkStrongRule.reason ? '（' + linkStrongRule.reason + '）' : ''));
 	const businessHits = countAdKeywordHits(source, AD_BUSINESS_KEYWORDS);
 	if (businessHits.length) found.push('行业词 ' + businessHits.slice(0, 3).join('/'));
 	// 【2026-11-25】实物批发类标题同样是被挂号自己写的门面，与行业词同层记录。
@@ -32616,7 +32631,7 @@ function scoreAdProfileLinks(links) {
 		//    与 ② 互斥：② 已经给过 +2 的同一条简介不再算第二遍；已确认案底的只给 +3。
 		const adContent = Array.isArray(link.adContent) ? link.adContent : [];
 		if (isAdSlot && !confirmed && !aboutSolicit && !goodsSlot && adContent.length) {
-			const strongPlatformAbuse = adContent.some((item) => /平台\+灰产服务|频道引流话术/.test(String(item || '')));
+			const strongPlatformAbuse = adContent.some((item) => /平台\+灰产服务|频道引流话术|强规则：/.test(String(item || '')));
 			add(strongPlatformAbuse ? 10 : 2, '挂的 @' + handle + '（' + kind + '「' + title.slice(0, 30) + '」）内容是广告：'
 				+ adContent.slice(0, 3).join('、'));
 			scoredHandles.push(handle);
@@ -35835,7 +35850,9 @@ function detectStrongAdRule(text) {
 	const gambleCore = /(?:洗钱|代收|代付|水房|车队|卡接|卡池|收码|收款码|黑分|负号|输钱|上岸|带单|下注|盘口|博彩|六合|百家乐|狗庄|上分|下分|大水平台|电子社区|pg之家|戒赌中心|算力彩票|彩票外挂|合彩|合菜|六合彩|新澳彩|澳彩|劫持量|U币担保|u币担保|找担保|公群担保|担保公群)/i.test(joined);
 	const gamble = gambleCore || (!benchmarkContext && has(/跑分/));
 	const gambleResidue = compact.replace(new RegExp(AD_STRONG_RULE_GAMBLE_RE.source, 'gi'), ' ');
-	const gambleCtx = money || contact || /(?:招|招聘|招募|合作|长期|大量|结算|返点|点位|佣金|搭建|开发|制作|源码|程序|系统|接单|定制|来|找|出|卖|收|频道|群|福利|扶持|流量|首页|导航|点击|主页|上岸|回血|翻身)/i.test(gambleResidue);
+	const gambleCtx = money || contact
+		|| /(?:招|招募|合作|长期|大量|结算|返点|点位|佣金|搭建|开发|制作|源码|程序|系统|接单|定制|来|找|出|卖|收|频道|群|福利|扶持|流量|首页|导航|点击|主页|上岸|回血|翻身)/i.test(gambleResidue)
+		|| /(?:召|招)散户|散户.{0,6}车队|车队.{0,6}散户/i.test(joined);
 	const porn = has(AD_STRONG_RULE_PORN_RE);
 	const goodsStrong = has(AD_STRONG_RULE_GOODS_STRONG_RE);
 	const goodsWeak = has(AD_STRONG_RULE_GOODS_WEAK_RE);
@@ -37575,7 +37592,11 @@ function writeAdProfileCache(userId, profile) {
 			bio: profile.bio,
 			avatarId: profile.avatarId,
 			avatarFileId: profile.avatarFileId,
-			badgeId: profile.badgeId
+			badgeId: profile.badgeId,
+			// 【2026-12-27 个人频道丢失修复】getChat 返回的 personal_chat 必须跟着缓存，
+			// 否则 prewarm 首次 forceRefresh 抓到后写缓存丢掉它，随后完整检测命中缓存就拿不到
+			// 个人频道；资料卡挂载的频道广告在第一道/第二道防线上会被直接漏掉。
+			personalChat: profile.personalChat ? { ...profile.personalChat } : null
 		},
 		expiresAt: Date.now() + AD_PROFILE_CACHE_TTL_MS
 	});
@@ -47355,7 +47376,7 @@ async function evaluateAdSuspect(env, input, options = {}) {
 		}
 		const linkPlatformAbuse = (Array.isArray(profile.adLinks) ? profile.adLinks : []).some((link) => {
 			const content = Array.isArray(link?.adContent) ? link.adContent.join(' ') : '';
-			return /平台\+灰产服务|频道引流话术/.test(content)
+			return /平台\+灰产服务|频道引流话术|强规则：/.test(content)
 				|| Boolean(adPlatformAbuseServiceAd([link?.title, link?.about].filter(Boolean).join(' ')));
 		});
 		if (linkPlatformAbuse) {
