@@ -264,6 +264,9 @@ function runtimeMetadata(cache, key) {
 function createRuntimeState() {
 	return {
 		// 每个入口独立保存配置及治理范围，异步等待和 waitUntil 延续同一份上下文。
+		// 头像实时判重必须请求内复用；跨请求共享 Promise 会触发
+		// handle_cross_request_promise_resolution 报错（queue 补判重放曾命中）。
+		AD_AVATAR_REALTIME_INFLIGHT: new Map(),
 		SELF_UNBAN_KEYWORD: undefined,
 		START_WELCOME: undefined,
 		SELF_UNBAN_PROMPT: undefined,
@@ -45124,17 +45127,20 @@ async function handleAdImageMissCallback(callbackQuery, env, { action, userId, c
 // 【退回旧行为的四道闸】与图片那侧一致，任一拦下都与实时化之前完全一致：
 // 没绑 AI（登记照做只是不判）、每日上限 AD_AVATAR_VISION_DAILY 跑满、
 // 连续失败熔断、超尺寸。429 不推熔断不落库。与 cron 轨共用同一个额度池。
-const AD_AVATAR_REALTIME_INFLIGHT = new Map();
 async function judgeAdAvatarRealtime(env, avatarId, profile, options = {}) {
 	const avatarKey = String(avatarId || '');
 	if (!avatarKey) return null;
 	const memoKey = [avatarKey, String(options?.scopeChatId || ''), options?.forceContent === true ? 'force' : 'normal'].join('|');
-	const running = AD_AVATAR_REALTIME_INFLIGHT.get(memoKey);
+	const state = REQUEST_RUNTIME.getStore();
+	const inflight = state
+		? (state.AD_AVATAR_REALTIME_INFLIGHT || (state.AD_AVATAR_REALTIME_INFLIGHT = new Map()))
+		: new Map();
+	const running = inflight.get(memoKey);
 	if (running) return running;
 	const task = judgeAdAvatarRealtimeUncached(env, avatarId, profile, options);
-	AD_AVATAR_REALTIME_INFLIGHT.set(memoKey, task);
+	inflight.set(memoKey, task);
 	try { return await task; }
-	finally { if (AD_AVATAR_REALTIME_INFLIGHT.get(memoKey) === task) AD_AVATAR_REALTIME_INFLIGHT.delete(memoKey); }
+	finally { if (inflight.get(memoKey) === task) inflight.delete(memoKey); }
 }
 async function judgeAdAvatarRealtimeUncached(env, avatarId, profile, options = {}) {
 	if (!env?.DB) return null;
