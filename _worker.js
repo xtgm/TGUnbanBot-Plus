@@ -37739,6 +37739,9 @@ async function fetchAdUserProfile(userId, fallback = {}, options = {}) {
 	} catch (error) {
 		// 失败不写缓存：宁可下一条消息再试一次，也不要把空 bio 钉住 5 分钟。
 		// 超时/断网是暂态，本来就靠下一条消息重试，按 warn 记，别混进故障面板。
+		// 记下失败原因，实时消息入口据此入补判队列重试，避免资料卡未知时静默放行。
+		profile.fetchError = String(error?.message || error || 'profile_fetch_failed');
+		profile.fetchPermanent = false;
 		const log = isTransientNetworkError(error) ? console.warn : console.error;
 		log('[广告检测] 抓取用户资料失败:', error?.message || error);
 	}
@@ -50401,6 +50404,10 @@ async function screenAdJoinMember(env, member, options = {}) {
       }catch(error){console.warn('[广告检测] 入群资料快筛异常，交回完整链路: '+String(error?.message||error));fastEvaluation=null;}
     }
     let evaluation=null,pending=false,result=null;
+    const joinPendingPayload=()=>({chatId:String(chatId||''),chatTitle:options.chatTitle||'',
+      messageId:options.messageId||0,source:options.source||'join',joinDate:Number(options.joinDate)||0,
+      joinApprover:options.joinApprover||null,joinRequest:options.joinRequest||null,
+      member:{id:member.id,first_name:member.first_name||'',last_name:member.last_name||'',username:member.username||'',is_bot:member.is_bot===true}});
     if(fastEvaluation&&fastEvaluation.verdict==='ban'){
       evaluation=fastEvaluation;
       console.log('[入群筛查] 资料零 AI 定罪，直接处置 user='+userId+' chat='+chatId+' layer='+evaluation.layer+' score='+evaluation.score);
@@ -50413,13 +50420,18 @@ async function screenAdJoinMember(env, member, options = {}) {
       Promise.resolve(joinCollect).catch(()=>{});
       result=await raceWithTimeout(joinCollect,AD_JOIN_DETECT_BUDGET_MS,null);
       if(!result){
-        await enqueueAdPendingDetection(env,'join',{chatId:String(chatId||''),chatTitle:options.chatTitle||'',
-          messageId:options.messageId||0,source:options.source||'join',joinDate:Number(options.joinDate)||0,
-          joinApprover:options.joinApprover||null,joinRequest:options.joinRequest||null,
-          member:{id:member.id,first_name:member.first_name||'',last_name:member.last_name||'',username:member.username||'',is_bot:member.is_bot===true}},'join_budget');
+        await enqueueAdPendingDetection(env,'join',joinPendingPayload(),'join_budget');
         return 'pending';
       }
       evaluation=result.evaluation;pending=isAdDrillPendingEvaluation(evaluation,result.llmMemo);
+      // 资料卡/头像防线保护：getChat 瞬态失败时 bio/avatarId 未知，不能当「没有资料」放行；
+      // 入补判队列重试（永久取不到如 chat not found 不重试，避免空转）。
+      const joinProfileTransient=result?.profile&&result.profile.bioFetched!==true
+        && Boolean(result.profile.fetchError)&&result.profile.fetchPermanent!==true;
+      if(evaluation.verdict!=='ban'&&joinProfileTransient){
+        await enqueueAdPendingDetection(env,'join',joinPendingPayload(),'join_profile_fetch_failed');
+        return 'pending';
+      }
       // 【2026-11-26 第一道防线重做】昵称/用户名/简介/头像/会员标/个人频道全面分类；
       // 头像 + 简介 + 个人频道 两处确认是广告 → 直接封禁，不再等后续校验。
       if(evaluation.verdict!=='ban'&&!evaluation.proxyShareExempt){
@@ -51674,6 +51686,18 @@ async function detectAdOnMessage(message, env, ctx, options = {}) {
 	if (evaluation.verdict !== 'ban') {
 		const pending=isAdDrillPendingEvaluation(evaluation,result.llmMemo);
 		if(pending)await saveAdContentReview(env,message,evaluation,{llmMemo:result.llmMemo,automatic:true});
+		// 【2026-12-27 资料卡/头像防线保护】getChat 超时或瞬态失败时 bio/avatarId 未知，
+		// 不能把「不知道」当「没有资料」直接放行：实时入口入补判队列重试；补判重放仍失败则返回
+		// timeout 让队列重试（attempts 上限保护，不会无限跑）。
+		const profileTransientFailure = result?.profile
+			&& result.profile.bioFetched !== true
+			&& Boolean(result.profile.fetchError)
+			&& result.profile.fetchPermanent !== true;
+		if (profileTransientFailure) {
+			if (options.fastResume) return 'timeout';
+			try { await enqueueAdPendingDetection(env, 'message', message, 'profile_fetch_failed'); }
+			catch (_) { /* 入队失败时保持原放行路径，由下一条消息重试 */ }
+		}
 		return false;
 	}
 	if (await isAdminInAnyConfiguredGroup(userId, chat.id)) return false;
