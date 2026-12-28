@@ -9,7 +9,7 @@ keep_vars = true
 # 旧字段 SELF_UNBAN_CONTACT_GROUP 已废弃，留空仅用于清理历史配置。
 [vars]
 SELF_UNBAN_CONTACT_URL = "https://t.me/lhtc044_bot"
-SELF_UNBAN_CONTACT_BUTTON_TEXT = "💬 点击联系机器人主人"
+SELF_UNBAN_CONTACT_BUTTON_TEXT = "💬 联系机器人主人（误封申诉）"
 SELF_UNBAN_CONTACT_GROUP = ""
 
 # D1 数据库（唯一存储后端，必须绑定；表结构由代码自动建立）

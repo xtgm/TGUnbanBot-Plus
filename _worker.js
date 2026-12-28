@@ -88,7 +88,7 @@ const DEFAULT_SELF_UNBAN_APPROVED_NOLINK = `✅ 已同意给予解封
 // 4.2) 自助解封回执的联系入口：默认直接联系机器人主人的双向机器人。
 //    可用环境变量 SELF_UNBAN_CONTACT_URL / SELF_UNBAN_CONTACT_BUTTON_TEXT 覆盖。
 const DEFAULT_SELF_UNBAN_CONTACT_URL = 'https://t.me/lhtc044_bot';
-const DEFAULT_SELF_UNBAN_CONTACT_BUTTON_TEXT = '💬 点击联系机器人主人';
+const DEFAULT_SELF_UNBAN_CONTACT_BUTTON_TEXT = '💬 联系机器人主人（误封申诉）';
 
 // 5) /blacklist 命令单次最多展示多少条（按时间倒序，最新在前）。
 //    环境变量名：BLACKLIST_PAGE_LIMIT （要求是正整数）
@@ -5281,7 +5281,8 @@ async function blockSelfUnbanIfBlacklisted(userId, chatId, fromUser, env, option
 		if (options.flashOnly) {
 			await sendFlashMessage(chatId, blacklistCheck.message, options.ctx);
 		} else {
-			await sendTelegramMessage(chatId, blacklistCheck.message);
+			await sendTelegramMessage(chatId, blacklistCheck.message,
+				options.message?.chat?.type === 'private' ? buildSelfUnbanContactMarkup() : null);
 		}
 	}
 	if (!blacklistCheck.checkFailed) {
@@ -25724,7 +25725,7 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 		const startTitle = runtime().START_WELCOME.includes('{title}') ? (await getGroupInfo()).title : '';
 		await sendTelegramMessage(chatId, runtime().START_WELCOME
 			.replaceAll('{userId}', String(userId))
-			.replaceAll('{title}', startTitle));
+			.replaceAll('{title}', startTitle), buildSelfUnbanContactMarkup());
 		if (message.chat.type === 'private') {
 			try {
 				const flushed = await flushPendingDm(env, userId, chatId);
@@ -25776,7 +25777,7 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 				isInGroup: true,
 			});
 		} else {
-			await sendTelegramMessage(chatId, welcomeMessage);
+			await sendTelegramMessage(chatId, welcomeMessage, buildSelfUnbanContactMarkup());
 		}
 	}
 	// 检查用户回复是否完全匹配提示语，禁止夹带其它内容
@@ -25896,12 +25897,21 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 // 而是告知"全部群组限制已解除"，并给一个能联系到机器人主人的按钮。
 // 联系入口固定为双向机器人（默认 https://t.me/lhtc044_bot），不再依赖群信息/getChat，
 // 避免私密群无链接时按钮消失或产生 chat not found warn。
-async function buildSelfUnbanApprovedReply() {
-	const groupCount = Array.isArray(runtime().GROUP_IDS) ? runtime().GROUP_IDS.length : 0;
+function selfUnbanContactTarget() {
 	const rawUrl = String(runtime().SELF_UNBAN_CONTACT_URL || DEFAULT_SELF_UNBAN_CONTACT_URL).trim();
 	const link = /^https:\/\/[^\s]+$/i.test(rawUrl) ? rawUrl : DEFAULT_SELF_UNBAN_CONTACT_URL;
 	const buttonText = String(runtime().SELF_UNBAN_CONTACT_BUTTON_TEXT || DEFAULT_SELF_UNBAN_CONTACT_BUTTON_TEXT).trim()
 		|| DEFAULT_SELF_UNBAN_CONTACT_BUTTON_TEXT;
+	return { link, buttonText };
+}
+function buildSelfUnbanContactMarkup() {
+	const { link, buttonText } = selfUnbanContactTarget();
+	if (!link) return null;
+	return { inline_keyboard: [[{ text: buttonText, url: link }]] };
+}
+async function buildSelfUnbanApprovedReply() {
+	const groupCount = Array.isArray(runtime().GROUP_IDS) ? runtime().GROUP_IDS.length : 0;
+	const { link } = selfUnbanContactTarget();
 	const match = link.match(/^https:\/\/t\.me\/([A-Za-z0-9_]+)/i);
 	const contactName = '@' + (match?.[1] || 'lhtc044_bot');
 	const clickable = Boolean(link);
@@ -25911,9 +25921,7 @@ async function buildSelfUnbanApprovedReply() {
 		.replaceAll('{groupname}', contactName)
 		.replaceAll('{groupid}', contactName)
 		.replaceAll('{username}', contactName);
-	const replyMarkup = clickable
-		? { inline_keyboard: [[{ text: buttonText, url: link }]] }
-		: null;
+	const replyMarkup = clickable ? buildSelfUnbanContactMarkup() : null;
 	return { text, replyMarkup };
 }
 
