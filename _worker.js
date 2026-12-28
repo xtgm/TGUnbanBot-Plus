@@ -22593,11 +22593,16 @@ const AD_IMAGE_CONTENT_SIGNATURE_PROMPT = '分析这张 Telegram 图片、贴纸
 	+ '只输出一个 JSON：{"ocr_text":"逐字抄录可见文字，完整保留广告招揽、数字和联系入口，不要只抄顶部，无则空串",'
 	+ '"caption":"具体描述画面中的人物、物体、动作和广告内容，不要泛泛地说一张图片",'
 	+ '"layout":"poster|screenshot|photo|illustration|sticker|mixed|unknown 中的一项",'
+	+ '"content_kind":"game_screenshot|anime_illustration|cosplay_photo|real_photo|explicit_porn|other|unknown 中的一项",'
+	+ '"is_game_screenshot":true或false,"is_anime_or_illustration":true或false,"explicit_sexual_content":true或false,'
 	+ '"ad":true或false,"confidence":0到1的数字,"promotion":true或false,"ad_evidence":["逐字抄录可见招揽语，或引用caption中具体的视觉推广行动；没有则空数组"],'
-	+ '"category":"优先从 porn|gambling|scam|other_ad|clean 中选：色情引流选 porn，博彩选 gambling，诈骗或灰产选 scam，其它商品/群组招揽选 other_ad，不是广告选 clean；都不符合时用一个不超过12字的短语自拟类别"}。'
-	+ '广告必须有实际可见的招揽引流、赌博或诈骗推广、商品购买行动。纯色情或裸露画面只有同时出现明确广告招揽才算广告。正常技术讨论、API token、官方域名、技术配置、教程、软件界面与报错不属于广告；不能仅因网址、二维码、联系方式、代理或token等词判广告。广告夹带技术词、教程或反诈字样不获得豁免，必须核对是否仍有独立招揽。'
-	+ 'promotion只在图中确有招揽推广行动时为true。ad_evidence不能抄普通域名、token提示、菜单或联系方式冒充招揽证据，不得编造看不见的文字。普通头像、英文人名、动漫与表情贴纸、色情但没有推广行动的素材不得标成广告。'
-	+ 'ad判断须基于整张图片，包括底部文案。纯视觉推广须具体描述商品或业务，以及画面中如何引导购买、投注或获取资源，不能仅称“像广告”。色情视频引流可通过点我、点击观看等明确行动表达，不要求一定有标准网址。新闻、举报、反诈提醒及普通表情不属于主动推广。看不清、不能确定时不要伪造内容，降低confidence。';
+	+ '"category":"优先从 porn|gambling|scam|other_ad|clean 中选：明确色情或色情广告选 porn，博彩选 gambling，诈骗或灰产选 scam，其它商品/群组招揽选 other_ad，不是广告选 clean；都不符合时用一个不超过12字的短语自拟类别"}。'
+	+ '区分内容类型：有真实游戏 UI、HUD、角色栏、技能栏、官方游戏 Logo 的才是 game_screenshot；动漫/CG/插画/同人图是 anime_illustration；真人 Cosplay、写真、自拍是 cosplay_photo/real_photo。游戏、动漫、Cosplay 本身不是广告，不因动漫、游戏、真人写真、泳装、情趣服装或露肤判广告。'
+	+ 'explicit_sexual_content 只在明确性行为、性器官/生殖器/私处暴露、全裸（上下身均无衣物或仅用贴纸/乳贴/彩灯/手/道具遮挡但无下身衣物）时为 true；只上身赤裸、胸部仅用贴纸/彩灯/手/道具遮挡但下身有比基尼/内裤/裤装/裙装遮挡，属于半裸/Cosplay，不算 explicit_sexual_content；普通比基尼、泳装、内衣、Cosplay 服装、局部裸露或性感姿势不算 explicit_sexual_content。'
+	+ 'promotion 只在明确要求购买、付费、进群、加好友、私信、点击观看、领取资源、解锁完整版、下载、注册、投注等招揽行动时为 true；作者水印、署名、版权标记、Patreon/主页/赞助链接，如果没有明确的购买/进群/私信/领取/完整版等招揽话术，promotion=false、ad=false，这些只是作者署名或版权标记。'
+	+ 'ad 只在有实际招揽推广或色情广告行为时为 true；单纯色情/裸露/Cosplay/动漫/游戏画面、没有明确广告招揽时 ad=false。正常技术讨论、API token、官方域名、技术配置、教程、软件界面与报错不属于广告；不能仅因网址、二维码、联系方式、代理或token等词判广告。广告夹带技术词、教程或反诈字样不获得豁免，必须核对是否仍有独立招揽。'
+	+ 'ad_evidence 必须引用真实招揽文字或具体推广行动；不能抄普通域名、作者水印、token提示、菜单或联系方式冒充招揽证据，不得编造看不见的文字。普通头像、英文人名、动漫/游戏/Cosplay/泳装/写真、色情但没有推广行动的素材不得标成广告。'
+	+ 'ad 判断须基于整张图片，包括底部文案；纯视觉推广须具体描述商品或业务，以及画面中如何引导购买、投注或获取资源，不能仅称“像广告”。色情视频引流可通过点我、点击观看等明确行动表达，不要求一定有标准网址。新闻、举报、反诈提醒及普通表情不属于主动推广。看不清、不能确定时不要伪造内容，降低 confidence。';
 
 function adImageContentSignature(value) {
 	try {
@@ -22609,9 +22614,16 @@ function adImageContentSignature(value) {
 			|| signature.caption.trim().length < 4
 			|| !['poster', 'screenshot', 'photo', 'illustration', 'sticker', 'mixed', 'unknown'].includes(signature.layout)) return null;
 		if (new TextEncoder().encode(JSON.stringify(signature)).length > 32768) return null;
+		const explicitRaw = signature.explicit_sexual_content;
+		const contentKindRaw = typeof signature.content_kind === 'string' ? signature.content_kind.trim().toLowerCase() : '';
+		const contentKind = ['game_screenshot', 'anime_illustration', 'cosplay_photo', 'real_photo', 'explicit_porn', 'other', 'unknown'].includes(contentKindRaw) ? contentKindRaw : '';
 		return { ocr_text: signature.ocr_text.trim(), caption: signature.caption.trim(),
 			layout: signature.layout, ad: signature.ad, confidence: signature.confidence, vision_model: String(signature.vision_model || ''),
 			promotion: signature.promotion === true,
+			content_kind: contentKind,
+			is_game_screenshot: signature.is_game_screenshot === true,
+			is_anime_or_illustration: signature.is_anime_or_illustration === true,
+			...(explicitRaw === true || explicitRaw === false ? { explicit_sexual_content: explicitRaw } : {}),
 			category: typeof signature.category === 'string' ? signature.category.trim().slice(0, 24) : '',
 			ad_evidence: Array.isArray(signature.ad_evidence) ? signature.ad_evidence.filter((item) => typeof item === 'string' && item.trim()).map((item) => item.trim()) : [] };
 	} catch (_) { return null; }
@@ -43382,23 +43394,36 @@ function adImageContentVerdict(signature, judge = null) {
 	// 【2026-11-18】图上一个字都没读到、初筛又判了非广告时，画面描述再像广告也只能待核：
 	// 没有文字可核对，就不能用模型的转述去推翻模型自己的初筛结论。
 	const noOcrConflict = Boolean(judge) && judge.ad === false && !String(signature.ocr_text || '').trim();
-	// 【2026-12-13 色情图】初筛判 porn 且类别概率过线、画面描述出现色情词时，
-	// 即使图上一个招揽字都没有也按广告内容定罪 —— 旧口径要求招揽证据，
-	// 纯色情图（模型只描述裸露、签名 ad:false）全部落 pending，永远等不到封。
-	// 豁免词命中的照旧留给待核，不抢既有豁免口径。
+	// 【2026-12-13 色情图 + 2026-12-28 新方案】明确色情内容才可单凭内容定罪；
+	// 动漫/游戏/Cosplay/泳装/性感写真不再因为 clef 的 porn 分数或“裸露/性感”描述直接封。
+	// 新签名带 explicit_sexual_content；旧缓存缺少该字段时按旧关键词兜底，避免历史缓存失效。
 	const scopedVisible = scoped.hits.length ? scoped.residual : visible;
-	const pornAd = Boolean(judge) && judge.ad === true && judge.category === 'porn'
-		&& Number(judge.categoryProb) >= 0.6 && !scoped.exempt
+	const legacyExplicitPorn = signature.explicit_sexual_content === undefined
 		&& /色情|裸露|裸体|裸照|全裸|半裸|淫|性暗示|性行为|性交|生殖器|下体|私处|约炮|成人视频/i.test(String(scopedVisible || ''));
+	const explicitSexual = signature.explicit_sexual_content === true || legacyExplicitPorn;
+	const clefPornStrong = Boolean(judge) && judge.ad === true && judge.category === 'porn'
+		&& Number(judge.categoryProb) >= 0.6 && !scoped.exempt;
+	const pornAd = clefPornStrong && explicitSexual;
 	if (pornAd) return { verdict: 'ad', contentVerified: true, pornContentVerified: true, signature,
-		category: signature.category || '', reason: 'porn_content_verified' };
+		category: signature.category || 'porn', reason: 'porn_content_verified' };
 	// 模型明确判非广告、且没有豁免词挡路时才判干净；豁免词命中的一律留给待核。
 	const reliable = !scoped.exempt && !noOcrConflict && isReliableAdImageContentSignature(scopedSignature);
-	const verdict = reliable ? 'ad'
-		: signature.confidence >= 0.85 && signature.ad === false && !scoped.exempt ? 'clean'
-		: 'pending';
-	return { verdict, contentVerified: reliable, pornContentVerified: false, signature, category: signature.category || '',
-		reason: reliable ? 'visible_ad_evidence' : scoped.exempt ? 'technical_content_exempt_pending' : noOcrConflict ? 'screening_conflict_pending' : 'no_reliable_ad_evidence' };
+	if (reliable) return { verdict: 'ad', contentVerified: true, pornContentVerified: false, signature,
+		category: signature.category || '', reason: 'visible_ad_evidence' };
+	// 【2026-12-28 新方案】clef 判 porn、gemma 判非明确色情（或判游戏/动漫/Cosplay/普通写真）时，
+	// 不能直接 clean 放行，交由待核/观察；但也不因 clef 单方面高分直接封。
+	if (clefPornStrong && !explicitSexual) {
+		return { verdict: 'pending', contentVerified: false, pornContentVerified: false, signature,
+			category: signature.category || 'porn', reason: 'clef_porn_gemma_not_explicit_conflict' };
+	}
+	// 明确色情内容永远不得 clean：即使 clef 未给 porn 或未命中招揽证据，也至少待核。
+	if (explicitSexual) {
+		return { verdict: 'pending', contentVerified: false, pornContentVerified: false, signature,
+			category: signature.category || 'porn', reason: 'explicit_content_requires_review' };
+	}
+	const verdict = signature.confidence >= 0.85 && signature.ad === false && !scoped.exempt ? 'clean' : 'pending';
+	return { verdict, contentVerified: false, pornContentVerified: false, signature, category: signature.category || '',
+		reason: scoped.exempt ? 'technical_content_exempt_pending' : noOcrConflict ? 'screening_conflict_pending' : 'no_reliable_ad_evidence' };
 }
 
 // 低成本分类只找候选；使用现有内容模型抄录实际证据并缓存，旧分类缓存不授予封禁权限。
