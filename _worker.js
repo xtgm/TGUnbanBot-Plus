@@ -16964,7 +16964,8 @@ async function collectGlobalDryRunEvaluation(env, message, prior = null, options
 			evaluation.reasons = (evaluation.reasons || []).concat(['（批量空壳资料组合：' + shellJoinSignals.join(' + ') + '，送模型复核）']);
 		}
 		if (review.submit || options.forceReview === true || llmMemo.done && llmMemo.answer?.ad === true || shellJoinSignals.length) {
-			reviewInput = { profile: reviewProfile, text: filtered.text, contactCardName: contactName, contactPhone: String(message.contact?.phone_number || '') };
+			reviewInput = { profile: reviewProfile, rawProfile: { ...evaluationProfile }, rawText: text,
+				text: filtered.text, contactCardName: contactName, contactPhone: String(message.contact?.phone_number || '') };
 			reviewOptions = { pool: options.reviewPool || review.pool || 'message', llmMemo, forceReview: options.source === 'rescreen' || options.forceReview === true,
 				// cron 轨显式不降级：判不成就是判不成，不能把它推进观察窗口。
 				// 调用方（rescanAdMember）传 degradeToObserve:false，这里原样透传。
@@ -16977,7 +16978,11 @@ async function collectGlobalDryRunEvaluation(env, message, prior = null, options
 	if (recheckedLinks) {
 		evaluationProfile.adLinks = recheckedLinks;
 		evaluation = await judgeCollectedContent();
-		if (reviewInput) { reviewInput.profile.adLinks = recheckedLinks; evaluation = await applyAdLLMToEvaluation(env, evaluation, config, reviewInput, reviewOptions); }
+		if (reviewInput) {
+			reviewInput.profile.adLinks = recheckedLinks;
+			if (reviewInput.rawProfile) reviewInput.rawProfile.adLinks = recheckedLinks;
+			evaluation = await applyAdLLMToEvaluation(env, evaluation, config, reviewInput, reviewOptions);
+		}
 	}
 	evaluation.drillIncomplete = drillIncomplete;
 	if (options.normalDetection === true) evaluation.contentReviewIncomplete = contentReviewIncomplete;
@@ -39636,16 +39641,22 @@ async function judgeAdByLLM(env, config, input, options) {
 // 三个字段都由调用处从 message.contact 取出，这里再验一遍形态，不信任模型输出。
 function collectAdLLMHardEvidence(input) {
 	const profile = input?.profile || {};
+	// 资料卡硬证据必须用【原始 bio/正文】检查转接机器人语境：
+	// LLM 送审用 filtered 文本会剥掉「私聊 / 机器人」等豁免词，若拿 filtered 文本算
+	// 出口，正常的「私聊请走我的机器人 @xxx_bot」会被误判成「@bot 出口 ∧ 招揽」。
+	const rawProfile = input?.rawProfile || profile;
+	const rawText = String(input?.rawText ?? input?.text ?? '');
+	const pick = (key) => rawProfile?.[key] ?? profile?.[key] ?? '';
 	// 【转接机器人豁免（2026-12-03）】先按字段抹掉转接语境覆盖的 @xxxbot，再算出口。
 	// 只抹 bot 提及，字段里的招揽词与普通 @handle / 电话原样保留 —— 详见 adRelayBotExemptContext。
-	const text = [profile.firstName, profile.lastName, profile.bio,profile.avatarText,profile.badgeText,profile.customEmojiText, input?.text]
+	const text = [pick('firstName'), pick('lastName'), pick('bio'), pick('avatarText'), pick('badgeText'), pick('customEmojiText'), rawText]
 		.filter(Boolean).map((part) => stripAdRelayBotMentions(part)).filter(Boolean).join(' ');
 	if (!text.trim()) return [];
 	const hits = [];
 	// ① 真私有群一次性邀请链接：正常人发的是 t.me/username，不是 t.me/+xxx
 	if (hasAdPrivateInviteLink(text)) hits.push('私有群邀请链接');
 	// 对原文逐段核实招募动作、报酬和出口；不把「洗钱」单词或反诈引用当成招揽。
-	for(const part of [profile.bio,input?.text]){
+	for(const part of [pick('bio'), rawText]){
 		const source=(normalizeAdVariantText(part)||String(part||'')).trim();
 		if(/不要|别信|谨防|举报|骗局|诈骗|曝光|提醒|示例|举例|转发|测试|正则/.test(source))continue;
 		if(/^小额[洗喜]钱\s*[日曰]入\s*[1-9][0-9oO]{2,}\s*\+/.test(source)&&/@[A-Za-z0-9_]{4,}/.test(source)){
@@ -39830,10 +39841,13 @@ function sanitizeAdLLMFeatures(features, input) {
 // 实测那 5 条正常场景一条都不成立。
 function collectAdLLMSecondEvidence(input, current) {
 	const profile = input?.profile || {};
+	const rawProfile = input?.rawProfile || profile;
+	const rawText = String(input?.rawText ?? input?.text ?? '');
+	const pick = (key) => rawProfile?.[key] ?? profile?.[key] ?? '';
 	// 【转接机器人豁免（2026-12-03）】与 collectAdLLMHardEvidence 同口径：抹掉转接语境
-	// 覆盖的 @xxxbot 再判。这里的 ①③④ 是词表同现，bot 提及本身不参与；抹掉只为与硬证据
-	// 通道保持一致，避免「硬证据放行、第二证据仍凭同一句 @bot 定罪」的半吊子状态。
-	const text = [profile.firstName, profile.lastName, profile.bio, input?.text]
+	// 覆盖的 @xxxbot 再判。同样使用原始资料，避免 filtered 文本先剥掉「私聊/机器人」后
+	// 让转接豁免失效。
+	const text = [pick('firstName'), pick('lastName'), pick('bio'), rawText]
 		.filter(Boolean).map((part) => stripAdRelayBotMentions(part)).filter(Boolean).join(' ');
 	const hits = [];
 	if (text.trim()) {
@@ -39884,7 +39898,7 @@ function collectAdLLMSecondEvidence(input, current) {
 	}
 	// ⑤ 资料卡挂的频道 / 群 / bot 自己的内容是广告，或已有广告案底（2026-11）。
 	// 这是被挂号【自己写的】标题与简介，由 inspectAdLinkContent 用代码验出，不来自模型。
-	const linked = (Array.isArray(profile.adLinks) ? profile.adLinks : []).filter((link) =>
+	const linked = (Array.isArray(rawProfile.adLinks) ? rawProfile.adLinks : (Array.isArray(profile.adLinks) ? profile.adLinks : [])).filter((link) =>
 		['channel', 'supergroup', 'group', 'bot'].includes(String(link?.kind || ''))
 		&& ((Array.isArray(link.adContent) && link.adContent.length) || link.adKnown === true || link.adConfirmed === true));
 	if (linked.length) {
@@ -39906,7 +39920,7 @@ function collectAdLLMSecondEvidence(input, current) {
 	// 「西方名 + 英文/纯链接资料卡」正是本次漏检的主要形态，豁免了就等于没修。
 	// 不新增任何词表：域名与平台判定用的都是评分层同一个 extractAdDomains / isAdPlatformDomain。
 	if (!hits.length) {
-		const cardText = [profile.firstName, profile.lastName, profile.bio, profile.username].filter(Boolean).join(' ');
+		const cardText = [pick('firstName'), pick('lastName'), pick('bio'), pick('username')].filter(Boolean).join(' ');
 		if (cardText.trim()) {
 			const imExit = /(?:t\.me|telegram\.me|t\.dog)\s*\/\s*[A-Za-z0-9_+\-]{3,}/i.test(cardText);
 			const ownDomain = extractAdDomains(cardText).some((domain) => !isAdPlatformDomain(domain)
@@ -41086,10 +41100,12 @@ async function matchAdFalsePositive(env, input) {
 
 function addAdLLMVerifiedPositionEvidence(evaluation, input) {
 	if (!evaluation?.positionEvidence) return;
+	const rawProfile = input?.rawProfile || input?.profile || {};
+	const rawText = String(input?.rawText ?? input?.text ?? '');
 	for (const [position, data] of [
-		['text', { profile: {}, text: String(input?.text || '') }],
-		['bio', { profile: { bio: String(input?.profile?.bio || '') }, text: '' }],
-		['name', { profile: { firstName: input?.profile?.firstName || '', lastName: input?.profile?.lastName || '', username: input?.profile?.username || '' }, text: '' }]
+		['text', { profile: {}, text: rawText }],
+		['bio', { profile: { bio: String(rawProfile.bio || '') }, text: '' }],
+		['name', { profile: { firstName: rawProfile.firstName || '', lastName: rawProfile.lastName || '', username: rawProfile.username || '' }, text: '' }]
 	]) {
 		if (collectAdLLMHardEvidence(data).length) addAdPositionEvidence(evaluation, position, 6, '本位置广告内容经模型及独立代码证据核验');
 	}
