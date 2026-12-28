@@ -20051,12 +20051,43 @@ async function loadAdVariantTemplates(env) {
 		return [];
 	}
 }
+// 重排/加料变体常伴随零宽字符混淆：整段可见文案不是原体的子串、相似度也低，
+// 但会保留原体的多个长片段。只对第一主人确认模板 + 高密度零宽混淆启用片段兜底；
+// 无混淆的普通文案不走到这里，避免把正常讨论/提问误认成广告变体。
+const AD_VARIANT_HIDDEN_CHAR_RE = /[\u200b\u200c\u200e\u200f\u202a-\u202e\u2060-\u206f\ufeff\u00ad\u034f\u061c\u180e]/gu;
+function adVariantHiddenObfuscation(rawText) {
+	const raw = String(rawText || '');
+	const hidden = (raw.match(AD_VARIANT_HIDDEN_CHAR_RE) || []).length;
+	if (hidden < 6) return false;
+	const visible = raw.replace(AD_VARIANT_HIDDEN_CHAR_RE, '').replace(/[\s\p{P}\p{S}]+/gu, '').length;
+	return hidden / Math.max(1, visible) >= 0.15;
+}
+function adVariantSharedFragments(a, b) {
+	const x = String(a || ''), y = String(b || '');
+	if (x.length < 4 || y.length < 4) return { fragments: [], length: 0 };
+	const found = [];
+	for (let i = 0; i < x.length; i++) {
+		let bestLen = 0;
+		for (let len = 4; i + len <= x.length; len++) {
+			if (y.includes(x.slice(i, i + len))) bestLen = len; else break;
+		}
+		if (bestLen >= 4) found.push({ piece: x.slice(i, i + bestLen), start: i, end: i + bestLen });
+	}
+	found.sort((p, q) => q.piece.length - p.piece.length);
+	const picked = [];
+	for (const item of found) {
+		if (picked.some((kept) => kept.start < item.end && item.start < kept.end)) continue;
+		picked.push(item);
+	}
+	return { fragments: picked.map((item) => item.piece), length: picked.reduce((sum, item) => sum + item.piece.length, 0) };
+}
 async function matchAdVariantTemplate(env, rawText) {
 	const none = { matched: false, kind: '', key: '', canonical: '', similarity: 0 };
 	const sig = buildAdVariantSignature(rawText);
 	if (!sig || sig.compact.length < 4) return none;
 	const templates = await loadAdVariantTemplates(env);
 	if (!templates.length) return none;
+	const hiddenObfuscation = adVariantHiddenObfuscation(rawText);
 	let best = null;
 	for (const t of templates) {
 		let kind = '', sim = 1;
@@ -20076,8 +20107,15 @@ async function matchAdVariantTemplate(env, rawText) {
 				if (sig.compact.length >= 4 && t.compact.length >= 4 && sim >= need) kind = 'fuzzy';
 			}
 		}
+		if (!kind && hiddenObfuscation && t.owner_confirmed && t.compact.length >= 10) {
+			const shared = adVariantSharedFragments(sig.compact, t.compact);
+			if (shared.fragments.length >= 2 && shared.length >= 8 && shared.length / t.compact.length >= 0.4) {
+				kind = 'fragments';
+				sim = shared.length / t.compact.length;
+			}
+		}
 		if (!kind) continue;
-		const rank = kind === 'exact' ? 4 : kind === 'skeleton' ? 3 : kind === 'alias' ? 2 : 1;
+		const rank = kind === 'exact' ? 4 : kind === 'skeleton' ? 3 : kind === 'alias' ? 2 : kind === 'fragments' ? 2 : 1;
 		const score = rank * 100 + sim * 10;
 		if (!best || score > best.score) best = { matched: true, kind, key: t.canonical_hash, canonical: t.canonical, similarity: Number(sim.toFixed(3)), score };
 	}
@@ -28407,6 +28445,9 @@ const DEFAULT_AD_FINGERPRINT_MIN_CONFIDENCE = 0.6;
 
 // 指纹直接封禁所需权重（低于此值只加分，不单独定罪）
 const AD_FINGERPRINT_BAN_WEIGHT = 0.8;
+// 人工确认来源的指纹（/spam / /ban / /sban / /addword、/learnlast、种子）：
+// 指纹自身含 token/中转 等技术豁免词时，整字段完全一致也必须命中，不能整段豁免清空。
+const AD_FINGERPRINT_CONFIRMED_SOURCES = new Set(['manual', 'spam', 'sban', 'seed', 'learnlast']);
 // 弱指纹（昵称/西方英文名等普通用户也会有的特征）：权重低于此值只做弱计分，不给位置强证据、不定罪。
 const AD_FINGERPRINT_WEAK_WEIGHT = 0.4;
 // ===== 资料形状层 · 同模板批量号跨账号复用 =====
@@ -34222,6 +34263,24 @@ async function matchAdFingerprints(env, payload, options = {}) {
 				if (positions.includes(key) || !raw || isAdNonPromotionalContext(raw)) continue;
 				if (normalizeAdFingerprintValue(raw).includes(row.normalized) || normalizeAdMatchValue(raw).includes(needle)) {
 					positions.push(key); exemptOverridePositions.push(key);
+				}
+			}
+			// 人工确认的长指纹如果本身含 token/中转 等技术豁免词，strongCopy 会因
+			// adPositionExemptHits(row.value) 被挡下；但整字段与指纹完全一致时，豁免词
+			// 只能跳过该词，不能把整段已确认广告一起清空（线上 9258155074 bio 案例）。
+			// 仅限人工确认来源 + 整字段完全相等，不放开自动/弱/子串指纹，避免误伤技术讨论。
+			const confirmedFullCopy = ['keyword', 'bio'].includes(row.type) && !row.singleWord
+				&& row.weight >= AD_FINGERPRINT_BAN_WEIGHT && needle.length >= 12
+				&& AD_FINGERPRINT_CONFIRMED_SOURCES.has(row.source);
+			if (confirmedFullCopy) {
+				const keys = row.type === 'bio' ? ['bio'] : Object.keys(texts);
+				for (const key of keys) {
+					if (positions.includes(key)) continue;
+					const raw = String(original?.[key] || '');
+					if (!raw || isAdNonPromotionalContext(raw)) continue;
+					if (normalizeAdFingerprintValue(raw) === row.normalized || normalizeAdMatchValue(raw) === needle) {
+						positions.push(key); exemptOverridePositions.push(key);
+					}
 				}
 			}
 			matched = positions.length > 0;
@@ -47039,8 +47098,12 @@ async function evaluateAdSuspect(env, input, options = {}) {
 		detectionPayload.domains = extractAdDomains(String(detectionPayload.name || ''));
 		reasons.push('正文与简介完整命中主人确认的正常反例，仅否证这两个文字位置');
 	}
-	const fingerprint = await matchAdFingerprints(env, detectionPayload, { config, whitelist,
-		originalPayload: normalTextFeedback ? { ...payload, bio: '', text: '' } : payload });
+	// 指纹兜底读 originalPayload 的原文：被放行/否证的位置必须一并清空，
+	// 否则「资料临时放行」会被整字段指纹兜底绕过（放行语义是这份资料不再是证据）。
+	const originalPayload = { ...payload };
+	if (profileOkActive) { originalPayload.name = ''; originalPayload.username = ''; originalPayload.bio = ''; }
+	if (normalTextFeedback) { originalPayload.bio = ''; originalPayload.text = ''; }
+	const fingerprint = await matchAdFingerprints(env, detectionPayload, { config, whitelist, originalPayload });
 	if (fingerprint.hits.length) {
 		score += fingerprint.score;
 		layer = 'fingerprint';
@@ -47463,8 +47526,14 @@ async function evaluateAdSuspect(env, input, options = {}) {
 	}
 	if (evaluation.bodySkeleton?.matched) addAdPositionEvidence(evaluation, 'text', 6, '已学正文骨架命中');
 	if (evaluation.bodyVariant?.matched && !proxyShare && !normalTextFeedback) {
-		const variantStrong = ['exact', 'skeleton', 'alias'].includes(evaluation.bodyVariant.kind)
+		const variantStrong = ['exact', 'skeleton', 'alias', 'fragments'].includes(evaluation.bodyVariant.kind)
 			|| (evaluation.bodyVariant.kind === 'fuzzy' && Number(evaluation.bodyVariant.similarity) >= 0.8);
+		// 已确认原体/重排片段命中属于实锤变体：技术豁免词不能把正文位置整段盖掉，
+		// 与指纹命中解除位置豁免同一口径。
+		if (variantStrong && evaluation.positionEvidence?.text) {
+			evaluation.positionEvidence.text.exempt = false;
+			evaluation.positionEvidence.text.reasons.push('完整广告变体已核实，附加豁免词不覆盖该证据');
+		}
 		addAdPositionEvidence(evaluation, 'text', variantStrong ? 10 : 6,
 			'已学原体变体命中（' + evaluation.bodyVariant.kind + '，相似度 ' + evaluation.bodyVariant.similarity + '）');
 		if (variantStrong) markAdPositionHardBan(evaluation, 'text');
