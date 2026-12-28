@@ -8194,6 +8194,7 @@ async function performBulkJobD1Mutation(job, env, ids) {
 								text: cached.join('\n').slice(0, 1000), crossUserCounts
 							});
 							await learnSpamTextsFromCache(env, uid, { cached, templateCounts, trusted: true,
+								operatorId: String(job.createdBy || ''),
 								confirmedTexts: learned?.confirmedBodyLines || [] });
 						} catch (error) { console.error('[本群批量学习] user=' + uid + ':', error?.message || error); }
 					}
@@ -8321,6 +8322,7 @@ async function performBulkJobD1Mutation(job, env, ids) {
 				shapeTotal += Number(r.shapes || 0);
 				if (learnSpamTexts) {
 					const one = await learnSpamTextsFromCache(env, uid, { cached: textList, templateCounts, trusted: true,
+						operatorId: String(job.createdBy || ''),
 						confirmedTexts: r?.confirmedBodyLines || [] });
 					spamTextTotal += Number(one.added) || 0;
 				}
@@ -15213,6 +15215,7 @@ async function executeScopedModeration(message, env, ctx, opts) {
 					cached: cachedList,
 					templateCounts,
 					trusted: true,
+					operatorId: String(by || ''),
 					confirmedTexts
 				});
 				spamLearnAgg.added += Number(learned?.added || 0);
@@ -15233,8 +15236,8 @@ async function executeScopedModeration(message, env, ctx, opts) {
 						text: learnTexts.get(String(id)) || '',
 						crossUserCounts: crossUserCountsForTexts(templateCounts, seeds.length ? seeds : cachedList)
 					});
-					// 同步写名单时没有判定链 evaluation，只靠词库可能漏掉需要位置/AI 证据的正文；
-					// 学习链确认出广告正文段后补写一次同款名单（正常聊天段不会被带进去）。
+					// 第一主人手判即最终结论（2026-12-28），不再等学习链确认广告正文段；
+					// 只有非第一主人 trusted 才依赖 confirmedBodyLines 补写名单。
 					const confirmedTexts = Array.isArray(learned?.confirmedBodyLines) ? learned.confirmedBodyLines : [];
 					if (confirmedTexts.length) {
 						await learnSpamTextsFromCache(env, id, {
@@ -15242,6 +15245,7 @@ async function executeScopedModeration(message, env, ctx, opts) {
 							cached: cachedList,
 							templateCounts,
 							trusted: true,
+							operatorId: String(by || ''),
 							confirmedTexts
 						});
 					}
@@ -19453,16 +19457,7 @@ async function pruneAdRepeatFingerprints(env) {
 	}
 }
 
-// 第一主人回复广告 /spam 时调用：把被举报消息的正文写进同款直封名单。
-// 与 moderation_messages 用同一个 buildModerationTextKey 取哈希与归一化正文，保证两边比对口径一致。
-// 写入同款直封名单。返回值供回执显示，主人不用翻 Worker 日志才知道学没学到：
-//   { ok:true, norm } / { ok:false, reason, norm }
-// 三道闸（短文案 / 无广告证据 / 建表失败）此前全是静默 return ——
-// 线上表现就是「第一主人 /spam 过同款，广告照发不误」，而回执里一个字都看不出来。
-// 【2026-11-15 主人口径】第一主人手动判定优先，但保留两道最低护栏：
-//   ① 正文含豁免词 → 不收录（豁免词是主人自己维护的「正常语境」清单）；
-//   ② 明显正常短句（≤12 字、无链接/@/数字/广告词）→ 不收录。
-// 其余正文全部收录 —— 第一主人 spam/sban/ban 的对象一定是广告用户。
+// 历史判据（2026-12-28 起同款名单收录不再使用）：判断是否明显正常短句。
 function isObviouslyNormalChatText(text) {
 	const t = String(text || '').trim();
 	if (!t) return true;
@@ -19472,12 +19467,22 @@ function isObviouslyNormalChatText(text) {
 	return t.length <= 12;
 }
 
+// 第一主人 /spam、/ban、/sban 时调用：把目标正文写进同款直封名单。
+// 与 moderation_messages 用同一个 buildModerationTextKey 取哈希与归一化正文，保证两边比对口径一致。
+// 返回值供回执显示，主人不用翻 Worker 日志才知道学没学到：
+//   { ok:true, norm } / { ok:false, reason, norm }
+// 【2026-12-28 主人口径】第一主人的操作永远是对的，不可能误封正常用户：
+// 第一主人手动判定的正文无条件收录 —— 不再做广告内容确认，也不设最短长度；
+// 只有无正文（纯图片/贴纸）或存储故障才可能未收录。
+// 该无条件通道只给 OWNER_IDS[0]：learnSpamTextsFromCache 会按 operatorId 再验一次 isPrimaryOwner；
+// 非第一主人与自动检测路径仍走原有广告证据门槛。
 async function recordSpamText(env, repliedMsg, options = {}) {
 	const key = buildModerationTextKey(repliedMsg);
 	if (!key) return { ok: false, reason: '取不到正文（纯图片/贴纸或无文字）', norm: '' };
 	const norm = String(key.norm);
-	// 与已处置名单同一道短文案门槛：不到 6 个字不记，防止「你好」「在吗」误伤。
-	if (norm.length < 6) return { ok: false, reason: '正文不足 6 字', norm };
+	const ownerUnconditional = options?.ownerUnconditional === true;
+	// 非第一主人无条件通道仍保留 6 字下限；第一主人手动判定则任意非空正文直接收录。
+	if (!ownerUnconditional && norm.length < 6) return { ok: false, reason: '正文不足 6 字', norm };
 	if (!(await ensureAdSpamTextsTable(env))) return { ok: false, reason: '名单表初始化失败', norm };
 	// 模板资格闸（2026-10-17）：正文自身没有广告证据 → 不进同款直封名单。
 	// 名单就是模板，口径与 findLinkedSpamTargets 完全一致：不查词表，只看正文分。
@@ -19490,14 +19495,16 @@ async function recordSpamText(env, repliedMsg, options = {}) {
 	// 悄悄拒收，名单一条都进不去（线上 7 条 learning_failed 全是这个原因）。
 	// 旁路判的是「这条正文是不是投放模板」而不是「有没有广告词」，口径见 isTemplateAdText：
 	// 只能由调用方在拿得到跨用户重复证据时传入，单条路径传不了 → 行为与改动前逐字节一致。
-	// 【2026-11-23 主人口径·最终】第一主人 /spam、/ban、/sban 判定的正文一律收录：
+	// 【2026-11-23 主人口径】第一主人 /spam、/ban、/sban 判定的正文一律收录：
 	// 判定权在主人手上，程序无法判断「这句话是不是广告」，任何二次否决都会让同款直封失效。
-	// trusted 路径只保留 buildModerationTextKey 的取文失败与 6 字门槛；
+	// 【2026-12-20 曾收紧】trusted 路径当时又加了 adLearningConfirmedText 二次确认；
+	// 【2026-12-28 主人口径·最终】撤销该二次确认：第一主人的操作永远是对的，不可能误封正常用户。
+	// ownerUnconditional 由 learnSpamTextsFromCache 按 operatorId 验明第一主人后传入，直接收录；
+	// 非第一主人的 trusted 调用仍走原 adLearningConfirmedText 确认；
 	// 自动路径（trusted 未传）仍走广告证据闸，保持原行为。
-	// 【2026-12-20 收紧】第一主人手判账号是广告号，但缓存里可能混着正常聊天；
-	// trusted 路径也必须通过 adLearningConfirmedText（或调用方传入的已确认正文段），
-	// 否则「今天天气不错 / 节点订阅链接」会被写进同款直封名单，误封正常用户。
-	if (options?.trusted === true) {
+	if (ownerUnconditional) {
+		// 第一主人手判即最终结论：不做广告内容确认，也不限最短长度。
+	} else if (options?.trusted === true) {
 		const confirmed = Array.isArray(options?.confirmedTexts)
 			? options.confirmedTexts.map((value) => normalizeAdFingerprintValue(value)).filter(Boolean)
 			: [];
@@ -19538,7 +19545,10 @@ async function recordSpamText(env, repliedMsg, options = {}) {
 // templateCounts：Map<正文, 发过它的不同目标数>，批量入口用 collectCrossUserTemplateCounts 算好后传入。
 // 传了就启用「投放模板」旁路（见 isTemplateAdText），不传则完全走原闸门。
 async function learnSpamTextsFromCache(env, userId, { seeds = null, cached: preloaded = null, templateCounts = null, trusted = false,
-	confirmedTexts = null, evaluation = null } = {}) {
+	confirmedTexts = null, evaluation = null, operatorId = '' } = {}) {
+	// 【2026-12-28 主人口径】只有第一主人的手动 /spam /ban /sban（trusted）走无条件收录；
+	// 这里按 operatorId 再验一次第一主人，避免未来某个调用点漏传/误传 trusted 扩大通道。
+	const ownerUnconditional = trusted === true && isPrimaryOwner(String(operatorId || ''));
 	const cached = Array.isArray(preloaded) ? preloaded : await loadRecentUserAdTextList(env, userId);
 	const merged = [];
 	const seen = new Set();
@@ -19553,6 +19563,7 @@ async function learnSpamTextsFromCache(env, userId, { seeds = null, cached: prel
 		const r = await recordSpamText(env, { text }, {
 			prune: false,
 			trusted,
+			ownerUnconditional,
 			confirmedTexts,
 			evaluation,
 			crossUsers: templateCounts instanceof Map ? (Number(templateCounts.get(text)) || 0) : 0
@@ -19595,12 +19606,13 @@ async function cacheModerationMessage(env, message, options = {}) {
 		await ensureD1Table(env);
 		const textKey = buildModerationTextKey(message);
 		const nowIso = new Date().toISOString();
-		// 只有够长的正文才可能命中名单（写入端同一道 6 字门槛）；建表一次后按 DB 实例缓存，不逐条重复。
+		// 【2026-12-28 主人口径】第一主人手判可收录任意长度正文，读取端不再设 6 字门槛；
+		// 只要取到非空正文就查名单。建表一次后按 DB 实例缓存，不逐条重复。
 		// 广告消息不查同款直封名单：调用方已经走过完整判定链（封禁 / 演练），再查一次只会重复处置。
 		// 杀手群与同款直封完全隔离：杀手群的消息不查名单（照常写缓存，供 /spam 当前群清扫用）。
 		const canMatchSpam = !isAd
 			&& !isKillerModeGroup(message.chat.id)
-			&& Boolean(textKey && String(textKey.norm).length >= 6)
+			&& Boolean(textKey?.norm)
 			&& await ensureAdSpamTextsTable(env);
 		// 带新列写入；若库里还没有 text_hash / text_norm（迁移未跑或跑失败），
 		// 降级成旧的四列 INSERT。
@@ -20728,10 +20740,12 @@ async function enforceHandledRepeatBan(env, message, hit) {
 	// /ban /sban 判定过的正文 —— 人工判定本身就是最强证据，再判一次等于不信任写入端。
 	// 【逐条核对过】线上 142 条全部是广告（洗钱/代收/跑分/博彩/机房/代发），无一条正常内容，
 	// 不存在「历史脏数据靠这道闸兜住」的情况。
-	// 写入端的质量闸一条没动：6 字下限、isAdBearingText、isTemplateAdText 模板判据、
-	// 7 天 TTL 全部照旧。这里只保留长度兜底，挡住写入端迁移前可能残留的极短正文。
+	// 【2026-12-28 主人口径】第一主人 /spam、/ban、/sban 判定永远正确：写入端对其余任何非空正文
+	// 无条件收录且不限长度，读取端同步去掉 6 字兜底，仅保留空正文保护。
+	// 非第一主人与自动路径的质量闸保持原样（6 字下限、isAdBearingText、isTemplateAdText）。
+	// 同款特征永久保留（2026-11-26 已去 TTL）。
 	const norm = String(hit?.norm || '');
-	if (norm.length < 6) return;
+	if (!norm) return;
 	const text = getAdDetectionBodyText(message);
 	const payload = { name: [message.from?.first_name, message.from?.last_name].filter(Boolean).join(' '),
 		username: String(message.from?.username || ''), bio: '', text };
@@ -23892,6 +23906,7 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 				// 只收第一主人：与回复式 /spam 同一道门（副主人不写）。
 				if (isPrimaryOwner(operatorId)) {
 					const spamTextLearn = await learnSpamTextsFromCache(env, valid[0], { cached: spamIdTextList, trusted: true,
+						operatorId: String(operatorId ?? ''),
 						confirmedTexts: spamIdLearn?.confirmedBodyLines || [] });
 					const spamTextLearnLine = renderSpamTextLearnLine(spamTextLearn);
 					if (spamTextLearnLine) lines.push(spamTextLearnLine);
@@ -23961,6 +23976,7 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 							cached: textList,
 							templateCounts,
 							trusted: true,
+							operatorId: String(operatorId ?? ''),
 							confirmedTexts: learned?.confirmedBodyLines || []
 						});
 						sum.added += one.added;
@@ -24149,6 +24165,7 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 				}
 				const spamTextLearn = await learnSpamTextsFromCache(env, repliedUserId, {
 					seeds: [spamTextForLearn, spamQuotedSeed], trusted: true,
+					operatorId: String(operatorId ?? ''),
 					confirmedTexts: spamConfirmedSeeds
 				});
 				const spamTextLearnLine = renderSpamTextLearnLine(spamTextLearn);
@@ -25281,6 +25298,7 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 						if (quotedNorm) banConfirmedSeeds.push(quotedNorm);
 					}
 					const banTextLearn = await learnSpamTextsFromCache(env, valid[0], { seeds: banTextSeeds, trusted: true,
+						operatorId: String(operatorId ?? ''),
 						confirmedTexts: banConfirmedSeeds });
 					const banTextLearnLine = renderSpamTextLearnLine(banTextLearn);
 					if (banTextLearnLine) lines.push(banTextLearnLine);
@@ -25361,6 +25379,7 @@ async function handleMessage(message, env, ctx, requestUrl = '', options = {}) {
 						cached: textList,
 						templateCounts,
 						trusted: true,
+						operatorId: String(operatorId ?? ''),
 						confirmedTexts: learned?.confirmedBodyLines || []
 					});
 					sum.added += one.added;
