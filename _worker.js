@@ -11889,6 +11889,24 @@ function normalizeTelegramUsername(value) {
 	return /^[A-Za-z0-9_]{5,32}$/.test(username) ? username : '';
 }
 
+// 第一主人通知里的资料卡入口：有用户名用公开 t.me 链接（任何客户端都能打开），
+// 没有用户名才回退 tg://user?id=（部分隐私设置下会退化为灰字，所以再加一个按钮入口）。
+function adUserProfileUrl(userId, username) {
+	const uname = normalizeTelegramUsername(username);
+	if (uname) return 'https://t.me/' + uname;
+	const id = String(userId || '').trim();
+	return /^\d+$/.test(id) ? 'tg://user?id=' + id : '';
+}
+
+function appendAdProfileButton(keyboard, userId, username) {
+	const url = adUserProfileUrl(userId, username);
+	if (!url) return keyboard || null;
+	const rows = Array.isArray(keyboard?.inline_keyboard) ? keyboard.inline_keyboard.map((row) => Array.isArray(row) ? row.slice() : row) : [];
+	const existing = rows.some((row) => Array.isArray(row) && row.some((button) => button?.url === url));
+	if (!existing) rows.push([{ text: '👤 查看资料卡', url }]);
+	return { inline_keyboard: rows };
+}
+
 function formatBatchUserCompactTarget(tgid) {
 	const safeId = escapeHtml(String(tgid));
 	return `<a href="tg://user?id=${safeId}">${safeId}</a>`;
@@ -14926,7 +14944,8 @@ async function enforceLocalAdDetection(env, input, evaluation, options, ctx) {
 			'误判由该群管理员在群里发 <code>/unban ' + escapeHtml(userId) + '</code> 解除'
 		];
 		try {
-			await sendTelegramMessageChunks(ownerId, notice + '\n' + tail.join('\n'));
+			await sendTelegramMessageChunks(ownerId, notice + '\n' + tail.join('\n'),
+				appendAdProfileButton(null, userId, evaluation?.snapshot?.username));
 		} catch (error) {
 			console.error('[广告检测·本群] 推送判定通知失败:', error);
 		}
@@ -14991,7 +15010,8 @@ async function enforceKillerAdDetection(env, input, evaluation, options, ctx) {
 			'误判由该群杀手权限持有者在群里发 <code>/unban ' + escapeHtml(userId) + '</code> 解除'
 		];
 		try {
-			await sendTelegramMessageChunks(ownerId, notice + '\n' + tail.join('\n'));
+			await sendTelegramMessageChunks(ownerId, notice + '\n' + tail.join('\n'),
+				appendAdProfileButton(null, userId, evaluation?.snapshot?.username));
 		} catch (error) {
 			console.error('[广告检测·杀手群] 推送判定通知失败:', error);
 		}
@@ -16716,7 +16736,8 @@ async function collectGlobalDryRunEvaluation(env, message, prior = null, options
 			forwardChat: message?.forward_from_chat || message?.forward_origin?.chat || null,
 			media: extractAdMedia(message),
 			contactCard: message?.contact ? { name: [message.contact.first_name, message.contact.last_name].filter(Boolean).join(' '), phone: String(message.contact.phone_number || '') } : null
-		}, { config: { ...config, aiEnabled: fastAi }, whitelist, skipMissingBioPenalty: !profileFetched && !requestBio });
+		}, { config: { ...config, aiEnabled: fastAi }, whitelist, skipMissingBioPenalty: !profileFetched && !requestBio,
+			skipAiWhenDeterministicBan: true });
 		if (fastAvatarAd) {
 			try {
 				candidate = applyAvatarVerdict(candidate, fastAvatar);
@@ -16802,7 +16823,8 @@ async function collectGlobalDryRunEvaluation(env, message, prior = null, options
 		profile: evaluationProfile, text, quotedText: getAdQuotedText(message),
 		forwardChat: message?.forward_from_chat || message?.forward_origin?.chat || null, media,
 		contactCard: message.contact ? { name: [message.contact.first_name,message.contact.last_name].filter(Boolean).join(' '), phone: String(message.contact.phone_number || '') } : null
-	}, { config, whitelist, skipMissingBioPenalty: profile.bioFetched !== true });
+	}, { config, whitelist, skipMissingBioPenalty: profile.bioFetched !== true,
+		skipAiWhenDeterministicBan: options.normalDetection === true });
 	// 【2026-11-18 链接分落空】文字层已定罪时上面走的是 candidate 的拷贝，而候选是在
 	// 解析链接之前算的 —— scoreAdProfileLinks 的 +2 与 scoredLinks 一起丢掉：流水分数
 	// 偏低，confirmAdLinkOnBan 读不到 handle，被挂的广告频道永远盖不上案底。
@@ -34126,14 +34148,22 @@ async function loadAdFingerprints(env, options = {}) {
 			// 【2026-12-26 防漏】不能只按 match_count 取前 500：低命中/零命中的已确认品牌指纹
 			//（例如 sban 的 www.a6api.ai、seed 的 a6api）会被挤出窗口，导致真广告漏判。
 			// 固定加载：全部 domain + 人工/sban/seed/learnlast + 常规 top 500，按指纹去重。
+			// 【2026-12-29 防慢】低命中但高权重的新指纹（如昨天刚学的完整 bio）
+			// 会被 match_count 排序挤出 top500，导致老广告只能等 AI 语义、拖慢第一/第二道防线。
+			// 额外加载最近 30 天的高权重 bio/keyword（条数有限），命中即走指纹硬封。
+			const recentCutoff = Math.floor(Date.now() / 1000) - 30 * 86400;
 			const sqlList = [
-				"SELECT fingerprint, type, value, weight, match_count, false_positive_count, confidence, source FROM ad_fingerprints WHERE type='domain'",
-				"SELECT fingerprint, type, value, weight, match_count, false_positive_count, confidence, source FROM ad_fingerprints WHERE source IN ('manual','spam','sban','seed','learnlast') ORDER BY confidence DESC, match_count DESC LIMIT 1500",
-				'SELECT fingerprint, type, value, weight, match_count, false_positive_count, confidence, source FROM ad_fingerprints ORDER BY confidence DESC, match_count DESC LIMIT 500'
+				{ sql: "SELECT fingerprint, type, value, weight, match_count, false_positive_count, confidence, source FROM ad_fingerprints WHERE type='domain'", binds: [] },
+				{ sql: "SELECT fingerprint, type, value, weight, match_count, false_positive_count, confidence, source FROM ad_fingerprints WHERE source IN ('manual','spam','sban','seed','learnlast') ORDER BY confidence DESC, match_count DESC LIMIT 1500", binds: [] },
+				{ sql: 'SELECT fingerprint, type, value, weight, match_count, false_positive_count, confidence, source FROM ad_fingerprints ORDER BY confidence DESC, match_count DESC LIMIT 500', binds: [] },
+				{ sql: "SELECT fingerprint, type, value, weight, match_count, false_positive_count, confidence, source FROM ad_fingerprints WHERE type IN ('bio','keyword') AND weight >= ? AND created_at >= ? ORDER BY created_at DESC LIMIT 2000", binds: [AD_FINGERPRINT_BAN_WEIGHT, recentCutoff] }
 			];
 			const responses = [];
-			for (const sql of sqlList) {
-				const response = await retryD1Read(() => env.DB.prepare(sql).all());
+			for (const item of sqlList) {
+				const response = await retryD1Read(() => {
+					const statement = env.DB.prepare(item.sql);
+					return item.binds?.length ? statement.bind(...item.binds).all() : statement.all();
+				});
 				if (options.strict && (response?.success === false || !Array.isArray(response?.results))) throw new Error('指纹纠错记录读取失败');
 				responses.push(response);
 			}
@@ -35682,20 +35712,25 @@ async function topUpAdSampleEmbeddings(env) {
 			'SELECT id, sample_text FROM ad_sample_embeddings WHERE embedding IS NULL ORDER BY id ASC LIMIT ?'
 		).bind(AD_SAMPLE_LAZY_BATCH).all();
 		if (!results?.length) return 0;
-
-		let filled = 0;
 		let used = quota.used;
+		const batch = [];
 		for (const row of results) {
 			if (dailyLimit - used <= 0) break;
+			batch.push(row);
+			used += 1;
+		}
+		// 补齐最多 8 条独立样本，串行 await 会把冷启动拉长到数秒；限制 4 并发，
+		// 保持顺序与额度语义不变，同时明显降低第一/第二道防线的模型等待。
+		const filledFlags = await mapWithConcurrency(batch, 4, async (row) => {
 			const vector = await embedAdText(env, row.sample_text);
-			if (!vector) continue;
+			if (!vector) return false;
 			await env.DB.prepare('UPDATE ad_sample_embeddings SET embedding = ?, dimension = ? WHERE id = ?')
 				.bind(JSON.stringify(vector), vector.length, row.id).run();
 			// 先记账再计入本轮：写失败时宁可少算一次，也不能让额度虚低。
 			await bumpAdScanCounter(env, AD_EMBED_WARM_COUNT_KEY, 1, nowSeconds);
-			used += 1;
-			filled += 1;
-		}
+			return true;
+		});
+		const filled = filledFlags.filter(Boolean).length;
 		if (filled) AD_SAMPLE_EMBEDDING_CACHE.delete(env.DB);
 		return filled;
 	} catch (error) {
@@ -36951,17 +36986,13 @@ async function checkAdAiSimilarity(env, text, options = {}) {
 	const source = String(text ?? '').trim();
 	if (source.length < 4) return { available: true, similarity: 0, sample: null };
 
-	await topUpAdSampleEmbeddings(env);
+	// 样本向量补齐最多 8 条，和查询向量串行会叠加模型等待；先并行启动，
+	// 补齐结束后再读取样本列表，避免缓存失效竞态。
+	const topUpTask = topUpAdSampleEmbeddings(env);
+	const vectorTask = embedAdTextCached(env, source, config);
+	const [, vector] = await Promise.all([topUpTask, vectorTask]);
 	const samples = await loadAdSampleEmbeddings(env);
-	if (!samples.length) return { available: true, similarity: 0, sample: null };
-
-	// 【走缓存版】这是本层唯一的查询侧取向量点，也是四轨里原先唯一没有去重的那处。
-	// 同一文本的 bge-m3 向量是确定的，缓存命中与重算逐位相同 —— 判定结果一字不变，
-	// 省掉的是纯重复的模型调用。详见 embedAdTextCached 上方那段。
-	// 【传 config 进去】配额闸在 embedAdTextCached 内部、缓存全未命中那一点，
-	// 复用这里已经加载好的 config，避免每条消息多走一次 loadAdDetectionConfig。
-	const vector = await embedAdTextCached(env, source, config);
-	if (!vector) return { available: true, similarity: 0, sample: null };
+	if (!vector || !samples.length) return { available: true, similarity: 0, sample: null };
 
 	let best = 0;
 	let bestSample = null;
@@ -46939,6 +46970,28 @@ function rejudgeAdPositionEvidence(evaluation) {
 	return evaluation;
 }
 
+// 快路径预判：在调 AI 语义前先确认零成本硬证据（强指纹/资料卡结构/分类闸门/领导人规则）
+// 是否已经足以定罪。已足够时不再等 embedding，既缩短第一/第二道防线延时，又避免重复消耗额度。
+function adFastDeterministicBan(config, detectionPayload, profile, payload, normalTextFeedback, fingerprintBan, profileOkActive) {
+	if (fingerprintBan) return true;
+	if (config.structureKill !== 'off') {
+		const card = judgeAdProfileCard(detectionPayload);
+		if (card.guilty) return true;
+		const identity = judgeAdIdentityKill(detectionPayload);
+		if (identity.guilty) return true;
+		const body = judgeAdBodyWithBio(detectionPayload);
+		if (body.guilty) return true;
+		const quoted = judgeAdQuotedKill(normalTextFeedback ? { ...detectionPayload, text: payload.text } : detectionPayload);
+		if (quoted?.guilty) return true;
+	}
+	const taxonomyCard = classifyAdProfileSlots(profileOkActive ? {} : profile);
+	const taxonomy = judgeAdTaxonomyGate(taxonomyCard);
+	if ((config.taxonomyKill || 'ban') === 'ban' && taxonomy.ban) return true;
+	const leader = leaderProfileFields(profile.firstName, profile.lastName, profile.username, profile.bio);
+	if (leader.hit !== '') return true;
+	return false;
+}
+
 async function evaluateAdSuspect(env, input, options = {}) {
 	const config = options.config || loadAdDetectionConfig(env);
 	const whitelist = options.whitelist instanceof Set ? options.whitelist : await loadAdDomainWhitelist(env);
@@ -47160,7 +47213,12 @@ async function evaluateAdSuspect(env, input, options = {}) {
 		semanticPayload.username = scopedUsername.exempt ? '' : scopedUsername.text;
 	}
 	const semanticText = buildAdSampleText(semanticPayload);
-	if (!normalTextFeedback && config.aiEnabled && semanticText.length >= 6) {
+	// 第一/第二道防线快路径：零成本硬证据已经定罪时，不再等待语义模型。
+	// 非快路径（演练/人工/离线测试）保持原行为，确保完整证据与既有测试口径不变。
+	const skipAiWhenDeterministicBan = options.skipAiWhenDeterministicBan === true
+		&& config.aiEnabled && !normalTextFeedback && semanticText.length >= 6
+		&& adFastDeterministicBan(config, detectionPayload, profile, payload, normalTextFeedback, fingerprintBan, profileOkActive);
+	if (!skipAiWhenDeterministicBan && !normalTextFeedback && config.aiEnabled && semanticText.length >= 6) {
 		ai = await checkAdAiSimilarity(env, semanticText, { config });
 		// ===== 豁免词否证优先于 AI 硬命中（2026-09-12 线上误封 #1615）=====
 		// 线上误封：正常用户简介写「我的频道 https://t.me/xxx 私聊机器人 @xxx_bot」、
@@ -47578,9 +47636,12 @@ function renderAdDetectionNotice(evaluation, context) {
 	const userId = String(context?.userId || '');
 	const obsUid = escapeHtml(userId);
 	const obsUname = normalizeTelegramUsername(evaluation.snapshot.username);
-	const displayName = evaluation.snapshot.name || '查看资料';
+	const displayName = evaluation.snapshot.name || (obsUname ? '@' + obsUname : '查看资料');
+	const userProfileUrl = adUserProfileUrl(userId, obsUname);
 	const userLine = '用户：<code>' + obsUid + '</code>'
-		+ '　<a href="tg://user?id=' + obsUid + '">' + escapeHtml(displayName.slice(0, 40)) + '</a>'
+		+ '　' + (userProfileUrl
+			? '<a href="' + escapeHtml(userProfileUrl) + '">' + escapeHtml(displayName.slice(0, 40)) + '</a>'
+			: escapeHtml(displayName.slice(0, 40)))
 		+ (obsUname ? '　<a href="https://t.me/' + obsUname + '">@' + obsUname + '</a>'
 			: (evaluation.snapshot.username ? '　<code>@' + escapeHtml(String(evaluation.snapshot.username).trim().replace(/^@/, '')) + '</code>' : ''));
 	lines.push(userLine);
@@ -50249,7 +50310,10 @@ async function enforceAdDetection(env, input, evaluation, options = {}) {
 			// 也不用去查 /unban 的黑名单硬闸门 —— 看完判据当场就能点。见 buildAdNoticeKeyboard。
 			const groupLabel = noticeChatTitle ? '<a href="https://t.me/c/' + escapeHtml(chatId.replace(/^-100/, '')) + '">' + escapeHtml(noticeChatTitle) + '</a> ' : '';
 			const scopeLine = automatic ? '\n范围：本群自动治理（' + groupLabel + '<code>' + escapeHtml(chatId) + '</code>）' : '';
-			await sendAdNoticeWithPending(env, ownerId, notice + scopeLine, appendAdTraceButton(buildAdNoticeKeyboard(seq, userId, { automatic }), chatId, triggerMessageId), {
+			const ownerKeyboard = appendAdTraceButton(
+				appendAdProfileButton(buildAdNoticeKeyboard(seq, userId, { automatic }), userId, evaluation?.snapshot?.username),
+				chatId, triggerMessageId);
+			await sendAdNoticeWithPending(env, ownerId, notice + scopeLine, ownerKeyboard, {
 				id: 'owner-case:' + chatId + ':' + String(seq), kind: 'owner_ad_case', caseId: String(seq),
 				chatId, dedupeKey: 'owner_notice:' + chatId + ':' + String(seq)
 			});
@@ -50554,20 +50618,18 @@ async function screenAdJoinMember(env, member, options = {}) {
         ?{...profile,bio:requestBio}:profile;
       try{
         const joinFastPrecheck=scoreAdProfile({firstName:fastProfile.firstName,lastName:fastProfile.lastName,username:fastProfile.username,bio:fastProfile.bio},{whitelist,skipMissingBioPenalty:false});
-        const joinFastAi=Boolean(config.aiEnabled&&joinFastPrecheck.score>=3);
+        const joinFastMulti=judgeAdJoinProfileMulti(classifyAdProfileSlots(fastProfile));
+        const joinFastAi=Boolean(config.aiEnabled&&joinFastPrecheck.score>=3&&!joinFastMulti.ban);
         fastEvaluation=await evaluateAdSuspect(env,{profile:{
           userId:String(userId||''),
           firstName:fastProfile.firstName,lastName:fastProfile.lastName,username:fastProfile.username,
           bio:fastProfile.bio,avatarId:fastProfile.avatarId,badgeId:fastProfile.badgeId,
           personalChat:fastProfile.personalChat||null,
           customEmojiIds:fastProfile.customEmojiIds,adLinks:fastProfile.adLinks
-        },text:''},{config:{...config,aiEnabled:joinFastAi},whitelist,skipMissingBioPenalty:false});
-        if(fastEvaluation.verdict!=='ban'&&!fastEvaluation.proxyShareExempt){
-          const fastMulti=judgeAdJoinProfileMulti(classifyAdProfileSlots(fastProfile));
-          if(fastMulti.ban){
-            fastEvaluation.verdict='ban';fastEvaluation.positionHardBan=true;fastEvaluation.layer='join_profile_multi';
-            fastEvaluation.reasons=markAdConvictLayer((fastEvaluation.reasons||[]).concat(['第一道防线：资料卡多特征命中（'+fastMulti.labels.join('、')+'）']),'第一道防线');
-          }
+        },text:''},{config:{...config,aiEnabled:joinFastAi},whitelist,skipMissingBioPenalty:false,skipAiWhenDeterministicBan:true});
+        if(fastEvaluation.verdict!=='ban'&&!fastEvaluation.proxyShareExempt&&joinFastMulti.ban){
+          fastEvaluation.verdict='ban';fastEvaluation.positionHardBan=true;fastEvaluation.layer='join_profile_multi';
+          fastEvaluation.reasons=markAdConvictLayer((fastEvaluation.reasons||[]).concat(['第一道防线：资料卡多特征命中（'+joinFastMulti.labels.join('、')+'）']),'第一道防线');
         }
       }catch(error){console.warn('[广告检测] 入群资料快筛异常，交回完整链路: '+String(error?.message||error));fastEvaluation=null;}
     }
@@ -52813,12 +52875,16 @@ async function notifyGroupCreatorAdCase(env, chatId, caseId, evaluation, meta = 
 		}).filter(Boolean);
 		const reasons = (Array.isArray(evaluation?.reasons) ? evaluation.reasons : [])
 			.filter((line) => line && !String(line).includes('判定错误并解封'));
+		const userProfileUrl = adUserProfileUrl(userId, username);
+		const userNameAnchor = name
+			? (userProfileUrl ? '<a href="' + escapeHtml(userProfileUrl) + '">' + escapeHtml(name) + '</a>' : escapeHtml(name)) + ' '
+			: '';
 		const lines = [
 			'<b>🚫 广告号自动封禁 · ' + adCreatorNoticeKind(evaluation, meta) + '</b>',
 			'案件：<code>' + escapeHtml(caseKey || '未编号') + '</code>',
 			'群：' + (title ? escapeHtml(title) + '（<code>' + escapeHtml(cid) + '</code>）' : '<code>' + escapeHtml(cid) + '</code>'),
-			'用户：' + (name ? escapeHtml(name) + ' ' : '') + '<code>' + escapeHtml(userId) + '</code>'
-				+ (username ? '　@' + escapeHtml(username) : ''),
+			'用户：' + userNameAnchor + '<code>' + escapeHtml(userId) + '</code>'
+				+ (username ? '　<a href="https://t.me/' + username + '">@' + escapeHtml(username) + '</a>' : ''),
 			'判定层：' + escapeHtml(AD_LAYER_LABELS[evaluation?.layer] || evaluation?.layer || '自动检测'),
 			Number.isFinite(Number(evaluation?.score)) ? '得分：' + Number(evaluation.score) + ' / 阈值 ' + escapeHtml(String(evaluation?.threshold ?? '未给出')) : '',
 			bio ? '简介：' + escapeHtml(bio.slice(0, 500)) : '',
@@ -52839,7 +52905,7 @@ async function notifyGroupCreatorAdCase(env, chatId, caseId, evaluation, meta = 
 		const avatarRow = /^\d+$/.test(userId)
 			? { text: '🖼 查看用户头像', callback_data: 'adbody:avatar:' + userId + ':' + cid + ':' + Number(meta.messageId || 0) } : null;
 		if (traceRow || avatarRow) rows.push([traceRow, avatarRow].filter(Boolean));
-		const keyboard = rows.length ? { inline_keyboard: rows } : null;
+		const keyboard = appendAdProfileButton(rows.length ? { inline_keyboard: rows } : null, userId, username);
 		const noticeText = lines.join('\n');
 		let sent;
 		try { sent = await sendTelegramMessageChunks(creatorId, noticeText, keyboard); }
@@ -52878,7 +52944,7 @@ async function notifyIndependentGroupCreatorAdCase(env, chatId, seq, userId, tex
 		const rows = [[{ text: '↩️ 误封解除（本群纠错）', callback_data: ADFIX_BUTTON_PREFIX + 'ig:' + Number(seq) }]];
 		if (Number(messageId) > 0) rows.push([{ text: '🔍 定位违规痕迹', callback_data: 'adbody:trace:' + cid + ':' + Number(messageId) }]);
 		if (/^\d+$/.test(String(userId || ''))) rows.push([{ text: '🖼 查看用户头像', callback_data: 'adbody:avatar:' + String(userId) + ':' + cid + ':' + Number(messageId || 0) }]);
-		const keyboard = { inline_keyboard: rows };
+		const keyboard = appendAdProfileButton({ inline_keyboard: rows }, userId, '');
 		const extra = [];
 		const links = (Array.isArray(details?.profileLinks) ? details.profileLinks : []).slice(0, 8).map((link) => {
 			const handle = normalizeTelegramUsername(link?.handle || link?.username || '');
@@ -56672,6 +56738,13 @@ function renderAdJoinOwnerNotice(data,row,groupResult){
 		return out==='未记录'?'未提供':out;
 	};
 	const userName=[data.user.first_name,data.user.last_name].filter(Boolean).join(' ')||s.name||'未提供';
+	const userUsername=normalizeTelegramUsername(data.user.username||s.username);
+	const userProfileUrl=adUserProfileUrl(data.userId,userUsername);
+	const linkedUserName=userProfileUrl&&userName!=='未提供'
+		?'<a href="'+escapeHtml(userProfileUrl)+'">'+value(userName)+'</a>':value(userName);
+	const linkedUsername=userUsername
+		?'<a href="https://t.me/'+userUsername+'">@'+userUsername+'</a>'
+		:value(data.user.username||s.username||'未设置');
 	// 任意嵌套结构压成一行：数组只报条数与前 3 项，对象展开成 k=v。
 	// 空数组 / 空对象返回空串 —— 否则会出现「未完成检查　0 项；0 项」这种纯噪音。
 	// 这些值来自 JSON payload，不含循环引用。
@@ -56700,7 +56773,7 @@ function renderAdJoinOwnerNotice(data,row,groupResult){
 		'触发来源　'+(data.approvedJoin?'已入群事件（第二道防线）':'入群申请（第一道防线）'),
 		'来源群组　'+value(data.chatTitle)+'（'+value(data.chatId)+'）',
 		'治理范围　'+(r.blacklistOnly?'已有名单，仅本群处置':'普通治理群及指定杀手群例外；排除主群、其他杀手群和独立群，逐群结果见下方'),
-		'用户昵称　'+value(userName),'用户 ID　 '+value(data.userId),'用户名　　'+value(data.user.username||s.username||'未设置'),
+		'用户昵称　'+linkedUserName,'用户 ID　 '+value(data.userId),'用户名　　'+linkedUsername,
 		'申请时间　'+time(Number(data.request?.date)*1000),'结果时间　'+time(data.updatedAt),
 		'执行次数　'+totalEvents+'（后续执行含自动重试 / 事件重投）',
 		'审核机器人　'+(data.approver?value((data.approver.username?'@'+data.approver.username+' ':'')+data.approver.id)+'（入群事件的操作者）':(data.approvedJoin?'成员':'申请')+'事件未提供验证机器人身份，不推测'),
@@ -56831,12 +56904,14 @@ async function deliverAdJoinNotice(env,id,ctx=null){
 		else if(Number(row.owner_revision)!==Number(row.revision)||row.owner_id!==ownerId||groupChanged){
 			const savedChunks=!groupChanged&&row.owner_id===ownerId&&row.owner_chunks?JSON.parse(row.owner_chunks):null;
 			const chunks=savedChunks||splitTelegramHtmlBlocks(renderAdJoinOwnerNotice(data,row,groupResult));
+			const joinProfileUrl=adUserProfileUrl(data.userId,normalizeTelegramUsername(data.user?.username||data.evaluation?.snapshot?.username));
+			const joinProfileKeyboard=joinProfileUrl?{inline_keyboard:[[{text:'👤 查看资料卡',url:joinProfileUrl}]]}:null;
 			if(!savedChunks)await env.DB.prepare('UPDATE ad_join_notices SET owner_chunks=?,owner_id=?,owner_part=0 WHERE id=? AND lease_token=? AND revision=?')
 				.bind(JSON.stringify(chunks),ownerId,id,token,row.revision).run();
 			let part=row.owner_id===ownerId&&!groupChanged?Number(row.owner_part)||0:0;
 			for(;part<chunks.length;part++){
 				await env.DB.prepare('UPDATE ad_join_notices SET lease_until=? WHERE id=? AND lease_token=?').bind(Math.floor(Date.now()/1000)+180,id,token).run();
-				const sent=await sendTelegramMessage(ownerId,chunks[part],null,null,{timeoutMs:10000});
+				const sent=await sendTelegramMessage(ownerId,chunks[part],part===chunks.length-1?joinProfileKeyboard:null,null,{timeoutMs:10000});
 				if(!sent?.ok){retryAfter=Math.max(retryAfter,60,Number(sent?.retryAfterSeconds)||0);lastError='主人私聊发送失败：'+String(sent?.error||sent?.description||'unknown');break;}
 				await env.DB.prepare('UPDATE ad_join_notices SET owner_part=?,owner_id=? WHERE id=? AND lease_token=? AND revision=?')
 					.bind(part+1,ownerId,id,token,row.revision).run();
