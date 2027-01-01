@@ -27611,20 +27611,30 @@ async function unbanUser(userId, groupId = runtime().GROUP_ID, options = {}) {
 }
 
 // 解除用户禁言（恢复发言权限）
+// 【2026-12-31 彻底解禁】旧实现把 can_change_info / can_pin_messages 固定为 false，
+// Telegram 会一直保留 restricted 状态并在客户端显示「由 烈火封禁 于 … 限制」，/check 也继续
+// 报「受限成员」。按 Bot API 口径，恢复普通成员必须把所有权限都传 true，并使用独立权限模式。
 async function restrictUser(userId, groupId = runtime().GROUP_ID) {
 	const url = `https://api.telegram.org/bot${runtime().BOT_TOKEN}/restrictChatMember`;
 	const body = {
 		chat_id: groupId,
 		user_id: Number(userId),
+		use_independent_chat_permissions: true,
 		permissions: {
 			can_send_messages: true,
-			can_send_media_messages: true,
+			can_send_audios: true,
+			can_send_documents: true,
+			can_send_photos: true,
+			can_send_videos: true,
+			can_send_video_notes: true,
+			can_send_voice_notes: true,
 			can_send_polls: true,
 			can_send_other_messages: true,
 			can_add_web_page_previews: true,
-			can_change_info: false,
+			can_change_info: true,
 			can_invite_users: true,
-			can_pin_messages: false
+			can_pin_messages: true,
+			can_manage_topics: true
 		}
 	};
 
