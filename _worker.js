@@ -46451,7 +46451,10 @@ const AD_MONEY_AMOUNT_RE = new RegExp(
 	, 'i');
 // 收益动作：承诺赚钱、回报、赌博类。
 // 「挣」不必写进来：变体还原会把它归一成「赚」（见 normalizeAdVariantText）。
-const AD_MONEY_GAIN_RE = /赚|收益|利润|稳赚|日赚|日结|月结|躺赚|月入|日入|回本|分红|上分|回血|包赢|带单|跟单|带你/;
+// 【2026-12-31 误封修复】旧正则裸写「赚」会命中「抢到就是赚到」「今天赚了200元」这类
+// 日常/玩笑话，叠上金额后误触发形态 E；只认明确收益承诺/赚钱金额，不认单字「赚」。
+const AD_MONEY_GAIN_RE = /赚(?:钱|大钱|翻|到钱|[0-9一二三四五六七八九十百千万两])|收益|利润|稳赚|日赚|月赚|日结|月结|躺赚|月入|日入|回本|分红|上分|回血|包赢|带单|跟单|带你/;
+const AD_MONEY_STRONG_GAIN_RE = /赚(?:钱|大钱|翻|到钱|[0-9一二三四五六七八九十百千万两])|稳赚|日赚|月赚|日结|月结|躺赚|月入|日入|回本|包赢|带单|跟单|带你/;
 // 招人 / 收钱动作：拉人入群、代收款、带货销售。
 const AD_MONEY_SOLICIT_RE = /进群|入群|拉群|了解项目|了解详情|加[薇微vV信]|私我|点我|接单|一单|代收|代付|跑分|收款|收钱|出货|批发|低价|七折|折扣|专卖|上新|代购|带货|面交|来码|拿码|收米|洗米/;
 
@@ -46468,6 +46471,7 @@ function scoreAdMoneySolicit(text) {
 	const amount = variants.some((v) => AD_MONEY_AMOUNT_RE.test(v));
 	if (!amount) return null;
 	const gain = variants.some((v) => AD_MONEY_GAIN_RE.test(v));
+	const strongGain = variants.some((v) => AD_MONEY_STRONG_GAIN_RE.test(v));
 	// 安兔兔/手机性能跑分不是收钱跑分：只在跑分语境成立时剔除「跑分」这一词，
 	// 避免「安兔兔跑分 200万」被金额+跑分当成招揽硬标记。
 	const benchmark = /安兔兔|鲁大师|geekbench|3dmark|跑分(?:成绩|测试|软件|排行榜)|(?:手机|性能|处理器|芯片|骁龙|天玑|gpu|cpu)[^\n。]{0,8}跑分/i.test(source);
@@ -46475,7 +46479,10 @@ function scoreAdMoneySolicit(text) {
 	// 金额 + 任一动作即成立（两类同现的下限）。两个都没有就只是在报数，不算招揽。
 	if (!gain && !solicit) return null;
 	const labels = [gain ? '收益动作' : '', solicit ? '招人/收钱动作' : ''].filter(Boolean).join(' × ');
-	return { score: AD_MONEY_SOLICIT_SCORE, reason: '金额与' + labels + '同现（形态 E 金额招揽，达观察线不定罪）' };
+	// strong=false 时只作位置 3 分佐证（如普通「基金收益200元」），不能单凭它+AI 软相似
+	// 凑成 6+3 硬封；明确招揽动作或强收益承诺才保留位置 6 分。
+	const strong = solicit || strongGain;
+	return { score: AD_MONEY_SOLICIT_SCORE, strong, reason: '金额与' + labels + '同现（形态 E 金额招揽，达观察线不定罪）' };
 }
 
 // 【2026-10-19 线上漏放补】第⑥层（生成式深度判定）的触发闸门 —— 从 evaluateAdSuspect
@@ -46899,7 +46906,8 @@ function collectAdPositionEvidence(input, context = {}) {
 		if (hasAdRepeatedSegment(probe)) addAdPositionEvidence(evaluation, key, 1, '重复段落');
 		if (hasAdCharSplitObfuscation(probe)) addAdPositionEvidence(evaluation, key, 6, '逐字分隔混淆');
 		if (AD_SYMMETRIC_EMOJI_RE.test(source)) addAdPositionEvidence(evaluation, key, 3, '首尾对称 emoji');
-		if (scoreAdMoneySolicit(probe)) addAdPositionEvidence(evaluation, key, 6, '金额与招揽同现');
+		const moneySolicit = scoreAdMoneySolicit(probe);
+		if (moneySolicit) addAdPositionEvidence(evaluation, key, moneySolicit.strong === false ? 3 : 6, '金额与招揽同现');
 	}
 	if (AD_NUMERIC_PREFIX_RE.test(texts.name)) addAdPositionEvidence(evaluation, 'name', 1, '数字前缀');
 	if (isAdGeneratedWesternName(displayName) || isAdRandomExoticName(displayName)) addAdPositionEvidence(evaluation, 'name', 1, '取名形式仅作弱诊断，不构成广告内容证据');
