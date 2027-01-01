@@ -29198,8 +29198,10 @@ const AD_TAXONOMY = [
 			soft: ['资源群', '福利', '写真', '女主'] },
 	] },
 	{ key: 'gamble', label: '赌博', severity: 5, subs: [
-		{ name: '博彩平台', hard: ['博彩', '菠菜', '赌场', '时时彩', '六合彩', '开奖', '下注', '投注', '包赢', '返水', '洗码', '真人视讯', '百家乐', '牛牛', '炸金花', '龙虎斗', '彩票计划'],
-			soft: ['棋牌', '赔率', '盘口', '上分', '下分'] },
+		{ name: '博彩平台', hard: ['博彩', '菠菜', '赌场', '时时彩', '六合彩', '开奖', '下注', '投注', '包赢', '返水', '洗码', '真人视讯', '百家乐', '炸金花', '龙虎斗', '彩票计划'],
+			// 【2027-01-01 误封修复】「牛牛」也是正常中文社区/品牌名（牛牛音乐、牛牛精选、牛牛剧场），
+			// 单字命中高危硬词会把整批正常账号按昵称直接封掉；降为软词，仍需与棋牌/百家乐等同槽命中才成立。
+			soft: ['棋牌', '赔率', '盘口', '上分', '下分', '牛牛'] },
 		{ name: '带单跟单', hard: ['带单', '跟单', '导师带', '计划群', '包赔', '回血上岸'],
 			soft: ['回血', '稳赚', '上岸'] },
 	] },
@@ -29648,8 +29650,11 @@ function hasAdProtectedTechnicalContext(text) {
 	const source = String(text || '');
 	if (!source) return false;
 	if (hasAdExplicitPromotion(source) || hasAdIndependentHarmfulContent(source)) return false;
+	// 【2027-01-01 误封修复】TURN/STUN 与 vless/vmess 同属代理传输协议；资源清单里的
+	// turn://host:port、[TURN]、测速单位（KB/s、ms）和「点我关注频道」页脚不能按广告处理。
 	if (/代理|反代|回源|分流|节点|订阅转换|订阅链接|优选(?:ip|域名)|令牌|访问密钥|接口密钥/i.test(source)
-		|| /(?:^|[^a-z0-9_])(?:token|proxy|socks[45]?|vless|vmess|trojan|shadowsocks|ssr|hysteria[2]?|tuic|wireguard|openvpn|anytls|reality|xhttp|xtls|xray|sing[- ]?box|clash|mihomo|v2ray|v2fly|hiddify|cloudflare|nginx|caddy|tls|utls|sni|ech|grpc|quic)(?=$|[^a-z0-9_])/i.test(source)) return true;
+		|| /(?:^|[^a-z0-9_])(?:token|proxy|socks[45]?|vless|vmess|trojan|shadowsocks|ssr|hysteria[2]?|tuic|wireguard|openvpn|anytls|reality|xhttp|xtls|xray|sing[- ]?box|clash|mihomo|v2ray|v2fly|hiddify|cloudflare|nginx|caddy|tls|utls|sni|ech|grpc|quic)(?=$|[^a-z0-9_])/i.test(source)
+		|| /(?:^|[^a-z0-9_])(?:turn|stun):\/\/|\b(?:turn|stun)\s*(?:节点|服务器|中转|穿透|协议)|\b(?:turn|stun)\b(?=\s*[:：])/i.test(source)) return true;
 	const domains = extractAdDomains(source);
 	if (!domains.some((domain) => isAdDomainWhitelisted(domain, new Set(AD_DOMAIN_WHITELIST_SEED)))) return false;
 	// 官方链接可正常分享；有实际推销文本时只豁免链接本身，不把整段推广变干净。
@@ -32113,6 +32118,7 @@ function hasAdQuotedTechnicalVocabulary(text) {
 	const source = String(text || '');
 	if (!source) return false;
 	if (/代理|反代|回源|分流|节点|订阅转换|订阅链接|优选(?:ip|域名)|令牌|访问密钥|接口密钥/i.test(source)) return true;
+	if (/(?:^|[^a-z0-9_])(?:turn|stun):\/\/|\b(?:turn|stun)\s*(?:节点|服务器|中转|穿透|协议)|\b(?:turn|stun)\b(?=\s*[:：])/i.test(source)) return true;
 	return /(?:^|[^a-z0-9_])(?:token|proxy|socks[45]?|vless|vmess|trojan|shadowsocks|ssr|hysteria[2]?|tuic|wireguard|openvpn|anytls|reality|xhttp|xtls|xray|sing[- ]?box|clash|mihomo|v2ray|v2fly|hiddify|cloudflare|nginx|caddy|tls|utls|sni|ech|grpc|quic)(?=$|[^a-z0-9_])/i.test(source);
 }
 
@@ -36463,6 +36469,9 @@ async function adQuotedAiSecondEvidence(env, quotedText) {
 	if (/操逼|鸡巴|骚逼|屄|小穴|射精|做爱|性爱|裸聊|约炮|嫖娼|成人视频|色情直播|包夜|招嫖|探花|楼凤|外围女|少妇.{0,12}(?:观看|视频|资源|直播)|完整.{0,12}(?:观看|视频)/i.test(quoted)) {
 		return { ok: true, reason: 'explicit_harmful' };
 	}
+	// 【2027-01-01 误封修复】TURN/STUN 节点清单属于代理技术分享，测速文案里的
+	// 「资源」「点我关注频道」与域名不能当广告硬证据；显式推广/有害内容/确定性规则已在前文拦住。
+	if (hasAdProtectedTechnicalContext(quoted)) return { ok: false, reason: 'technical_context' };
 	// 交易/收益/推广话术与联系方式/CTA 同现；纯 GitHub 链接、纯 IP 列表两条都不成立。
 	const promo = /返利|返水|秒反|充值|提现|注册|开户|免费领取|领取|福利|优惠|折扣|稳赚|日入|日赚|月入|收益|利润|包赢|带单|跟单|投资|理财|开业|招募|招代理|兼职|返佣|佣金|推广|引流/i.test(quoted);
 	const cta = /@[A-Za-z0-9_]{4,}|https?:\/\/|t\.me\/|私聊|私信|联系|加我|加微|加v|进群|入群|点击|查看|下方|扫码|下载|搜索/i.test(quoted);
@@ -36745,35 +36754,36 @@ async function applyAdBodyJudge(env, bodyText, input, judged, out) {
 			// 没有硬标记的「买卖交易 0.9」「引流推广 0.9」一律不封。
 			const marker = await adBodyHardMarker(env, bodyText, input?.evaluation);
 			record.secondEvidence = marker.reason;
-			if (!marker.ok) {
+			if (input?.quotedContentForJudge === true) {
 				// 【2026-12-22 第一主人引用体口径】引用内容被送进 AI 判定且模型明确判为广告时，
 				// 引用体本身就是处置对象：按「引用广告即封发出引用消息的人」采信，
 				// 被引用原作者永不被封（处置目标仍是 input.userId）。
 				// 【2026-12-25 误封修复】AI 单独判广告不再直接定罪：必须再有一条针对引用内容
 				// 的硬信号（确定性引用查杀 / 显性色情赌博词 / 推广+联系方式 / 多域名等）。
 				// 纯 GitHub 项目链接、纯 IP:端口 节点列表没有硬信号，模型误判会被扣留。
-				if (input?.quotedContentForJudge === true) {
-					const quotedForSupport = String(input?.quotedText || input?.evaluation?.payload?.quoted || '').trim()
-						|| String(bodyText || '');
-					const quoteSupport = await adQuotedAiSecondEvidence(env, quotedForSupport);
-					record.quotedSupport = quoteSupport.reason || '';
-					if (quoteSupport.ok) {
-						record.secondEvidence = 'quoted_content_ai';
-					} else {
-						convicted = false;
-						record.withheld = '引用体 AI 缺第二证据（' + quoteSupport.reason + '）';
-					}
+				// 【2027-01-01 误封修复】引用体不能走「合并正文」的通用硬标记绕过引用证据门槛：
+				// TURN 节点清单里的 `640.4KB/s` 会误撞金额 K 规则、`点我关注频道` 撞招揽词，
+				// 导致 adBodyHardMarker 在合并文本上通过而跳过 adQuotedAiSecondEvidence。
+				const quotedForSupport = String(input?.quotedText || input?.evaluation?.payload?.quoted || '').trim()
+					|| String(bodyText || '');
+				const quoteSupport = await adQuotedAiSecondEvidence(env, quotedForSupport);
+				record.quotedSupport = quoteSupport.reason || '';
+				if (quoteSupport.ok) {
+					record.secondEvidence = 'quoted_content_ai';
 				} else {
-					// 【2026-12-19 行为画像 ① 异步分支】资料卡在 30 天内改过 + 资料卡侧已明确确认广告
-					// + 正文 AI 给出了具体广告类型（非「正常」）→ 两侧都确认，按行为画像层硬封。
-					// env 无 D1 / 无行为画像状态时返回 null，仍走原有「缺第二证据不封」。
-					profileBodyAi = adBehaviorProfileChangeBodyAiMatch(input, record, bodyText);
-					if (profileBodyAi) {
-						record.secondEvidence = 'behavior_profile:' + profileBodyAi.profileConfirm + ':' + profileBodyAi.type;
-					} else {
-						convicted = false;
-						record.withheld = '正文 AI 缺第二证据（' + marker.reason + '）';
-					}
+					convicted = false;
+					record.withheld = '引用体 AI 缺第二证据（' + quoteSupport.reason + '）';
+				}
+			} else if (!marker.ok) {
+				// 【2026-12-19 行为画像 ① 异步分支】资料卡在 30 天内改过 + 资料卡侧已明确确认广告
+				// + 正文 AI 给出了具体广告类型（非「正常」）→ 两侧都确认，按行为画像层硬封。
+				// env 无 D1 / 无行为画像状态时返回 null，仍走原有「缺第二证据不封」。
+				profileBodyAi = adBehaviorProfileChangeBodyAiMatch(input, record, bodyText);
+				if (profileBodyAi) {
+					record.secondEvidence = 'behavior_profile:' + profileBodyAi.profileConfirm + ':' + profileBodyAi.type;
+				} else {
+					convicted = false;
+					record.withheld = '正文 AI 缺第二证据（' + marker.reason + '）';
 				}
 			}
 		}
@@ -46454,7 +46464,10 @@ const AD_MONEY_SOLICIT_SCORE = 5;
 // 只写「数字+单位」会整批漏掉 —— 这也是为什么金额正则要正反两个方向都覆盖。
 const AD_MONEY_AMOUNT_RE = new RegExp(
 	'(?:¥|￥)'
-	+ '|(?:\\d[\\d,\\.\\s]{0,6}\\s*(?:万|千|百|[kKwW]|元|块|rmb|usdt))'
+	+ '|(?:\\d[\\d,\\.\\s]{0,6}\\s*(?:万|千|百|元|块|rmb|usdt))'
+	// 【2027-01-01 误封修复】`[kKwW]` 后不能再跟字母：速率单位 KB/s、kbps、kW 里的 K
+	// 不是「几千」。旧写法把 TURN 节点清单里的 `640.4KB/s` 当成金额，叠上「点我」误成 money_solicit。
+	+ '|(?:\\d[\\d,\\.\\s]{0,6}\\s*[kKwW](?![a-zA-Z]))'
 	// 【2026-10-19 线上漏放补】「千/百」原先不在这个字符类里 —— 只认「八万 / 一亿」，
 	// 「一天八千」「两千」这类最普通的写法直接漏掉。而金额是形态 E 的入口
 	//（`if (!amount) return null`），认不出金额就等于整条形态不成立，
