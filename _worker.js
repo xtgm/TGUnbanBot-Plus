@@ -57022,7 +57022,14 @@ async function deliverAdJoinNotice(env,id,ctx=null){
 			let part=row.owner_id===ownerId&&!groupChanged?Number(row.owner_part)||0:0;
 			for(;part<chunks.length;part++){
 				await env.DB.prepare('UPDATE ad_join_notices SET lease_until=? WHERE id=? AND lease_token=?').bind(Math.floor(Date.now()/1000)+180,id,token).run();
-				const sent=await sendTelegramMessage(ownerId,chunks[part],part===chunks.length-1?joinProfileKeyboard:null,null,{timeoutMs:10000});
+				const lastPart=part===chunks.length-1;
+				let sent=await sendTelegramMessage(ownerId,chunks[part],lastPart?joinProfileKeyboard:null,null,{timeoutMs:10000});
+				// 无用户名用户的 tg://user?id= 资料卡按钮在部分隐私设置下会被 Telegram 整条拒绝
+				// （BUTTON_USER_PRIVACY_RESTRICTED / BUTTON_USER_INVALID）。按钮只是可选入口，
+				// 不能让整份报告卡住：命中按钮错误时去掉按钮重发同一块。
+				if(lastPart&&joinProfileKeyboard&&!sent?.ok&&/BUTTON_USER_PRIVACY_RESTRICTED|BUTTON_USER_INVALID|BUTTON_URL_INVALID|URL_INVALID/i.test(String(sent?.error||sent?.description||''))){
+					sent=await sendTelegramMessage(ownerId,chunks[part],null,null,{timeoutMs:10000});
+				}
 				if(!sent?.ok){retryAfter=Math.max(retryAfter,60,Number(sent?.retryAfterSeconds)||0);lastError='主人私聊发送失败：'+String(sent?.error||sent?.description||'unknown');break;}
 				await env.DB.prepare('UPDATE ad_join_notices SET owner_part=?,owner_id=? WHERE id=? AND lease_token=? AND revision=?')
 					.bind(part+1,ownerId,id,token,row.revision).run();
