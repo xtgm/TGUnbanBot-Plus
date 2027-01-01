@@ -29646,13 +29646,40 @@ function hasAdIndependentHarmfulContent(text) {
 		&& /色情|裸体|裸聊|约炮|成人视频|性交易|裸露生殖器|博彩|赌博|赌场|六合彩|下注|包赢|洗钱|假钞|假币|盗刷|卡料|跑分收款|刷单返利|贩卖个人信息|贩卖身份证/i.test(source);
 }
 
+// ===== 优选 IP / 域名：域名与 IP 中性，按内容意图区分资源分享与广告（2027-01-01）=====
+// 只有在「优选 IP/节点/域名」主题下，出现明确交易/报价+联系方式/招揽才判广告；
+// 单纯求助、配置、测速分享、资源清单不命中；域名本身永远不单独构成证据。
+const AD_PREFERRED_POOL_TOPIC_RE = /优选(?:出来|出)?(?:的)?\s*(?:ip|节点|域名|地址|线路|服务器)|(?:ip|节点|域名|地址|线路|服务器)\s*优选|(?:cf|cloudflare)\s*优选|优选出来/i;
+const AD_PREFERRED_POOL_HARD_DEAL_RE = /(?:出售|售卖|甩卖|批发|代刷|代抓|代选|代提取|接单|出租|转售|回收|收购|招商|招代理|招分销|长期供应|长期出货|大量供应|稳定供应|有货|库存现货)|(?:^|[\s，,。;；])出(?:售)?\s*(?:优选|(?:ip|节点|域名|线路)优选)|(?:^|[\s，,。;；])收(?:购)?\s*(?:优选|(?:ip|节点|域名|线路)优选)/i;
+const AD_PREFERRED_POOL_SOFT_OFFER_RE = /(?:低价|特价|优惠|折扣|包月|包年|月付|年付|付费|收费|押金|价格|报价|价位|一手|走量|供应|货源|渠道|库存)/i;
+const AD_PREFERRED_POOL_PROMO_RE = /(?:代刷|代选|代抓|接单|长期供应|出售|批发|特价|优惠|折扣|包月|包年|货源|库存|渠道|量大|走量)/i;
+const AD_PREFERRED_POOL_CONTACT_RE = /(?:@[a-z0-9_]{4,}|t\.me\/|telegram\.me\/|https?:\/\/|加微|加微信|加v|加薇|vx|v信|微信号?|私聊|私信|联系|详聊|咨询|找我|进群|下单|购买)/i;
+const AD_PREFERRED_POOL_MONEY_RE = /(?:\d+(?:\.\d+)?\s*(?:元|块钱|块|刀|usdt|u|米|rmb|r)(?:[\s/／]*(?:个|月|年|天|条|千|万|w|k))?|[一二三四五六七八九十百千万两]+\s*(?:元|块|刀|万|千)|[￥¥]\s*\d+|(?:每月|每个月|月付|年付|按[月年季])\s*\d+)/i;
+function detectPreferredPoolAd(text) {
+	const source = adActivePromotionText(text);
+	if (!source.trim() || !AD_PREFERRED_POOL_TOPIC_RE.test(source)) return false;
+	if (AD_SAFETY_CONTEXT_RE.test(source) && !hasAdExplicitPromotion(source)) return false;
+	const hardDeal = AD_PREFERRED_POOL_HARD_DEAL_RE.test(source);
+	const money = AD_PREFERRED_POOL_MONEY_RE.test(source);
+	const contact = AD_PREFERRED_POOL_CONTACT_RE.test(source);
+	const promo = AD_PREFERRED_POOL_PROMO_RE.test(source);
+	const soft = AD_PREFERRED_POOL_SOFT_OFFER_RE.test(source);
+	if (hardDeal) return true;
+	if (money && (contact || promo || soft)) return true;
+	const question = AD_LEARNING_BODY_INTERROGATIVE_RE.test(source) || /(?:有没有|求|大佬|推荐|哪里买|怎么|如何|是否|能不能|可以吗)/.test(source);
+	if (question) return false;
+	return (contact && (soft || promo)) || (soft && promo);
+}
+
 function hasAdProtectedTechnicalContext(text) {
 	const source = String(text || '');
 	if (!source) return false;
+	if (detectPreferredPoolAd(source)) return false;
 	if (hasAdExplicitPromotion(source) || hasAdIndependentHarmfulContent(source)) return false;
 	// 【2027-01-01 误封修复】TURN/STUN 与 vless/vmess 同属代理传输协议；资源清单里的
 	// turn://host:port、[TURN]、测速单位（KB/s、ms）和「点我关注频道」页脚不能按广告处理。
-	if (/代理|反代|回源|分流|节点|订阅转换|订阅链接|优选(?:ip|域名)|令牌|访问密钥|接口密钥/i.test(source)
+	if (AD_PREFERRED_POOL_TOPIC_RE.test(source)
+		|| /代理|反代|回源|分流|节点|订阅转换|订阅链接|令牌|访问密钥|接口密钥/i.test(source)
 		|| /(?:^|[^a-z0-9_])(?:token|proxy|socks[45]?|vless|vmess|trojan|shadowsocks|ssr|hysteria[2]?|tuic|wireguard|openvpn|anytls|reality|xhttp|xtls|xray|sing[- ]?box|clash|mihomo|v2ray|v2fly|hiddify|cloudflare|nginx|caddy|tls|utls|sni|ech|grpc|quic)(?=$|[^a-z0-9_])/i.test(source)
 		|| /(?:^|[^a-z0-9_])(?:turn|stun):\/\/|\b(?:turn|stun)\s*(?:节点|服务器|中转|穿透|协议)|\b(?:turn|stun)\b(?=\s*[:：])/i.test(source)) return true;
 	const domains = extractAdDomains(source);
@@ -29663,6 +29690,15 @@ function hasAdProtectedTechnicalContext(text) {
 	return /网站|网页|域名|地址|官方|文档|教程|登录|配置|错误|访问|链接|打不开/i.test(prose)
 		&& !AD_STRUCT_MATCH(AD_SOLICIT_PATTERNS, prose)
 		&& countAdKeywordHits(prose, AD_TRADE_VERBS).length === 0;
+}
+
+// 正常技术语境（无交易/业务词、无明确推广）不作为广告指纹或 LLM 候选学习来源。
+function isAdTechnicalNonAdContext(text) {
+	const source = String(text || '');
+	if (!source || !hasAdProtectedTechnicalContext(source)) return false;
+	return countAdKeywordHits(source, AD_TRADE_VERBS).length === 0
+		&& countAdKeywordHits(source, AD_BUSINESS_KEYWORDS).length === 0
+		&& !detectPreferredPoolAd(source);
 }
 
 // ===== 代理订阅分享白名单（2026-11-25）=====
@@ -29761,7 +29797,7 @@ const AD_EXEMPT_CANCEL_RE = new RegExp(
 function dropAdContextExempt(exemptHits, source, reasons) {
 	if (!Array.isArray(exemptHits) || !exemptHits.length) return exemptHits;
 	const text = String(source || '');
-	if (!hasAdExplicitPromotion(text) && !hasAdIndependentHarmfulContent(text)) return exemptHits;
+	if (!hasAdExplicitPromotion(text) && !hasAdIndependentHarmfulContent(text) && !detectPreferredPoolAd(text)) return exemptHits;
 	if (Array.isArray(reasons)) {
 		reasons.push('（本位置存在独立推广证据，' + exemptHits.slice(0, 3).join('/') + ' 不再豁免，仍按实际内容判定）');
 	}
@@ -32117,7 +32153,9 @@ const AD_QUOTED_KILL_NEGATORS = [
 function hasAdQuotedTechnicalVocabulary(text) {
 	const source = String(text || '');
 	if (!source) return false;
-	if (/代理|反代|回源|分流|节点|订阅转换|订阅链接|优选(?:ip|域名)|令牌|访问密钥|接口密钥/i.test(source)) return true;
+	if (detectPreferredPoolAd(source)) return false;
+	if (AD_PREFERRED_POOL_TOPIC_RE.test(source)
+		|| /代理|反代|回源|分流|节点|订阅转换|订阅链接|令牌|访问密钥|接口密钥/i.test(source)) return true;
 	if (/(?:^|[^a-z0-9_])(?:turn|stun):\/\/|\b(?:turn|stun)\s*(?:节点|服务器|中转|穿透|协议)|\b(?:turn|stun)\b(?=\s*[:：])/i.test(source)) return true;
 	return /(?:^|[^a-z0-9_])(?:token|proxy|socks[45]?|vless|vmess|trojan|shadowsocks|ssr|hysteria[2]?|tuic|wireguard|openvpn|anytls|reality|xhttp|xtls|xray|sing[- ]?box|clash|mihomo|v2ray|v2fly|hiddify|cloudflare|nginx|caddy|tls|utls|sni|ech|grpc|quic)(?=$|[^a-z0-9_])/i.test(source);
 }
@@ -33050,7 +33088,9 @@ function scoreAdMessageText(text, options = {}) {
 	if (ambiguousPornAd) add(10, '福利姬 + 明确广告语境');
 	const platformAbuseAd = adPlatformAbuseServiceAd(source);
 	if (platformAbuseAd) add(10, '平台灰产服务广告：' + platformAbuseAd);
-	let exemptHits = (a6ApiBrand || ambiguousPornAd || platformAbuseAd) ? [] : countAdKeywordHits(source, AD_EXEMPT_KEYWORDS).filter((word) => adAsciiWordPresent(source, word));
+	const preferredPoolAd = detectPreferredPoolAd(source);
+	if (preferredPoolAd) add(10, '正文优选IP/域名交易招揽广告');
+	let exemptHits = (a6ApiBrand || ambiguousPornAd || platformAbuseAd || preferredPoolAd) ? [] : countAdKeywordHits(source, AD_EXEMPT_KEYWORDS).filter((word) => adAsciiWordPresent(source, word));
 	// 【2026-11-25 统一口径】与资料卡侧同一条硬规则：t.me 豁免只保护公开账号链接，
 	// 私有邀请形态（t.me/+、joinchat）一律不吃。原条件里的 !hasAdPublicTelegramLink
 	// 让「同时写公开频道」成了私密链接的免罪符 —— 就是主人说的「豁免是 t.me
@@ -35135,8 +35175,23 @@ async function learnAdFingerprints(env, payload, options = {}) {
 	};
 	// 【2026-11-15 主人口径】所有来源都过滤「纯豁免词」候选：
 	// 资料卡里含豁免词（bot / 开源 / github 等），豁免词本身不收录。
-	const learnable = candidates.filter((c) => !isExemptOnlyKeyword(c));
-	if (!learnable.length) return { ok: true, learned: 0, reason: 'exempt_only' };
+	// 【2027-01-01 优选误学防护】自动学习不把正常优选 IP/域名技术求助学成指纹：
+	// 人工来源（/spam /ban /sban 等）不拦，避免影响第一主人手动补录。
+	const autoPayloadText = [payload?.name, payload?.bio, payload?.text,
+		payload?.personalChat?.title, payload?.personalChat?.about, payload?.personalChat?.username,
+		...(Array.isArray(payload?.profileLinks) ? payload.profileLinks.map((link) => [link?.title, link?.about, link?.handle].filter(Boolean).join(' ')) : []),
+		payload?.customEmojiText].filter(Boolean).join('\n');
+	const autoTechnicalNonAd = source === 'auto'
+		&& AD_PREFERRED_POOL_TOPIC_RE.test(autoPayloadText)
+		&& isAdTechnicalNonAdContext(autoPayloadText);
+	const isAutoTechnicalNoise = (c) => {
+		if (source !== 'auto') return false;
+		if (autoTechnicalNonAd) return true;
+		const value = String(c.value || '');
+		return c.type === 'keyword' && AD_PREFERRED_POOL_TOPIC_RE.test(value) && isAdTechnicalNonAdContext(value);
+	};
+	const learnable = candidates.filter((c) => !isExemptOnlyKeyword(c) && !isAutoTechnicalNoise(c));
+	if (!learnable.length) return { ok: true, learned: 0, reason: autoTechnicalNonAd ? 'technical_context' : 'exempt_only' };
 
 	try {
 		const now = Math.floor(Date.now() / 1000);
@@ -35989,6 +36044,7 @@ function detectStrongAdRule(text) {
 	if (!source) return { hit: false };
 	const platformAbuse = adPlatformAbuseServiceAd(source);
 	if (platformAbuse) return { hit: true, type: '平台灰产服务', reason: platformAbuse === '平台+灰产服务' ? '平台词与灰产服务词同现' : '频道 CTA 与风险承诺同现' };
+	if (detectPreferredPoolAd(source)) return { hit: true, type: '引流推广', reason: '优选IP/域名交易招揽广告' };
 	const probes = buildStrongRuleProbes(source);
 	const joined = probes.join('\n');
 	const compact = probes
@@ -39907,6 +39963,9 @@ function sanitizeAdLLMFeatures(features, input) {
 	const raw = [profile.firstName, profile.lastName, profile.bio, input?.text]
 		.filter(Boolean).join(' ');
 	if (!raw) return [];
+	// 正常技术求助（如优选 IP/域名配置咨询）不进 LLM 特征学习/引文候选，
+	// 避免域名被抽成 llm-candidate 弱指纹后反复污染指纹库。
+	if (isAdTechnicalNonAdContext(raw)) return [];
 	const out = [];
 	const seen = new Set();
 	for (const item of features) {
@@ -46953,9 +47012,10 @@ function collectAdPositionEvidence(input, context = {}) {
 	for (const hit of context.fingerprint?.hits || []) {
 		const value = String(hit.value || '');
 		if (!value) continue;
-		// 弱指纹（如昵称/西方英文名 weight 0.3）只做评分层 +1，不给位置强证据：
-		// 否则它和任意 3 分位置凑成 6+3 就会把普通同名用户封掉。
-		if (Number(hit.weight) < AD_FINGERPRINT_WEAK_WEIGHT) continue;
+		// 弱指纹（昵称/西方英文名 weight 0.3、llm-candidate weight 0.5 等）只做评分层，
+		// 不给位置强证据：0.5 的 llm-candidate 曾被当成 10 分「指纹库命中」再叠加 AI 3 分，
+		// 以 10+3 把正常问句封掉；低于单条定罪线（0.8）的指纹不参与位置定罪。
+		if (Number(hit.weight) < AD_FINGERPRINT_BAN_WEIGHT || String(hit.source || '') === 'llm-candidate') continue;
 		const candidates = hit.positions?.length ? hit.positions
 			: hit.type === 'nickname' ? ['name'] : hit.type === 'username' ? ['name'] : hit.type === 'bio' ? ['bio'] : ['name', 'bio', 'text'];
 		for (const key of candidates) {
@@ -47607,9 +47667,14 @@ async function evaluateAdSuspect(env, input, options = {}) {
 		];
 		for (const [key, value] of platformPositions) {
 			const platformAbuse = adPlatformAbuseServiceAd(value);
-			if (!platformAbuse) continue;
-			addAdPositionEvidence(evaluation, key, 10, '平台灰产服务广告：' + platformAbuse);
-			markAdPositionHardBan(evaluation, key);
+			if (platformAbuse) {
+				addAdPositionEvidence(evaluation, key, 10, '平台灰产服务广告：' + platformAbuse);
+				markAdPositionHardBan(evaluation, key);
+			}
+			if (detectPreferredPoolAd(value)) {
+				addAdPositionEvidence(evaluation, key, 10, '优选IP/域名交易招揽广告');
+				markAdPositionHardBan(evaluation, key);
+			}
 		}
 		const linkPlatformAbuse = (Array.isArray(profile.adLinks) ? profile.adLinks : []).some((link) => {
 			const content = Array.isArray(link?.adContent) ? link.adContent.join(' ') : '';
