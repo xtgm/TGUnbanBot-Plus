@@ -29227,7 +29227,7 @@ const AD_TAXONOMY = [
 	{ key: 'account', label: '账号交易', severity: 4, subs: [
 		{ name: '账号买卖', hard: ['收号', '出号', '老账号', '实名号', '卡商', '接码平台', '虚拟号段', '号商'],
 			soft: ['买卖账号', '账号交易', '实名', '四件套'] },
-		{ name: '代实名', hard: ['代实名', '过人脸', '解封号', '代认证'],
+		{ name: '代实名', hard: ['代实名', '代过人脸', '包过人脸', '帮过人脸', '解封号', '代认证'],
 			soft: ['实名认证', '认证'] },
 	] },
 	{ key: 'crypto', label: '币圈', severity: 3, subs: [
@@ -31662,7 +31662,7 @@ function adAmbiguousPornAdContext(value) {
 // 正规平台本身不是广告词；但「平台词 + 代刷/刷粉/解封/收号/账号交易/代运营」是灰产服务。
 // 单看平台不判、单看服务词不直接判；两者同现（或频道 CTA + 风险承诺）才归为同一类型。
 const AD_PLATFORM_ABUSE_PLATFORM_RE = /(?:抖音|快手|小红书|哔哩哔哩|b站|微博|微信|支付宝|钉钉|电报|飞机|淘宝|天猫|京东|拼多多|美团|大众点评|饿了么|携程|去哪儿|飞猪|同程|马蜂窝|盒马|唯品会|苏宁|闲鱼|转转|得物|58同城|滴滴|高德|百度|腾讯|网易|知乎|豆瓣|贴吧|头条|西瓜视频|虎牙|斗鱼|陌陌|探探|学习通|超星|知网|(?:^|[^a-z0-9_])(?:douyin|tiktok|kuaishou|xiaohongshu|xhs|bilibili|weibo|wechat|weixin|alipay|qq|telegram|tg|whatsapp|discord|twitch|reddit|snapchat|youtube|instagram|facebook|twitter|steam|epic|playstation|xbox|12306|amazon|ebay|shopee|lazada|soul|appstore|googleplay|google play|paypal|netflix|spotify|chatgpt|openai|claude|gemini|midjourney)(?=$|[^a-z0-9_]))/i;
-const AD_PLATFORM_ABUSE_SERVICE_RE = /(?:代刷|代唰|带刷|刷粉|涨粉|涨粉絲|买粉|买粉絲|刷赞|刷讚|刷播放|刷阅读|刷订阅|刷观看|刷销量|刷好评|刷评分|刷单|刷量|刷人气|刷礼物|刷步数|刷时长|收.{0,6}号|出.{0,6}号|买.{0,6}号|卖.{0,6}号|收.{0,6}账号|出.{0,6}账号|账号交易|帐号交易|账号出租|账号租借|成品号|白号|老号|实名号|批量号|号商|解封|代解封|解封号|解封账号|账号申诉|解除限制|代实名|过认证|过验证|过人脸|代过脸|代过人脸|养号|刷权重|上热门|dou\+代投|会员代开|代充|低价充值)/i;
+const AD_PLATFORM_ABUSE_SERVICE_RE = /(?:代刷|代唰|带刷|刷粉|涨粉|涨粉絲|买粉|买粉絲|刷赞|刷讚|刷播放|刷阅读|刷订阅|刷观看|刷销量|刷好评|刷评分|刷单|刷量|刷人气|刷礼物|刷步数|刷时长|收.{0,6}号|出.{0,6}号|买.{0,6}号|卖.{0,6}号|收.{0,6}账号|出.{0,6}账号|账号交易|帐号交易|账号出租|账号租借|成品号|白号|老号|实名号|批量号|号商|解封|代解封|解封号|解封账号|账号申诉|解除限制|代实名|过认证|过验证|(?<![做没未不通有要])过人脸|代过脸|代过人脸|养号|刷权重|上热门|dou\+代投|会员代开|代充|低价充值)/i;
 // 这些服务词本身可能是正常功能/普通服务（微信群发、微信代付、淘宝代运营），
 // 必须再带频道 CTA 或风险承诺才算广告，避免把正常讨论当灰产。
 const AD_PLATFORM_ABUSE_SOFT_SERVICE_RE = /(?:代运营|代发|代投放|代推广|群发|拉群|引流|代付|代练|代打|代抽|代肝|代挂|代抢|代预约|代挂号|代排队|代写|代考)/i;
@@ -35997,13 +35997,21 @@ function detectStrongAdRule(text) {
 	const brand = has(AD_STRONG_RULE_BRAND_RE);
 	const job = has(AD_STRONG_RULE_JOB_RE);
 	const pay = has(AD_STRONG_RULE_PAY_RE);
-	const benchmarkContext = has(AD_STRONG_RULE_BENCHMARK_RE) && !/(?:洗钱|代收|代付|水房|黑分|负号|输钱|上岸|带单|下注|盘口|博彩|六合|百家乐|收码|收款码|车队|卡池|u币|usdt|担保|彩票|劫持)/i.test(joined);
-	const gambleCore = /(?:洗钱|代收|代付|水房|车队|卡接|卡池|收码|收款码|黑分|负号|输钱|上岸|带单|下注|盘口|博彩|六合|百家乐|狗庄|上分|下分|大水平台|电子社区|pg之家|戒赌中心|算力彩票|彩票外挂|合彩|合菜|六合彩|新澳彩|澳彩|劫持量|U币担保|u币担保|找担保|公群担保|担保公群)/i.test(joined);
-	const gamble = gambleCore || (!benchmarkContext && has(/跑分/));
+	const benchmarkContext = has(AD_STRONG_RULE_BENCHMARK_RE) && !/(?:洗钱|代收|代付|水房|黑分|负号|输钱|带单|下注|盘口|博彩|六合|百家乐|收码|收款码|车队|卡池|u币|usdt|担保|彩票|劫持)/i.test(joined);
+	// 赌博/洗钱词分两档：强词（洗钱/跑分/六合彩等）本身指向明确；
+	// 弱词（上岸/带单/代收/代付/车队/盘口/上分/下分等）在日常生活里也会出现
+	// （如「一路 上岸」「加油 上岸」「游戏 上分」），必须同时有真实交易/招揽语境才命中。
+	const gambleHard = /(?:洗钱|水房|卡接|收码|收款码|黑分|负号|下注|博彩|百家乐|狗庄|大水平台|电子社区|pg之家|戒赌中心|算力彩票|彩票外挂|合彩|合菜|六合彩|新澳彩|澳彩|劫持量|U币担保|u币担保|找担保|公群担保|担保公群)/i.test(joined)
+		|| (!benchmarkContext && has(/跑分/));
+	const gambleSoft = /(?:代收|代付|车队|卡池|输钱|上岸|带单|盘口|六合|上分|下分)/i.test(joined);
 	const gambleResidue = compact.replace(new RegExp(AD_STRONG_RULE_GAMBLE_RE.source, 'gi'), ' ');
+	// 语境只收真实交易/招揽动作；去掉「群/福利/来/找/出/卖/收」这类正常聊天常见字，
+	// 更不把「上岸/回血/翻身」等祝福或日常用语当作交易同现。
 	const gambleCtx = money || contact
-		|| /(?:招|招募|合作|长期|大量|结算|返点|点位|佣金|搭建|开发|制作|源码|程序|系统|接单|定制|来|找|出|卖|收|频道|群|福利|扶持|流量|首页|导航|点击|主页|上岸|回血|翻身)/i.test(gambleResidue)
+		|| /(?:招代理|招商|招募|招收|招聘|合作|长期|大量|结算|返点|点位|佣金|搭建|开发|制作|源码|程序|系统|接单|定制|扶持|流量|首页|导航|点击|主页|回血|导师带|导师计划|计划群|稳赚|包赚|包赔|带赚|返水|洗码|上下分|出租|出售|收购|代充|充值|提现)/i.test(gambleResidue)
 		|| /(?:召|招)散户|散户.{0,6}车队|车队.{0,6}散户/i.test(joined);
+	const gamble = gambleHard || gambleSoft;
+	const gambleHit = (gambleHard && gambleCtx) || (gambleSoft && (gambleHard || gambleCtx));
 	const porn = has(AD_STRONG_RULE_PORN_RE);
 	const goodsStrong = has(AD_STRONG_RULE_GOODS_STRONG_RE);
 	const goodsWeak = has(AD_STRONG_RULE_GOODS_WEAK_RE);
@@ -36042,7 +36050,7 @@ function detectStrongAdRule(text) {
 		}
 	}
 	// 1) 赌博/跑分/洗钱/担保/盘口：行业词 + 交易/金额/联系方式/招揽（去掉行业词自身后再看语境）
-	if (gamble && gambleCtx) {
+	if (gambleHit) {
 		return { hit: true, type: '赌博跑分洗钱', reason: '行业词与交易/联系方式同现' };
 	}
 	// 2) 色情/招嫖/色量：明确交易词 + 价格/联系方式/招揽（同样不拿色情词自身当第二证据）
@@ -51201,10 +51209,10 @@ const GRAY_INDUSTRY_DEAL_RE = /(?:出售|收购|回收|求购|转售|出租|批�
 const GRAY_INDUSTRY_BULK_RE = /(?:长期|大量|批量|一手|专业|稳定|现货|库存|货源|渠道|供货|供应|批发|秒结|现结|高价|低价|可挑|量大|接单|代发|招代理|招商|合作|团队|对接)/i;
 const GRAY_INDUSTRY_TRAFFIC_RE = /(?:进群|加群|入群|群聊|群组|频道|邀请链接|joinchat|t\.me\/|telegram\.me\/|点我|看我简介|主页|简介|了解详情|点击|关注|订阅|领取|领福利|上车|报名|私聊|私信|加v|加微|加薇)/i;
 const GRAY_INDUSTRY_RECRUIT_RE = /(?:招聘|招收|招募|招人|招代理|招商|诚招|急招|急需|高薪|兼职|副业|日结|日薪|时薪|工资|待遇|包吃住|包住宿|有意者|报名|来干|就能做|无需经验|不用经验|小白可做|宝妈|学生党|空闲时间|一部手机|在家做|手机操作|轻松赚|躺赚)/i;
-const GRAY_INDUSTRY_PROMISE_RE = /(?:日入|日赚|月入|月赚|日结|日薪|时薪|返利|返佣|佣金|回血|上岸|翻倍|暴富|躺赚|轻松赚|被动收入|收益|高回报|高收益|零风险|内幕|带赚|包赔|盈利|胜率|免费带|带你|包下款|下款|秒批|无视征信|工资|待遇)/i;
+const GRAY_INDUSTRY_PROMISE_RE = /(?:日入|日赚|月入|月赚|日结|日薪|时薪|返利|返佣|佣金|回血|回血上岸|带你上岸|翻倍|暴富|躺赚|轻松赚|被动收入|收益|高回报|高收益|零风险|内幕|带赚|包赔|盈利|胜率|免费带|带你|包下款|下款|秒批|无视征信|工资|待遇)/i;
 const GRAY_INDUSTRY_QUESTION_RE = /(?:吗|么|？|\?|怎么|如何|为什么|什么|是否|有没有|求推荐|靠谱|安全|风险|真假|骗局|违法|合法|哪里|在哪|哪个好|能不能|可不可以|是不是|求助|请问|科普|区别|危害|案例|新闻|判刑|处罚)/i;
 const GRAY_INDUSTRY_WARNING_RE = /(?:反诈|防骗|警惕|谨防|骗局|曝光|举报|报警|违法|犯罪|危害|打击|警方|判刑|处罚|抵制|风险提示|新闻|报道|大家小心|提醒大家|不要相信|切勿|别信|避雷|案例|科普)/i;
-const GRAY_INDUSTRY_STRONG_OFFER_RE = /(?:出售|收购|批发|招聘|招收|招募|诚招|急招|低价出|高价收|加v|加微|私聊|报名|点击|进群|加群|领取|代发|代充|接单|收u|出u|收usdt|出usdt|收币|出币|收trx|出trx|收号|出号|代实名|过人脸|收微信号|出微信号|收谷歌号|出谷歌号|接码平台|找庄|找靠谱庄|求庄|接庄)/i;
+const GRAY_INDUSTRY_STRONG_OFFER_RE = /(?:出售|收购|批发|招聘|招收|招募|诚招|急招|低价出|高价收|加v|加微|私聊|报名|点击|进群|加群|领取|代发|代充|接单|收u|出u|收usdt|出usdt|收币|出币|收trx|出trx|收号|出号|代实名|代过人脸|包过人脸|帮过人脸|过人脸(?:接单|服务|技术|包过)|收微信号|出微信号|收谷歌号|出谷歌号|接码平台|找庄|找靠谱庄|求庄|接庄)/i;
 
 function grayIndustryKillKey(chatId, userId) {
 	return String(chatId || '') + ':' + String(userId || '');
@@ -51343,7 +51351,7 @@ function detectGrayIndustryAd(text) {
 
 	// 3) 诈骗：跑分洗钱 / 刷单返利 / 资金盘 / 假钞假币 / 境外务工 / 贷款包装
 	const benchmarkContext = has(AD_STRONG_RULE_BENCHMARK_RE)
-		&& !has(/(?:洗钱|代收|代付|水房|黑分|负号|输钱|上岸|带单|下注|盘口|博彩|六合|百家乐|收码|收款码|车队|卡池|u币|usdt|担保|彩票|劫持)/i);
+		&& !has(/(?:洗钱|代收|代付|水房|黑分|负号|输钱|带单|下注|盘口|博彩|六合|百家乐|收码|收款码|车队|卡池|u币|usdt|担保|彩票|劫持)/i);
 	const launderTerms = find(/(?:跑分|洗钱|洗白|出黑|收米|洗米|码商|来码|拿码|转u|u商|收u|出u|收咪|洗资|带偶|日搞|码来|带码|接u|公群交易|水房|车队|卡接|卡池|收码|黑分|负号|输钱|担保公群|公群担保|找担保|u币担保)/i)
 		.filter((term) => !(benchmarkContext && term === '跑分'));
 	const launderDirect = launderTerms.some((term) => /^(?:收u|出u|接u|u商|码商|公群交易|收米|洗米|洗资)$/i.test(term));
@@ -51437,7 +51445,14 @@ function detectGrayIndustryAd(text) {
 		...accountDirect, ...accountAmbiguous, ...accountAsset,
 		...(aiAccountHit ? aiAccountGoods : []), ...(accountServiceHit ? accountServiceStrong : [])
 	]);
-	const verifyDirect = find(/(?:代实名|(?<!通)过人脸|解封号|代认证|代过人脸|代过脸|代实名认证|辅助解封|解封账号|解封微信|解封qq|解封抖音|解封telegram|tg解封|代解封|人脸识别代过|实名认证代过)/i);
+	// 「过人脸」是「做过人脸的」「过人脸识别」等日常表达的公共子串，不能单独定罪；
+	// 只有明确服务构词（代/包/帮 + 过人脸）或无歧义的「过人脸（接单/服务/技术/包过）」
+	// 才算直接证据；裸「过人脸」必须同时带交易/招揽语境（接单/专业/收费/私聊等）。
+	const verifyStrong = find(/(?:代实名|解封号|代认证|代过人脸|包过人脸|帮过人脸|代过脸|代实名认证|辅助解封|解封账号|解封微信|解封qq|解封抖音|解封telegram|tg解封|代解封|人脸识别代过|实名认证代过|过人脸(?:接单|服务|技术|包过))/i);
+	const verifyFaceBare = find(/(?<![做没未不通有要])过人脸/i);
+	const verifyFaceAdContext = context || price || contact || promise
+		|| has(/(?:接单|专业|收费|报价|包过|稳过|秒过|代办|办理|渠道|服务|承接|来单|招代理|长期|稳定)/i);
+	const verifyDirect = [...new Set([...verifyStrong, ...(verifyFaceBare.length && verifyFaceAdContext ? verifyFaceBare : [])])];
 	const verifyHit = verifyDirect.length > 0
 		|| (has(/(?:解封|解封号)/i) && has(/(?:telegram|tg|电报|微信|qq|抖音|账号|帐号)/i)
 			&& (price || promise || has(/(?:专业|接单|成功|包解|可解|收费|渠道|有偿|代解封|辅助解封|私聊|联系|加v|加微)/i)
