@@ -453,9 +453,14 @@ function withTrackedWaitUntil(handler) {
 //   2) 内部所有 ctx.waitUntil 收进 tracked 上下文，只向平台注册一条 guard；
 //   3) guard 在安全窗口内等业务与后台任务完成；超过窗口先执行超时兜底入队再释放；
 //   4) 真实异常仍按 error 级别记录，预期重试仍由 fetch 返回 500 交给 Telegram 重投。
-const INLINE_WORK_DEADLINE_MS = 27000;
-const INLINE_FLUSH_DEADLINE_MS = 30000;
+// 平台在返回响应后约 30 秒取消 waitUntil 任务；响应最多等待 7 秒（业务从请求进入就立即执行，
+// 不拖慢封禁），因此安全窗口可延伸到 35 秒，仍给平台留约 2 秒余量。
+const INLINE_RESPONSE_HOLD_MS = 7000;
+const INLINE_WORK_DEADLINE_MS = 32000;
+const INLINE_FLUSH_DEADLINE_MS = 35000;
 const INLINE_DEADLINE_FALLBACK_BUDGET_MS = 3000;
+const INLINE_PLATFORM_WAIT_WINDOW_MS = 30000;
+const INLINE_PLATFORM_SAFETY_MARGIN_MS = 2000;
 
 function createInlineTrackedTask(platformCtx, work, options = {}) {
 	const tracked = createTrackedWaitUntilContext();
@@ -465,7 +470,12 @@ function createInlineTrackedTask(platformCtx, work, options = {}) {
 	const fallbackBudgetMs = Math.max(50, Number(options.fallbackBudgetMs) || INLINE_DEADLINE_FALLBACK_BUDGET_MS);
 	const startedAt = Date.now();
 	let errorHandledByCaller = false;
+	let responseReturnedAt = 0;
 	const unrefTimer = (timer) => { try { timer?.unref?.(); } catch (_) {} return timer; };
+	const markResponseReturned = () => {
+		if (responseReturnedAt) return;
+		responseReturnedAt = Date.now();
+	};
 	if (!hasPlatformWaitUntil) {
 		// 无平台 waitUntil（单测/特殊回退）保持旧语义：业务拿到原始 ctx，
 		// 不启用受控后台收集与 guard，避免凭空改变 ctx.waitUntil 的分支行为。
@@ -475,7 +485,8 @@ function createInlineTrackedTask(platformCtx, work, options = {}) {
 			responseTask,
 			fullTask: responseTask,
 			guardTask: null,
-			markErrorHandled() { errorHandledByCaller = true; }
+			markErrorHandled() { errorHandledByCaller = true; },
+			markResponseReturned() {}
 		};
 	}
 	const responseTask = Promise.resolve().then(() => work(tracked.ctx));
@@ -487,7 +498,16 @@ function createInlineTrackedTask(platformCtx, work, options = {}) {
 	let guardTask = null;
 	if (platformCtx && typeof platformCtx.waitUntil === 'function') {
 		guardTask = (async () => {
-			const remainingToDeadline = () => Math.max(0, flushDeadlineMs - (Date.now() - startedAt));
+			const remainingToDeadline = () => {
+				let deadlineAt = startedAt + flushDeadlineMs;
+				if (responseReturnedAt) {
+					deadlineAt = Math.min(
+						deadlineAt,
+						responseReturnedAt + INLINE_PLATFORM_WAIT_WINDOW_MS - INLINE_PLATFORM_SAFETY_MARGIN_MS
+					);
+				}
+				return Math.max(0, deadlineAt - Date.now());
+			};
 			const waitForResponse = (timeoutMs) => new Promise((resolve) => {
 				if (!(timeoutMs > 0)) { resolve({ timedOut: true }); return; }
 				let settled = false;
@@ -589,23 +609,26 @@ function createInlineTrackedTask(platformCtx, work, options = {}) {
 				return;
 			}
 			if (!tracked.hasPending()) return;
-			const remaining = Math.max(0, flushDeadlineMs - (Date.now() - startedAt));
-			let flushTimer = null;
 			const flushPromise = tracked.flush().then(
-				() => {
-					if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
-					return { done: true };
-				},
-				(error) => {
-					if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
-					return { done: false, error };
-				}
+				() => ({ done: true }),
+				(error) => ({ done: false, error })
 			);
-			const flushOutcome = await Promise.race([
-				flushPromise,
-				new Promise((resolve) => { flushTimer = unrefTimer(setTimeout(() => resolve({ timedOut: true }), remaining)); })
-			]);
-			if (flushTimer) clearTimeout(flushTimer);
+			// 响应可能早于后台收尾返回；平台 30 秒取消窗口从响应返回时才开始计时。
+			// 每 250ms 重算一次安全截止时间，响应返回后立即收紧到 30-2=28 秒内，避免越过平台窗口。
+			let flushOutcome = null;
+			while (true) {
+				const remaining = remainingToDeadline();
+				if (!(remaining > 0)) { flushOutcome = { timedOut: true }; break; }
+				let tickTimer = null;
+				const tickOutcome = await Promise.race([
+					flushPromise,
+					new Promise((resolve) => {
+						tickTimer = unrefTimer(setTimeout(() => resolve({ tick: true }), Math.min(remaining, 250)));
+					})
+				]);
+				if (tickTimer) clearTimeout(tickTimer);
+				if (!tickOutcome?.tick) { flushOutcome = tickOutcome; break; }
+			}
 			if (flushOutcome?.error) {
 				console.error('[后台任务] 收尾失败: ' + String(flushOutcome.error?.stack || flushOutcome.error?.message || flushOutcome.error));
 			} else if (flushOutcome?.timedOut) {
@@ -619,7 +642,8 @@ function createInlineTrackedTask(platformCtx, work, options = {}) {
 		responseTask,
 		fullTask,
 		guardTask,
-		markErrorHandled() { errorHandledByCaller = true; }
+		markErrorHandled() { errorHandledByCaller = true; },
+		markResponseReturned
 	};
 }
 
@@ -907,12 +931,14 @@ export default {
 						}
 					});
 					try {
-						await raceWithTimeout(cloudSeaInline.responseTask, 1500, undefined);
+						await raceWithTimeout(cloudSeaInline.responseTask, INLINE_RESPONSE_HOLD_MS, undefined);
 					} catch (error) {
 						cloudSeaInline.markErrorHandled();
+						cloudSeaInline.markResponseReturned();
 						await releaseUpdateId(env, updateId);
 						throw error;
 					}
+					cloudSeaInline.markResponseReturned();
 					return new Response('OK');
 				}
 				// 昵称已命中固定标识但被去重/保护身份跳过：整条吃掉，不再落入普通慢链路。
@@ -932,12 +958,14 @@ export default {
 						}
 					});
 					try {
-						await raceWithTimeout(channelPornInline.responseTask, 1500, undefined);
+						await raceWithTimeout(channelPornInline.responseTask, INLINE_RESPONSE_HOLD_MS, undefined);
 					} catch (error) {
 						channelPornInline.markErrorHandled();
+						channelPornInline.markResponseReturned();
 						await releaseUpdateId(env, updateId);
 						throw error;
 					}
+					channelPornInline.markResponseReturned();
 					return new Response('OK');
 				}
 				// 频道引用色情命中但因去重跳过：整条吃掉，不再落入普通慢链路。
@@ -965,9 +993,10 @@ export default {
 					onDeadline: () => enqueueDispatchDeadlineFallback(env, update)
 				});
 				try {
-					await raceWithTimeout(dispatchInline.responseTask, 1500, undefined);
+					await raceWithTimeout(dispatchInline.responseTask, INLINE_RESPONSE_HOLD_MS, undefined);
 				} catch (error) {
 					dispatchInline.markErrorHandled();
+					dispatchInline.markResponseReturned();
 					// 【去重与重投】认领发生在分发之前，分发真失败时必须撤销认领。
 					// 否则 Telegram 的重投会被 claimUpdateId 直接 200 吞掉，代码里
 					// 「等待重投」的补偿路径（入群申请、联动群名单、命令回执）全部失效。
@@ -983,7 +1012,7 @@ export default {
 					}
 					throw error;
 				}
-
+				dispatchInline.markResponseReturned();
 				return new Response('OK');
 			} else if (path === runtime().TOKEN) {
 				// 处理初始化命令
@@ -13393,8 +13422,13 @@ async function handleChatMemberUpdate(chatMember, env, ctx) {
 			await screenAdJoinMember(env, targetUser, {chatId:String(chat.id),chatTitle:chat.title||'',
 				source:'chat_member',joinDate:Number(chatMember.date)||0,ctx});
 		} finally {
-			try { await recordMemberChange(); }
-			catch (error) { console.error('[入群记录] 成员统计未保存: '+formatD1SchemaError(error)); }
+			// 成员统计只是后置记录，不能拖住入群拦截响应收口：生产环境交给受控后台上下文，
+			// 由单条 guard 在安全窗口内 flush；无 waitUntil 的直调/单测仍同步等待。
+			const statsTask = Promise.resolve()
+				.then(recordMemberChange)
+				.catch((error) => { console.error('[入群记录] 成员统计未保存: '+formatD1SchemaError(error)); });
+			if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(statsTask);
+			else await statsTask;
 		}
 		return;
 	}
