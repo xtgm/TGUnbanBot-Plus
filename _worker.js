@@ -423,6 +423,7 @@ function createTrackedWaitUntilContext() {
 	};
 	return {
 		ctx,
+		hasPending() { return tasks.size > 0; },
 		async flush() {
 			while (tasks.size) await Promise.all(Array.from(tasks));
 		}
@@ -445,9 +446,302 @@ function withTrackedWaitUntil(handler) {
 	};
 }
 
-// Telegram update 分发主体：webhook 回退路径与 Queue 消费者共用同一份实现，
+// 【2027-01-02 waitUntil 取消根治 v2】webhook 恢复即时内联处理（Queue 启动实测 3–20 秒，
+// 不能把第一/第二道防线、入群秒封、正文 AI 等关键链路绕 Queue 排队）。
+// 为了让后台收尾在平台响应后 30 秒窗口内受控收口、不再出现 waitUntil cancelled：
+//   1) 业务立即执行，检测链路/顺序/阈值完全不变；
+//   2) 内部所有 ctx.waitUntil 收进 tracked 上下文，只向平台注册一条 guard；
+//   3) guard 在安全窗口内等业务与后台任务完成；超过窗口先执行超时兜底入队再释放；
+//   4) 真实异常仍按 error 级别记录，预期重试仍由 fetch 返回 500 交给 Telegram 重投。
+const INLINE_WORK_DEADLINE_MS = 25000;
+const INLINE_FLUSH_DEADLINE_MS = 29000;
+const INLINE_DEADLINE_FALLBACK_BUDGET_MS = 3000;
+
+function createInlineTrackedTask(platformCtx, work, options = {}) {
+	const tracked = createTrackedWaitUntilContext();
+	const hasPlatformWaitUntil = !!(platformCtx && typeof platformCtx.waitUntil === 'function');
+	const workDeadlineMs = Math.max(50, Number(options.workDeadlineMs) || INLINE_WORK_DEADLINE_MS);
+	const flushDeadlineMs = Math.max(workDeadlineMs + 50, Number(options.flushDeadlineMs) || INLINE_FLUSH_DEADLINE_MS);
+	const fallbackBudgetMs = Math.max(50, Number(options.fallbackBudgetMs) || INLINE_DEADLINE_FALLBACK_BUDGET_MS);
+	const startedAt = Date.now();
+	let errorHandledByCaller = false;
+	const unrefTimer = (timer) => { try { timer?.unref?.(); } catch (_) {} return timer; };
+	if (!hasPlatformWaitUntil) {
+		// 无平台 waitUntil（单测/特殊回退）保持旧语义：业务拿到原始 ctx，
+		// 不启用受控后台收集与 guard，避免凭空改变 ctx.waitUntil 的分支行为。
+		const responseTask = Promise.resolve().then(() => work(platformCtx));
+		return {
+			ctx: platformCtx,
+			responseTask,
+			fullTask: responseTask,
+			guardTask: null,
+			markErrorHandled() { errorHandledByCaller = true; }
+		};
+	}
+	const responseTask = Promise.resolve().then(() => work(tracked.ctx));
+	const fullTask = responseTask.then(
+		async () => { await tracked.flush(); },
+		async (error) => { try { await tracked.flush(); } catch (_) {} throw error; }
+	);
+	fullTask.catch(() => {});
+	let guardTask = null;
+	if (platformCtx && typeof platformCtx.waitUntil === 'function') {
+		guardTask = (async () => {
+			const remainingToDeadline = () => Math.max(0, flushDeadlineMs - (Date.now() - startedAt));
+			const waitForResponse = (timeoutMs) => new Promise((resolve) => {
+				if (!(timeoutMs > 0)) { resolve({ timedOut: true }); return; }
+				let settled = false;
+				let timer = null;
+				const finish = (outcome) => {
+					if (settled) return;
+					settled = true;
+					if (timer) clearTimeout(timer);
+					resolve(outcome);
+				};
+				timer = unrefTimer(setTimeout(() => finish({ timedOut: true }), timeoutMs));
+				responseTask.then(
+					(value) => finish({ ok: true, value }),
+					(error) => finish({ ok: false, error })
+				);
+			});
+			let workOutcome = await waitForResponse(workDeadlineMs);
+			let fallbackCount = null;
+			if (workOutcome.timedOut) {
+				if (typeof options.onDeadline === 'function') {
+					const budget = Math.min(fallbackBudgetMs, remainingToDeadline());
+					if (budget >= 50) {
+						try {
+							const fallback = await raceWithTimeout(
+								Promise.resolve().then(() => options.onDeadline()),
+								budget,
+								'__fallback_timeout__'
+							);
+							if (fallback === '__fallback_timeout__') {
+								console.error('[后台任务] 超时兜底超过预算（' + Math.round(budget) + 'ms）');
+							} else {
+								fallbackCount = Number(fallback) || 0;
+							}
+						} catch (error) {
+							console.error('[后台任务] 超时兜底失败: ' + String(error?.stack || error?.message || error));
+						}
+					} else {
+						console.error('[后台任务] 剩余安全窗口不足，无法执行超时兜底');
+					}
+				}
+				// 超时兜底已尽量先写入补判/重试队列；原业务继续跑到安全窗口上限，尽量保留原有时效与行为。
+				const lateOutcome = await waitForResponse(remainingToDeadline());
+				if (lateOutcome.timedOut) {
+					if (fallbackCount !== null) {
+						console.warn('[后台任务] 实时处理超过安全窗口（' + Math.round(flushDeadlineMs / 100) / 10
+							+ ' 秒），已转入超时兜底: ' + fallbackCount);
+					} else {
+						console.warn('[后台任务] 实时处理超过安全窗口（' + Math.round(flushDeadlineMs / 100) / 10
+							+ ' 秒），已释放平台等待');
+					}
+					responseTask.then(
+						() => {},
+						(error) => {
+							if (errorHandledByCaller) return;
+							if (error?.expectedRetry === true) {
+								console.warn('[后台任务] 后台预期状态: ' + String(error.message || '状态处理中'));
+								return;
+							}
+							console.error('[后台任务] 后台执行失败: ' + String(error?.stack || error?.message || error));
+						}
+					);
+					return;
+				}
+				workOutcome = lateOutcome;
+				if (fallbackCount !== null) {
+					console.log('[后台任务] 实时处理超过 ' + Math.round(workDeadlineMs / 100) / 10
+						+ ' 秒但已在安全窗口内完成，超时兜底已提前写入: ' + fallbackCount);
+				}
+			}
+			if (!workOutcome.ok) {
+				// 让 fetch 调用方的 catch 先执行：调用方已自行处理（返回重试/抛错）时不重复记 error。
+				await new Promise((resolve) => unrefTimer(setTimeout(resolve, 0)));
+				if (!errorHandledByCaller) {
+					if (typeof options.onWorkError === 'function') {
+						const budget = Math.min(fallbackBudgetMs, remainingToDeadline());
+						if (budget >= 50) {
+							try {
+								const fallback = await raceWithTimeout(
+									Promise.resolve().then(() => options.onWorkError(workOutcome.error)),
+									budget,
+									'__fallback_timeout__'
+								);
+								if (fallback === '__fallback_timeout__') {
+									console.error('[后台任务] 失败兜底超过预算（' + Math.round(budget) + 'ms）');
+								}
+							} catch (error) {
+								console.error('[后台任务] 失败兜底异常: ' + String(error?.stack || error?.message || error));
+							}
+						} else {
+							console.error('[后台任务] 剩余安全窗口不足，无法执行失败兜底');
+						}
+					}
+					if (workOutcome.error?.expectedRetry === true) {
+						console.warn('[后台任务] 预期重试状态: ' + String(workOutcome.error.message || '状态处理中'));
+					} else {
+						console.error('[后台任务] 执行失败: ' + String(workOutcome.error?.stack || workOutcome.error?.message || workOutcome.error));
+					}
+				}
+				return;
+			}
+			if (!tracked.hasPending()) return;
+			const remaining = Math.max(0, flushDeadlineMs - (Date.now() - startedAt));
+			let flushTimer = null;
+			const flushPromise = tracked.flush().then(
+				() => {
+					if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+					return { done: true };
+				},
+				(error) => {
+					if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+					return { done: false, error };
+				}
+			);
+			const flushOutcome = await Promise.race([
+				flushPromise,
+				new Promise((resolve) => { flushTimer = unrefTimer(setTimeout(() => resolve({ timedOut: true }), remaining)); })
+			]);
+			if (flushTimer) clearTimeout(flushTimer);
+			if (flushOutcome?.error) {
+				console.error('[后台任务] 收尾失败: ' + String(flushOutcome.error?.stack || flushOutcome.error?.message || flushOutcome.error));
+			} else if (flushOutcome?.timedOut) {
+				console.warn('[后台任务] 响应后后台收尾超过安全窗口，已释放平台等待（业务主流程已完成）');
+			}
+		})();
+		platformCtx.waitUntil(guardTask.catch(() => {}));
+	}
+	return {
+		ctx: tracked.ctx,
+		responseTask,
+		fullTask,
+		guardTask,
+		markErrorHandled() { errorHandledByCaller = true; }
+	};
+}
+
+function isRetryableTelegramRetryError(error) {
+	if (!error) return false;
+	if (error.expectedRetry === true) return true;
+	return /等待[^，。；]{0,12}(?:重投|复查)/.test(String(error?.message || error));
+}
+
+function buildPendingJoinPayload(chat, member, options = {}) {
+	return {
+		chatId: String(chat?.id || options.chatId || ''),
+		chatTitle: String(chat?.title || options.chatTitle || ''),
+		messageId: Number(options.messageId) || 0,
+		source: String(options.source || 'join'),
+		joinDate: Number(options.joinDate) || 0,
+		joinApprover: options.joinApprover || null,
+		joinRequest: options.joinRequest || null,
+		member: {
+			id: member?.id,
+			first_name: String(member?.first_name || ''),
+			last_name: String(member?.last_name || ''),
+			username: String(member?.username || ''),
+			is_bot: member?.is_bot === true
+		}
+	};
+}
+
+// 实时处理超过安全窗口仍未结束时，把可能漏检的现场写入 ad_pending_detections，
+// 保持原有补判路径（Queue 唤醒 + Cron 兜底），不丢封禁也不重复处置。
+async function enqueueDispatchDeadlineFallback(env, update) {
+	if (!env?.DB || !update) return 0;
+	const jobs = [];
+	const addJoin = (payload) => jobs.push(
+		enqueueAdPendingDetection(env, 'join', payload, 'dispatch_timeout').then((ok) => ok ? 1 : 0, () => 0)
+	);
+	const message = update.message || update.edited_message;
+	if (message?.chat && message?.from) {
+		const chat = message.chat;
+		if (Array.isArray(message.new_chat_members) && message.new_chat_members.length) {
+			for (const member of message.new_chat_members) {
+				if (!member?.id || member.is_bot === true) continue;
+				addJoin(buildPendingJoinPayload(chat, member, {
+					messageId: message.message_id,
+					source: 'new_chat_members',
+					joinDate: message.date
+				}));
+			}
+		} else if (chat.type !== 'private'
+			&& (isConfiguredGroup(chat.id) || isKillerModeGroup(chat.id))
+			&& !isExternalBotMessage(message)
+			&& !isAdExemptBot(message.from)
+			&& !isTelegramServiceMessage(message)
+			&& !isTelegramSlashCommand(message.text)) {
+			jobs.push(enqueueAdPendingDetection(env, 'message', message, 'dispatch_timeout').then((ok) => ok ? 1 : 0, () => 0));
+		}
+	}
+	const chatMember = update.chat_member;
+	if (chatMember?.chat?.id && chatMember.old_chat_member && chatMember.new_chat_member && chatMember.from) {
+		const target = chatMember.new_chat_member.user || chatMember.old_chat_member.user;
+		if (target?.id && target.is_bot !== true) {
+			let approver = null;
+			let shouldQueue = false;
+			if (chatMember.from.is_bot === true) {
+				if (isBotApprovedHumanJoin(chatMember) && !isBotAdMuteRelease(chatMember)) {
+					shouldQueue = true;
+					approver = {
+						id: chatMember.from.id,
+						username: chatMember.from.username || '',
+						first_name: chatMember.from.first_name || ''
+					};
+				}
+			} else if (isConfiguredGroup(chatMember.chat.id)) {
+				const before = chatMember.old_chat_member;
+				const after = chatMember.new_chat_member;
+				const afterJoined = after.status === 'member' || (after.status === 'restricted' && after.is_member === true);
+				const beforeInGroup = before.status === 'member' || before.status === 'administrator' || before.status === 'creator'
+					|| (before.status === 'restricted' && before.is_member === true);
+				shouldQueue = afterJoined && !beforeInGroup;
+			}
+			if (shouldQueue) {
+				addJoin(buildPendingJoinPayload(chatMember.chat, target, {
+					messageId: 0,
+					source: 'chat_member',
+					joinDate: Number(chatMember.date) || 0,
+					joinApprover: approver
+				}));
+			}
+		}
+	}
+	const request = update.chat_join_request;
+	if (request?.chat?.id) {
+		const user = request.from || request.user;
+		if (user?.id && user.is_bot !== true) {
+			const joinRequest = { date: Number(request.date) || 0 };
+			if (typeof request.bio === 'string') joinRequest.bio = request.bio;
+			if (request.query_id) joinRequest.query_id = String(request.query_id);
+			addJoin(buildPendingJoinPayload(request.chat, user, {
+				messageId: 0,
+				source: 'join_request',
+				joinDate: Number(request.date) || 0,
+				joinRequest
+			}));
+		}
+	}
+	if (!jobs.length) return 0;
+	const results = await Promise.all(jobs);
+	return results.reduce((sum, count) => sum + count, 0);
+}
+
+async function enqueueSpecializedDeadlineFallback(env, type, hits) {
+	if (!env?.BULK_QUEUE || typeof env.BULK_QUEUE.send !== 'function') return 0;
+	const list = Array.isArray(hits) ? hits : [];
+	if (!list.length) return 0;
+	await env.BULK_QUEUE.send({ type, hits: list });
+	return list.length;
+}
+
+// Telegram update 分发主体：webhook 即时内联路径与 Queue 兼容路径共用同一份实现，
 // 保证第一/第二道防线、正文 AI、头像/图片/视频/表情包/资料卡检测顺序与行为完全一致。
 async function dispatchTelegramUpdate(update, env, ctx, requestUrl = '') {
+	try { runtime().CTX = ctx; } catch (_) {}
 	const startedAt = Date.now();
 	try {
 		// bot 自己被拉进群 / 频道 → 私聊通知第一主人，由主人点按钮决定是否纳入动态群。
@@ -602,11 +896,20 @@ export default {
 				// 命中固定昵称后立即在事发群 banChatMember，联动全群与写名单全部后台收尾。
 				const cloudSeaJoinHits = collectCloudSeaAllianceJoinHits(update);
 				if (cloudSeaJoinHits.length) {
-					const cloudSeaTask = enforceCloudSeaAllianceInstantKill(cloudSeaJoinHits, env, ctx);
-					if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(cloudSeaTask.catch(() => {}));
+					const cloudSeaInline = createInlineTrackedTask(ctx, (trackedCtx) => {
+						try { runtime().CTX = trackedCtx; } catch (_) {}
+						return enforceCloudSeaAllianceInstantKill(cloudSeaJoinHits, env, trackedCtx);
+					}, {
+						onDeadline: () => enqueueSpecializedDeadlineFallback(env, 'cloudsea_retry', cloudSeaJoinHits),
+						onWorkError: (error) => {
+							if (!isRetryableTelegramRetryError(error)) return 0;
+							return enqueueSpecializedDeadlineFallback(env, 'cloudsea_retry', cloudSeaJoinHits);
+						}
+					});
 					try {
-						await raceWithTimeout(cloudSeaTask, 1500, undefined);
+						await raceWithTimeout(cloudSeaInline.responseTask, 1500, undefined);
 					} catch (error) {
+						cloudSeaInline.markErrorHandled();
 						await releaseUpdateId(env, updateId);
 						throw error;
 					}
@@ -618,11 +921,20 @@ export default {
 				// 只处理真人引用频道帖；命中后并发删频道帖 + 删引用消息 + 封禁引用人。
 				const channelPornQuoteHits = collectChannelPornQuoteHits(update);
 				if (channelPornQuoteHits.length) {
-					const channelPornTask = enforceChannelPornQuoteKill(channelPornQuoteHits, env, ctx);
-					if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(channelPornTask.catch(() => {}));
+					const channelPornInline = createInlineTrackedTask(ctx, (trackedCtx) => {
+						try { runtime().CTX = trackedCtx; } catch (_) {}
+						return enforceChannelPornQuoteKill(channelPornQuoteHits, env, trackedCtx);
+					}, {
+						onDeadline: () => enqueueSpecializedDeadlineFallback(env, 'channelporn_retry', channelPornQuoteHits),
+						onWorkError: (error) => {
+							if (!isRetryableTelegramRetryError(error)) return 0;
+							return enqueueSpecializedDeadlineFallback(env, 'channelporn_retry', channelPornQuoteHits);
+						}
+					});
 					try {
-						await raceWithTimeout(channelPornTask, 1500, undefined);
+						await raceWithTimeout(channelPornInline.responseTask, 1500, undefined);
 					} catch (error) {
+						channelPornInline.markErrorHandled();
 						await releaseUpdateId(env, updateId);
 						throw error;
 					}
@@ -643,36 +955,24 @@ export default {
 					有成员状态变更: Boolean(update.chat_member),
 					有按钮回调: Boolean(update.callback_query)
 				}));
-				// 【2027-01-02 waitUntil 取消根治】所有 Telegram 更新统一交给 Queue（15 分钟 wall-time），
-				// 由消费者 await 处理完（含原来挂 waitUntil 的延迟删消息/统计/灰产收尾/通知等后台任务）。
-				// 之前普通消息最大检测耗时（正文/图片/视频/资料卡 + 24 秒超时补判）会超过 webhook
-				// 响应后的 30 秒 waitUntil 窗口，被 Cloudflare 取消并报 waitUntil did not complete。
-				// Queue 消费者复用同一份 dispatchTelegramUpdate，检测逻辑、顺序、阈值与超时上限完全不变。
-				// 生产 Queue 绑定支持 sendBatch；测试/无 Queue 环境保持原 waitUntil 回退路径。
-				const isJoinUpdate = Boolean(update.chat_member)
-					|| (Array.isArray(update.message?.new_chat_members) && update.message.new_chat_members.length > 0);
-				if (env?.BULK_QUEUE && typeof env.BULK_QUEUE.send === 'function'
-					&& typeof env.BULK_QUEUE.sendBatch === 'function') {
-					try {
-						await env.BULK_QUEUE.send({ type: isJoinUpdate ? 'telegram_join_update' : 'telegram_update', update, url: request.url });
-						return new Response('OK');
-					} catch (error) {
-						console.warn('[Webhook] 更新转 Queue 失败，回退 waitUntil 内联处理: ' + String(error?.message || error));
-					}
-				}
-
-				// 【回退路径】测试或 Queue 短暂异常时保持旧的 1.5 秒秒回 + waitUntil 内联分发，
-				// 保证没有 Queue 的环境仍可正常收消息与执行全部分防线。
-				const dispatchTask = dispatchTelegramUpdate(update, env, ctx, request.url);
-				if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(dispatchTask.catch(() => {}));
+				// 【2027-01-02 waitUntil 取消根治 v2】恢复即时内联分发：不再把 Telegram 更新整体送进
+				// Queue 排队（Queue 启动延迟实测 3–20 秒，会拖慢第一/第二道防线、正文 AI 与入群秒封）。
+				// 处理逻辑与顺序原样立即执行；所有后台 waitUntil 由受控上下文收口，只有一条 guard
+				// 注册到平台 ctx，并在安全窗口内结束，避免响应后 30 秒被取消；超时未完成的现场
+				// 由 guard 的兜底回调写入补判队列/专用重试队列，保证不漏封。
+				const dispatchInline = createInlineTrackedTask(ctx, (trackedCtx) =>
+					dispatchTelegramUpdate(update, env, trackedCtx, request.url), {
+					onDeadline: () => enqueueDispatchDeadlineFallback(env, update)
+				});
 				try {
-					await raceWithTimeout(dispatchTask, 1500, undefined);
+					await raceWithTimeout(dispatchInline.responseTask, 1500, undefined);
 				} catch (error) {
+					dispatchInline.markErrorHandled();
 					// 【去重与重投】认领发生在分发之前，分发真失败时必须撤销认领。
 					// 否则 Telegram 的重投会被 claimUpdateId 直接 200 吞掉，代码里
 					// 「等待重投」的补偿路径（入群申请、联动群名单、命令回执）全部失效。
 					// 超时（raceWithTimeout 返回 fallback）不撤销：已按 200 放行，剩余工作仍在
-					// waitUntil 上跑，撤销会让 Telegram 重复执行同一条 update。
+					// 受控后台链路里跑，撤销会让 Telegram 重复执行同一条 update。
 					await releaseUpdateId(env, updateId);
 					// 带 expectedRetry 的是明确标记的并发/限速预期状态：只记 warn 并返回 500
 					// 让 Telegram 重投，不制造未捕获异常 error 日志；真实异常继续 throw 保持 error。
@@ -799,6 +1099,24 @@ export default {
 					primaryResults:Array.isArray(body.primaryResults)?body.primaryResults:[],
 					autoCaseId:String(body.autoCaseId||'')
 				});
+				continue;
+			}
+			if(body.type==='cloudsea_retry'){
+				// 【2027-01-02 waitUntil 取消根治】webhook 实时处理未在安全窗口内完成/catch 不到的重试失败，
+				// 由 Queue 重新执行同一专线函数（banChatMember 幂等，已成功的不重复产生实际影响）。
+				await enforceCloudSeaAllianceInstantKill(Array.isArray(body.hits)?body.hits:[],env,ctx);
+				continue;
+			}
+			if(body.type==='channelporn_retry'){
+				await enforceChannelPornQuoteKill(Array.isArray(body.hits)?body.hits:[],env,ctx);
+				continue;
+			}
+			if(body.type==='ad_vision_scan'){
+				try {
+					await runAdVisionManualScan(env,String(body.chatId||''));
+				} catch (error) {
+					console.error('[视觉识别] 手动任务执行失败: ' + String(error?.stack || error?.message || error));
+				}
 				continue;
 			}
 			if (body.type === 'drill_close') {
@@ -53885,56 +54203,67 @@ async function handleAdClearSamplesCommand(env, chatId, ownerId, arg) {
 // 真因卡在「等 23:17」上大半天 —— ad_images 里「广告图 0、待识别 215」，
 // 而 L1 同款指纹【依赖 L2 的结论】，等于整条图片通道瘫痪。
 // 这个命令触发一轮并把结果（队列 / 完成 / 广告 / 干净 / 失败 + 熔断状态）直接回执。
+async function runAdVisionManualScan(env, chatId) {
+	const now = Math.floor(Date.now() / 1000);
+	const avatar = await runAdAvatarVision(env, { quotaPrefix: 'vision_manual_avatar' });
+	const image = await runAdImageVision(env, { quotaPrefix: 'vision_manual_img', batchSize: AD_IMAGE_VISION_BATCH });
+	// 两个池的当前用量并列显示 —— 手动跑满多少、还剩多少给 cron，一眼可读。
+	const manualAvatarQuota = await readAvatarVisionQuota(env, now, 'vision_manual_avatar');
+	const cronAvatarQuota = await readAvatarVisionQuota(env, now, 'avatar');
+	const manualImgQuota = await readImageVisionQuota(env, now, 'vision_manual_img');
+	const cronImgQuota = await readImageVisionQuota(env, now, 'img');
+	const quotaLine = '📊 <b>额度</b>　头像 手动 ' + manualAvatarQuota.used + ' · cron ' + cronAvatarQuota.used
+		+ '　｜　图片 手动 ' + manualImgQuota.used + ' · cron ' + cronImgQuota.used
+		+ '\n<i>手动与 cron 各走各的池，手动跑满不会让当天 cron 早退</i>';
+	const brk = await readVisionBreakState(env, now);
+	const line = (label, s) => '<b>' + label + '</b>　队列 ' + Number(s.queued || 0)
+		+ '　完成 ' + Number(s.done || 0)
+		+ '　广告 <b>' + Number(s.ad || 0) + '</b>'
+		+ '　干净 ' + Number(s.clean || 0)
+		+ '　失败 <b>' + Number(s.failed || 0) + '</b>'
+		+ (Number(s.skippedLarge) > 0 ? '　超限跳过 ' + Number(s.skippedLarge) : '')
+		+ (Number(s.rateLimited) > 0 ? '　限流跳过 ' + Number(s.rateLimited) : '')
+		+ (Number(s.skippedMissing) > 0 ? '　📁 失效跳过 ' + Number(s.skippedMissing) + '（文件没了，不计熔断）' : '')
+		+ (Number(s.skippedUnsupported) > 0 ? '　🚫 非位图跳过 ' + Number(s.skippedUnsupported) + '（.tgs/.webm 等，不计熔断）' : '')
+		+ (s.skipped ? '　⏸️ 跳过：' + escapeHtml(String(s.skipped)) : '');
+	const parts = [
+		'<b>🖼 视觉识别 · 结果</b>',
+		'',
+		line('头像', avatar),
+		line('正文图', image),
+		quotaLine,
+		describeVisionBreak(brk),
+		'',
+		'失败原因去 Workers 日志搜「识别失败」—— stage 后面那个词直接指明挂在哪一步：',
+		'getFile 拿不到文件路径　download 下载失败　encode 编码　sniff 不是位图　ai.run 模型调用本身失败',
+	];
+	await sendTelegramMessage(chatId, parts.filter(Boolean).join('\n'));
+}
+
 async function handleAdVisionCommand(env, chatId, ctx) {
 	// 【先回执、再后台跑】原实现是「跑完才回复」，而一轮最多跑头像 500 + 正文图 150
 	// = 650 张，每张 getFile + 下载 + 推理几秒 → 请求挂十几分钟、waitUntil 调用为 0。
 	// webhook 一直收不到 2xx，后续消息全被堵 —— 2026-10-13 00:36 触发后私聊命令
 	// 集体无反应，回退/重部署让实例重建才一次性释放（主人看到「一瞬间返回全部内容」）。
-	// 现在立刻回一条，再用 ctx.waitUntil 丢到后台，请求马上返回 200。
+	// 现在立刻回一条，再交后台/Queue 处理，请求马上返回 200。
 	await sendTelegramMessage(chatId,
 		'⏳ <b>视觉识别已开始</b>\n正在后台处理队列，完成后会再发一条结果，期间其它命令不受影响。');
-	const run = async () => {
-		const now = Math.floor(Date.now() / 1000);
-		const avatar = await runAdAvatarVision(env, { quotaPrefix: 'vision_manual_avatar' });
-		const image = await runAdImageVision(env, { quotaPrefix: 'vision_manual_img', batchSize: AD_IMAGE_VISION_BATCH });
-		// 两个池的当前用量并列显示 —— 手动跑满多少、还剩多少给 cron，一眼可读。
-		const manualAvatarQuota = await readAvatarVisionQuota(env, now, 'vision_manual_avatar');
-		const cronAvatarQuota = await readAvatarVisionQuota(env, now, 'avatar');
-		const manualImgQuota = await readImageVisionQuota(env, now, 'vision_manual_img');
-		const cronImgQuota = await readImageVisionQuota(env, now, 'img');
-		const quotaLine = '📊 <b>额度</b>　头像 手动 ' + manualAvatarQuota.used + ' · cron ' + cronAvatarQuota.used
-			+ '　｜　图片 手动 ' + manualImgQuota.used + ' · cron ' + cronImgQuota.used
-			+ '\n<i>手动与 cron 各走各的池，手动跑满不会让当天 cron 早退</i>';
-		const brk = await readVisionBreakState(env, now);
-		const line = (label, s) => '<b>' + label + '</b>　队列 ' + Number(s.queued || 0)
-			+ '　完成 ' + Number(s.done || 0)
-			+ '　广告 <b>' + Number(s.ad || 0) + '</b>'
-			+ '　干净 ' + Number(s.clean || 0)
-			+ '　失败 <b>' + Number(s.failed || 0) + '</b>'
-			+ (Number(s.skippedLarge) > 0 ? '　超限跳过 ' + Number(s.skippedLarge) : '')
-			+ (Number(s.rateLimited) > 0 ? '　限流跳过 ' + Number(s.rateLimited) : '')
-			+ (Number(s.skippedMissing) > 0 ? '　📁 失效跳过 ' + Number(s.skippedMissing) + '（文件没了，不计熔断）' : '')
-			+ (Number(s.skippedUnsupported) > 0 ? '　🚫 非位图跳过 ' + Number(s.skippedUnsupported) + '（.tgs/.webm 等，不计熔断）' : '')
-			+ (s.skipped ? '　⏸️ 跳过：' + escapeHtml(String(s.skipped)) : '');
-		const parts = [
-			'<b>🖼 视觉识别 · 结果</b>',
-			'',
-			line('头像', avatar),
-			line('正文图', image),
-			quotaLine,
-			describeVisionBreak(brk),
-			'',
-			'失败原因去 Workers 日志搜「识别失败」—— stage 后面那个词直接指明挂在哪一步：',
-			'getFile 拿不到文件路径　download 下载失败　encode 编码　sniff 不是位图　ai.run 模型调用本身失败',
-		];
-		await sendTelegramMessage(chatId, parts.filter(Boolean).join('\n'));
-	};
+	// 【2027-01-02 waitUntil 取消根治】整轮视觉识别可能超过响应后 30 秒窗口：
+	// 生产环境交给 Queue（15 分钟 wall-time）按同一函数顺序执行，不再依赖长时 waitUntil。
+	if (env?.BULK_QUEUE && typeof env.BULK_QUEUE.send === 'function') {
+		try {
+			await env.BULK_QUEUE.send({ type: 'ad_vision_scan', chatId: String(chatId || '') });
+			return;
+		} catch (error) {
+			console.warn('[视觉识别] 手动任务转 Queue 失败，回退后台受控任务: ' + String(error?.message || error));
+		}
+	}
 	// 拿不到 ctx（测试或降级环境）时退回同步，行为与旧版一致 —— 至少不会静默丢任务。
 	if (ctx && typeof ctx.waitUntil === 'function') {
-		ctx.waitUntil(run());
+		ctx.waitUntil(runAdVisionManualScan(env, chatId));
 		return;
 	}
-	await run();
+	await runAdVisionManualScan(env, chatId);
 }
 
 // ===== 形态摘要命令（/digest）=====
