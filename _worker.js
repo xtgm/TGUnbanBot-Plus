@@ -453,7 +453,7 @@ function withTrackedWaitUntil(handler) {
 //   2) 内部所有 ctx.waitUntil 收进 tracked 上下文，只向平台注册一条 guard；
 //   3) guard 在安全窗口内等业务与后台任务完成；超过窗口先执行超时兜底入队再释放；
 //   4) 真实异常仍按 error 级别记录，预期重试仍由 fetch 返回 500 交给 Telegram 重投。
-const INLINE_WORK_DEADLINE_MS = 25000;
+const INLINE_WORK_DEADLINE_MS = 27000;
 const INLINE_FLUSH_DEADLINE_MS = 29000;
 const INLINE_DEADLINE_FALLBACK_BUDGET_MS = 3000;
 
@@ -14436,9 +14436,20 @@ async function processAdPendingDetectionRow(env, ctx, row, ready = null) {
 							const caseId = String(rowBlack.auto_case_id || '');
 							if (!caseId) joinAlreadyHandled = true;
 							else {
-								const target = await env.DB.prepare('SELECT state FROM ad_automatic_case_targets WHERE case_id=? AND chat_id=? AND user_id=? LIMIT 1')
+								const target = await env.DB.prepare('SELECT state,result FROM ad_automatic_case_targets WHERE case_id=? AND chat_id=? AND user_id=? LIMIT 1')
 									.bind(caseId, joinChatId, joinUserId).first();
-								if (target && String(target.state || '') === 'done') joinAlreadyHandled = true;
+								if (target) {
+									const state = String(target.state || '');
+									if (state === 'done') joinAlreadyHandled = true;
+									else if (state === 'skipped') {
+										// 原处置已确认目标早已在封禁列表（ok=true, skipped=preexisting_native_ban）
+										// 属于终态完成；旧判断只认 done，会让超时补判重复跑入群拦截并多发一次报告。
+										try {
+											const result = JSON.parse(String(target.result || '{}'));
+											if (result && result.ok === true) joinAlreadyHandled = true;
+										} catch (_) { /* 结果不是合法 JSON 时继续正常补判 */ }
+									}
+								}
 							}
 						}
 					} catch (_) { /* 黑名单/账本不可读时继续重判 */ }
