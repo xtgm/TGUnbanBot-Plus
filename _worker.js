@@ -406,6 +406,78 @@ function applyRuntimeConfig(config) {
 	runtime().GROUP_INFO = runtimeMetadata(RUNTIME_GROUP_METADATA, JSON.stringify([config.BOT_TOKEN, config.GROUP_ID]));
 }
 
+// 【2027-01-02 waitUntil 取消根治】Queue 消费者内的后台任务统一收集器：
+// 代替原生 ctx.waitUntil，把本轮注册的后台 Promise 全部在消费返回前 await 收口。
+// Queue 消费者有 15 分钟 wall-time，不再出现后台任务超过 30 秒被平台取消的警告。
+function createTrackedWaitUntilContext() {
+	const tasks = new Set();
+	const ctx = {
+		waitUntil(task) {
+			let tracked;
+			tracked = Promise.resolve(task).then(
+				() => {},
+				(error) => { console.error('[后台任务] 执行失败: ' + String(error?.stack || error?.message || error)); }
+			).finally(() => { tasks.delete(tracked); });
+			tasks.add(tracked);
+		}
+	};
+	return {
+		ctx,
+		async flush() {
+			while (tasks.size) await Promise.all(Array.from(tasks));
+		}
+	};
+}
+
+// Queue 入口统一用受控上下文：原平台 ctx 不再暴露给任何队列处理器，
+// runtime().CTX 里的审计/闪屏等隐式 waitUntil 也一起被收集并在批次结束前 await 收口。
+function withTrackedWaitUntil(handler) {
+	return (...args) => {
+		const tracked = createTrackedWaitUntilContext();
+		args[2] = tracked.ctx;
+		return withRuntime(async (...innerArgs) => {
+			try {
+				return await handler(...innerArgs);
+			} finally {
+				await tracked.flush();
+			}
+		})(...args);
+	};
+}
+
+// Telegram update 分发主体：webhook 回退路径与 Queue 消费者共用同一份实现，
+// 保证第一/第二道防线、正文 AI、头像/图片/视频/表情包/资料卡检测顺序与行为完全一致。
+async function dispatchTelegramUpdate(update, env, ctx, requestUrl = '') {
+	const startedAt = Date.now();
+	try {
+		// bot 自己被拉进群 / 频道 → 私聊通知第一主人，由主人点按钮决定是否纳入动态群。
+		// 必须放在 handleMessage 之前：handleMessage 里的 handleNewChatMemberBots
+		// 对未配置群一律 return true 把整条进群消息吃掉，落在后面就永远轮不到处理。
+		await handleBotSelfJoin(update, env);
+		// 分发：普通消息 / 群成员状态变更
+		if (update.message) {
+			await handleMessage(update.message, env, ctx, requestUrl);
+		} else if (update.edited_message) {
+			await handleMessage(update.edited_message, env, ctx, requestUrl, { edited: true });
+		} else if (update.chat_member) {
+			await handleChatMemberUpdate(update.chat_member, env, ctx);
+		} else if (update.callback_query) {
+			await handleAdCallbackQuery(update.callback_query, env, ctx);
+		} else if (update.chat_join_request) {
+			// 申请阶段直接筛查申请人，不等待任何验证机器人的消息或按钮回调。
+			// 【2026-11-15 稳定性】申请筛查最多等 25 秒，超时放行，避免触发 Telegram 读超时重试。
+			await raceWithTimeout(handleChatJoinRequest(update.chat_join_request, env, ctx), 25000, undefined);
+		} else if (update.my_chat_member) {
+			// 机器人自身的成员变更已在上面 handleBotSelfJoin 处理完，这里不再重复动作。
+		} else {
+			console.log('[Telegram更新] 跳过：当前代码仅处理 message/edited_message/chat_member/my_chat_member/chat_join_request/callback_query。');
+		}
+	} finally {
+		const cost = Date.now() - startedAt;
+		if (cost > 5000) console.log('[分发耗时] update=' + update.update_id + ' 耗时=' + cost + 'ms');
+	}
+}
+
 export default {
 	fetch: withRuntime(async function fetch(request, env, ctx) {
 		const url = new URL(request.url);
@@ -571,55 +643,27 @@ export default {
 					有成员状态变更: Boolean(update.chat_member),
 					有按钮回调: Boolean(update.callback_query)
 				}));
-				// 【2026-12-26 waitUntil 取消根治】入群/成员事件是第一道防线的慢路径
-				// （资料 + 头像 + 通知 + 学习经常超过 webhook 响应后的 30 秒 waitUntil 窗口）。
-				// 生产 Queue 绑定支持 sendBatch；把这类低频事件交给 Queue（15 分钟 wall-time）
-				// 直接 await 处理，不再受 waitUntil 30 秒取消影响。测试/无 Queue 环境保持原 waitUntil 路径。
+				// 【2027-01-02 waitUntil 取消根治】所有 Telegram 更新统一交给 Queue（15 分钟 wall-time），
+				// 由消费者 await 处理完（含原来挂 waitUntil 的延迟删消息/统计/灰产收尾/通知等后台任务）。
+				// 之前普通消息最大检测耗时（正文/图片/视频/资料卡 + 24 秒超时补判）会超过 webhook
+				// 响应后的 30 秒 waitUntil 窗口，被 Cloudflare 取消并报 waitUntil did not complete。
+				// Queue 消费者复用同一份 dispatchTelegramUpdate，检测逻辑、顺序、阈值与超时上限完全不变。
+				// 生产 Queue 绑定支持 sendBatch；测试/无 Queue 环境保持原 waitUntil 回退路径。
 				const isJoinUpdate = Boolean(update.chat_member)
 					|| (Array.isArray(update.message?.new_chat_members) && update.message.new_chat_members.length > 0);
-				if (isJoinUpdate && env?.BULK_QUEUE && typeof env.BULK_QUEUE.send === 'function'
+				if (env?.BULK_QUEUE && typeof env.BULK_QUEUE.send === 'function'
 					&& typeof env.BULK_QUEUE.sendBatch === 'function') {
 					try {
-						await env.BULK_QUEUE.send({ type: 'telegram_join_update', update, url: request.url });
+						await env.BULK_QUEUE.send({ type: isJoinUpdate ? 'telegram_join_update' : 'telegram_update', update, url: request.url });
 						return new Response('OK');
 					} catch (error) {
-						console.warn('[Webhook] 入群更新转 Queue 失败，回退 waitUntil: ' + String(error?.message || error));
+						console.warn('[Webhook] 更新转 Queue 失败，回退 waitUntil 内联处理: ' + String(error?.message || error));
 					}
 				}
 
-				// 【2026-11-19 秒回】Webhook 只等 1.5 秒就返回 200，实际处置全部挂在 waitUntil 上继续跑。
-				// 以前等 50 秒：Telegram 串行投递同一 webhook 的下一条 update，这里一等，
-				// 后面的消息全排在它屁股后面 —— 抢广告、抢入群申请都慢人一步。
-				// 现在先确认收到，再在后台把活干完；各慢路径仍有自己的针对性上限。
-				const dispatchStartedAt = Date.now();
-				const dispatchTask = (async () => {
-					// bot 自己被拉进群 / 频道 → 私聊通知第一主人，由主人点按钮决定是否纳入动态群。
-					// 必须放在 handleMessage 之前：handleMessage 里的 handleNewChatMemberBots
-					// 对未配置群一律 return true 把整条进群消息吃掉，落在后面就永远轮不到处理。
-					await handleBotSelfJoin(update, env);
-
-					// 分发：普通消息 / 群成员状态变更
-					if (update.message) {
-						await handleMessage(update.message, env, ctx, request.url);
-					} else if (update.edited_message) {
-						await handleMessage(update.edited_message, env, ctx, request.url, { edited: true });
-					} else if (update.chat_member) {
-						await handleChatMemberUpdate(update.chat_member, env, ctx);
-					} else if (update.callback_query) {
-						await handleAdCallbackQuery(update.callback_query, env, ctx);
-					} else if (update.chat_join_request) {
-						// 申请阶段直接筛查申请人，不等待任何验证机器人的消息或按钮回调。
-						// 【2026-11-15 稳定性】申请筛查最多等 25 秒，超时放行，避免触发 Telegram 读超时重试。
-						await raceWithTimeout(handleChatJoinRequest(update.chat_join_request, env, ctx), 25000, undefined);
-					} else if (update.my_chat_member) {
-						// 机器人自身的成员变更已在上面 handleBotSelfJoin 处理完，这里不再重复动作。
-					} else {
-						console.log('[Telegram更新] 跳过：当前代码仅处理 message/edited_message/chat_member/my_chat_member/chat_join_request/callback_query。');
-					}
-				})().finally(() => {
-					const cost = Date.now() - dispatchStartedAt;
-					if (cost > 5000) console.log('[分发耗时] update=' + update.update_id + ' 耗时=' + cost + 'ms');
-				});
+				// 【回退路径】测试或 Queue 短暂异常时保持旧的 1.5 秒秒回 + waitUntil 内联分发，
+				// 保证没有 Queue 的环境仍可正常收消息与执行全部分防线。
+				const dispatchTask = dispatchTelegramUpdate(update, env, ctx, request.url);
 				if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(dispatchTask.catch(() => {}));
 				try {
 					await raceWithTimeout(dispatchTask, 1500, undefined);
@@ -653,7 +697,7 @@ export default {
 		return new Response('Method Not Allowed', { status: 405 });
 	}),
 
-	queue: withRuntime(async function queue(batch, env, ctx) {
+	queue: withTrackedWaitUntil(async function queue(batch, env, ctx) {
 		// 【2026-11-25 队列泄洪】盒子满了就得往外倒。
 		// 积压不能只靠「消费得快」解决：消费者跟不上时旧消息会一直占着 backlog，
 		// 新任务排在后面永远轮不到（实测：D1 里 pending=0，队列还挂着 age=120s 的消息）。
@@ -733,11 +777,28 @@ export default {
 			if(body.type==='drill_report'){await runAdDryRunReportJob(env,Number(body.rowId));continue;}
 			if(body.type==='ad_body_judge'){await judgeAdBodyAsync(env,String(body.bodyText||''),body.input||{});continue;}
 			if(body.type==='ad_pending_wake'){await processAdPendingDetectionById(env,ctx,String(body.id||''));continue;}
-			if(body.type==='telegram_join_update'){
-				const joinUpdate=body.update||{};
-				await handleBotSelfJoin(joinUpdate,env);
-				if(joinUpdate.chat_member)await handleChatMemberUpdate(joinUpdate.chat_member,env,ctx);
-				else if(joinUpdate.message)await handleMessage(joinUpdate.message,env,ctx,String(body.url||''));
+			if(body.type==='telegram_join_update'||body.type==='telegram_update'){
+				// 【2027-01-02 waitUntil 取消根治】ctx 已由 withTrackedWaitUntil 换成受控上下文，
+				// 分发与后台收尾全部在 Queue 返回前 await 完成，不会再触发平台 30 秒 waitUntil 取消。
+				await dispatchTelegramUpdate(body.update||{},env,ctx,String(body.url||''));
+				continue;
+			}
+			if(body.type==='cloudsea_followup'){
+				await finalizeCloudSeaAllianceInstantKill(env,{
+					hits:Array.isArray(body.hits)?body.hits:[],
+					scopeGroupIds:Array.isArray(body.scopeGroupIds)?body.scopeGroupIds:[],
+					primaryResults:Array.isArray(body.primaryResults)?body.primaryResults:[],
+					autoCaseId:String(body.autoCaseId||''),
+					detailReasons:Array.isArray(body.detailReasons)?body.detailReasons:[]
+				});
+				continue;
+			}
+			if(body.type==='channelporn_followup'){
+				await finalizeChannelPornQuoteKill(env,{
+					hits:Array.isArray(body.hits)?body.hits:[],
+					primaryResults:Array.isArray(body.primaryResults)?body.primaryResults:[],
+					autoCaseId:String(body.autoCaseId||'')
+				});
 				continue;
 			}
 			if (body.type === 'drill_close') {
@@ -50942,11 +51003,40 @@ async function enforceCloudSeaAllianceInstantKill(hits, env, ctx) {
 		return { hit, result, elapsedMs };
 	});
 	// 联动全群、写黑名单、记统计全部放后台，绝不阻塞事发群这一脚。
-	const followUp = finalizeCloudSeaAllianceInstantKill(env, { hits, scopeGroupIds, primaryResults, autoCaseId, detailReasons });
-	if (ctx && typeof ctx.waitUntil === 'function') {
-		ctx.waitUntil(followUp.catch((error) => console.error('[云海联盟专线] 后台收尾失败:', error)));
-	} else {
-		await followUp.catch((error) => console.error('[云海联盟专线] 后台收尾失败:', error));
+	// 【2027-01-02 waitUntil 取消根治】收尾可能联动全群耗时超过 webhook 30 秒 waitUntil 窗口：
+	// 生产环境转交 Queue 收尾；Queue 不可用/失败时回退原后台路径，事发群秒封仍在当前请求内先完成。
+	let cloudSeaQueued = false;
+	if (env?.BULK_QUEUE && typeof env.BULK_QUEUE.send === 'function' && typeof env.BULK_QUEUE.sendBatch === 'function') {
+		try {
+			await env.BULK_QUEUE.send({
+				type: 'cloudsea_followup',
+				hits,
+				scopeGroupIds,
+				primaryResults: primaryResults.map(({ hit, result, elapsedMs }) => ({
+					hit,
+					result: {
+						ok: result?.ok === true,
+						attempts: Number(result?.attempts) || 0,
+						retryable: result?.retryable === true,
+						error: String(result?.error || '')
+					},
+					elapsedMs
+				})),
+				autoCaseId,
+				detailReasons
+			});
+			cloudSeaQueued = true;
+		} catch (error) {
+			console.warn('[云海联盟专线] 收尾转 Queue 失败，回退原后台路径: ' + String(error?.message || error));
+		}
+	}
+	if (!cloudSeaQueued) {
+		const followUp = finalizeCloudSeaAllianceInstantKill(env, { hits, scopeGroupIds, primaryResults, autoCaseId, detailReasons });
+		if (ctx && typeof ctx.waitUntil === 'function') {
+			ctx.waitUntil(followUp.catch((error) => console.error('[云海联盟专线] 后台收尾失败:', error)));
+		} else {
+			await followUp.catch((error) => console.error('[云海联盟专线] 后台收尾失败:', error));
+		}
 	}
 	const retryableFailure = primaryResults.find(({ result }) => result && result.ok !== true && result.retryable === true);
 	if (retryableFailure) {
@@ -51235,11 +51325,36 @@ async function enforceChannelPornQuoteKill(hits, env, ctx) {
 			+ ' ms=' + elapsedMs + (banResult.ok ? '' : ' error=' + JSON.stringify(banResult.error || '')));
 		return { hit, banResult, quoteDeleteResult, quotedDeleteResult, sourceDeleteResult, elapsedMs };
 	});
-	const followUp = finalizeChannelPornQuoteKill(env, { hits, primaryResults, autoCaseId });
-	if (ctx && typeof ctx.waitUntil === 'function') {
-		ctx.waitUntil(followUp.catch((error) => console.error('[频道色情广告专线] 后台收尾失败:', error)));
-	} else {
-		await followUp.catch((error) => console.error('[频道色情广告专线] 后台收尾失败:', error));
+	// 【2027-01-02 waitUntil 取消根治】删帖/封禁已在本请求内完成；写名单/统计等收尾转 Queue，
+	// 避免 webhook 后台任务超过 30 秒被平台取消；Queue 不可用时回退原后台路径。
+	let channelPornQueued = false;
+	if (env?.BULK_QUEUE && typeof env.BULK_QUEUE.send === 'function' && typeof env.BULK_QUEUE.sendBatch === 'function') {
+		try {
+			await env.BULK_QUEUE.send({
+				type: 'channelporn_followup',
+				hits,
+				primaryResults: primaryResults.map(({ hit, banResult }) => ({
+					hit,
+					banResult: {
+						ok: banResult?.ok === true,
+						retryable: banResult?.retryable === true,
+						error: String(banResult?.error || '')
+					}
+				})),
+				autoCaseId
+			});
+			channelPornQueued = true;
+		} catch (error) {
+			console.warn('[频道色情广告专线] 收尾转 Queue 失败，回退原后台路径: ' + String(error?.message || error));
+		}
+	}
+	if (!channelPornQueued) {
+		const followUp = finalizeChannelPornQuoteKill(env, { hits, primaryResults, autoCaseId });
+		if (ctx && typeof ctx.waitUntil === 'function') {
+			ctx.waitUntil(followUp.catch((error) => console.error('[频道色情广告专线] 后台收尾失败:', error)));
+		} else {
+			await followUp.catch((error) => console.error('[频道色情广告专线] 后台收尾失败:', error));
+		}
 	}
 	const retryableFailure = primaryResults.find(({ banResult }) => banResult && banResult.ok !== true && banResult.retryable === true);
 	if (retryableFailure) {
