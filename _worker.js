@@ -454,7 +454,7 @@ function withTrackedWaitUntil(handler) {
 //   3) guard 在安全窗口内等业务与后台任务完成；超过窗口先执行超时兜底入队再释放；
 //   4) 真实异常仍按 error 级别记录，预期重试仍由 fetch 返回 500 交给 Telegram 重投。
 const INLINE_WORK_DEADLINE_MS = 27000;
-const INLINE_FLUSH_DEADLINE_MS = 29000;
+const INLINE_FLUSH_DEADLINE_MS = 30000;
 const INLINE_DEADLINE_FALLBACK_BUDGET_MS = 3000;
 
 function createInlineTrackedTask(platformCtx, work, options = {}) {
